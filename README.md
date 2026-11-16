@@ -123,6 +123,15 @@ no writes, no subscriptions.
   `firmware`; both sets are kept.
 * An attribute the device keeps behind security (pairing, encryption or authorization) is
   recorded as `protected`, with no value stored.
+* A device that has a Database Hash is read in full once while it stays online. After that,
+  connections to the same address, at the `info_scan_rate` cadence, read the hash and, while it
+  is unchanged, read again only the values read last time, such as battery level, Device Name
+  and firmware revision. The Generic Access link-configuration values and the Generic Attribute
+  values other than Server Supported Features are left out. A changed value updates its stored
+  entry and, for an identity value, its `gatt_*` column. A changed hash, or a device that went
+  offline and came back, is read in full. A
+  device with no Database Hash, or whose last read was incomplete, is read again on the
+  `info_scan_rate` cadence. A device that changes its address is read in full at each new address.
 * In the CLI the NAME column shows the complete advertised name if one has been seen,
   otherwise the GATT Device Name, otherwise the shortened advertised name.
 * `gatt_scan: false` in `blue_hydra.yml` turns GATT scanning off; `gatt_walk_timeout`,

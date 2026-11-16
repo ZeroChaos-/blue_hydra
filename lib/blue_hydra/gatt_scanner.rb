@@ -17,13 +17,14 @@ module BlueHydra
   #
   # == Counters (Requirement 13)
   #
-  # attempted == in-flight + complete + partial + protected + unchanged + busy
-  # + timeout + disconnected + error in every snapshot, and in-flight stays in
-  # 0..walk_parallel. Both hold because in-flight is changed only together with
-  # the in-flight map, under @mutex: incremented with attempted when handoff
-  # inserts a Walk, decremented with its outcome counter when finish_walk
-  # removes it. in-flight therefore always equals @walks.size, which is what
-  # the capacity check reads. skipped, deferred, resumed, peer-req and
+  # attempted == in-flight + complete + partial + protected + unchanged +
+  # refreshed + hash-retry + busy + timeout + disconnected + error in every
+  # snapshot, and
+  # in-flight stays in 0..walk_parallel. Both hold because in-flight is
+  # changed only together with the in-flight map, under @mutex: incremented
+  # with attempted when handoff inserts a Walk, decremented with its outcome
+  # counter when finish_walk removes it. in-flight therefore always equals
+  # @walks.size, which is what the capacity check reads. skipped, deferred, resumed, peer-req and
   # reset-deferred sit outside the invariant.
   #
   # == Clocks
@@ -41,21 +42,31 @@ module BlueHydra
   #
   # == Gatt_Tracker updates (Requirements 4.8, 4.9, 4.14, 17.1, 17.5 to 17.7, 17.11)
   #
-  #   complete, partial, protected  clear Resume_State, then record_finished
-  #                                 with report.database_hash as reported
-  #   timeout, disconnected         clear Resume_State if report.hash_changed;
-  #                                 then store report.state (planned_at: the
-  #                                 Walk's started_at) if it has work
-  #                                 outstanding, clear it if it has none, and
-  #                                 leave Resume_State alone if it is nil
-  #   unchanged, busy, error        nothing
+  #   any outcome of a Walk planned   clear the pending hash retry: the one
+  #   with on_unavailable :walk       retry Link has been walked
+  #   complete, partial, protected    clear Resume_State, then record_finished
+  #                                   with report.database_hash as reported,
+  #                                   complete: whether the outcome is
+  #                                   complete, planned_at: the Walk's
+  #                                   started_at and refresh:
+  #                                   report.refresh_targets
+  #   timeout, disconnected           clear Resume_State and the complete-Walk
+  #                                   hash if report.hash_changed; then store
+  #                                   report.state (planned_at: the Walk's
+  #                                   started_at) if it has work outstanding,
+  #                                   clear it if it has none, and leave
+  #                                   Resume_State alone if it is nil
+  #   hash-retry                      request_hash_retry (planned_at: the
+  #                                   Walk's started_at)
+  #   unchanged, refreshed, busy,     nothing else
+  #   error
   #
   # report.database_hash is recorded as reported, never inferred from
-  # hash_changed: a hash check whose read was unavailable walks in full with
+  # hash_changed: a Walk whose hash read was unavailable walks in full with
   # hash_changed false, and that full Walk may then read a hash other than the
-  # recorded one. A nil report.state on timeout or disconnected is a fresh or
-  # hash-check Walk cut short before its worklist began, which has nothing to
-  # keep; a resumed Walk always reports its state (GattWalker#adopt_resume_state).
+  # expected one. A nil report.state on timeout or disconnected is a full Walk
+  # cut short before its worklist began, which has nothing to keep; a resumed
+  # Walk always reports its state (GattWalker#adopt_resume_state).
   #
   # == forget racing a Walk (Requirement 17.11)
   #
@@ -97,14 +108,14 @@ module BlueHydra
   # 15.6).
   class GattScanner
     # Requirement 13.1, in the Debug_CUI's GATT line order (13.5).
-    COUNTERS = %i[attempted in-flight complete partial protected unchanged busy timeout
+    COUNTERS = %i[attempted in-flight complete partial protected unchanged refreshed hash-retry busy timeout
                   disconnected error skipped deferred resumed peer-req reset-deferred].freeze
 
     # What the CUI renders when gatt_scan is false and no scanner exists.
     ZERO_COUNTERS = COUNTERS.to_h { |counter| [counter, 0] }.freeze
 
     # Every Walk_Outcome, each also the name of its counter (Requirement 13.9).
-    OUTCOMES = %i[complete partial protected unchanged busy timeout disconnected error].freeze
+    OUTCOMES = %i[complete partial protected unchanged refreshed hash-retry busy timeout disconnected error].freeze
 
     # Finished_Walks (Glossary): learnt everything available without pairing.
     FINISHED_OUTCOMES = %i[complete partial protected].freeze
@@ -113,9 +124,10 @@ module BlueHydra
     # Resume_State.
     INTERRUPTED_OUTCOMES = GattWalker::INTERRUPTED_OUTCOMES
 
-    # Outcomes that put a result on result_queue (Requirement 11.1). unchanged
-    # learnt nothing new, busy and error never got to ask.
-    OUTCOMES_WITH_RESULT = %i[complete partial protected timeout disconnected].freeze
+    # Outcomes that put a result on result_queue (Requirement 11.1). refreshed
+    # carries the values re-read. unchanged learnt nothing new, hash-retry
+    # learnt nothing at all, busy and error never got to ask.
+    OUTCOMES_WITH_RESULT = %i[complete partial protected timeout disconnected refreshed].freeze
 
     # Seconds shutdown waits for the Walk threads, in total across all of them
     # (Requirement 14.4). Real time, not @clock: it bounds how long the Runner
@@ -132,7 +144,8 @@ module BlueHydra
     private_constant :CallableClock
 
     # What a Walk thread is started with: the handoff, the tracker's plan for
-    # it ([:full], [:hash_check, hash] or [:resume, state]) and the clock
+    # it ([:full], [:full, hash, on_unavailable], [:full, hash,
+    # on_unavailable, refresh targets] or [:resume, state]) and the clock
     # reading at which attempted was counted.
     Walk = Struct.new(:address, :address_type, :source, :plan, :started_at)
     private_constant :Walk
@@ -475,11 +488,11 @@ module BlueHydra
     # tracker answer the Plan refuses is that Walk's error rather than an
     # exception out of handoff.
     def walker_plan(plan)
-      kind, argument = plan
+      kind, argument, on_unavailable, refresh = plan
       case kind
-      when :full       then GattWalker::Plan.full
-      when :hash_check then GattWalker::Plan.hash_check(argument)
-      when :resume     then GattWalker::Plan.resume(argument)
+      when :full
+        GattWalker::Plan.full(expected_hash: argument, on_unavailable: on_unavailable || :walk, refresh: refresh || [])
+      when :resume then GattWalker::Plan.resume(argument)
       else raise ArgumentError, "unknown Gatt_Tracker plan #{plan.inspect}"
       end
     end
@@ -629,16 +642,26 @@ module BlueHydra
     # The Gatt_Tracker side of a counted outcome; see the class comment.
     def update_tracker(walk, outcome, report)
       address = walk.address
+      # The plan said :walk only because a hash retry was pending, and this is
+      # the Walk it asked for: the one retry is spent, whatever the outcome.
+      @tracker.clear_hash_retry(address) if walk.plan[2] == :walk
       if FINISHED_OUTCOMES.include?(outcome)
         # 4.14, 17.7: nothing left to resume. Then 4.8: the hash this Walk
         # read most recently, nil when it read none, at a reading of @clock so
         # the age plan_for measures from it (4.13) is on the handoff's clock.
+        # Only a complete Walk counts as the address having been walked, and
+        # planned_at lets a forget since the handoff refuse that record.
         @tracker.clear_resume_state(address)
-        @tracker.record_finished(address, report.database_hash, @clock.now, @info_scan_rate)
+        @tracker.record_finished(address, report.database_hash, @clock.now, @info_scan_rate,
+                                 complete: outcome == :complete, planned_at: walk.started_at,
+                                 refresh: report.refresh_targets)
       elsif INTERRUPTED_OUTCOMES.include?(outcome)
-        # 17.6: a Resume_State built against the old database is never
-        # resumed, whatever this Walk leaves.
-        @tracker.clear_resume_state(address) if report.hash_changed
+        # 17.6: a Resume_State or complete-Walk hash from the old database is
+        # never used again, whatever this Walk leaves.
+        if report.hash_changed
+          @tracker.clear_resume_state(address)
+          @tracker.clear_complete_hash(address)
+        end
         state = report.state
         if state.nil?
           # Nothing of this Walk's to keep; any Resume_State stays (4.15).
@@ -651,8 +674,15 @@ module BlueHydra
         else
           @tracker.clear_resume_state(address)        # 17.1: nothing outstanding
         end
+      elsif outcome == :"hash-retry"
+        # The read failed on a device known to have a hash: one more Link
+        # before walking in full. The tracker refuses it after a forget at or
+        # after the handoff.
+        @tracker.request_hash_retry(address, planned_at: walk.started_at)
       end
-      # unchanged, busy, error: the record stays as it was (4.9).
+      # unchanged, refreshed, busy, error: the record stays as it was (4.9).
+      # A refreshed Walk confirmed the hash, so the same targets are due on
+      # the next Link.
     rescue StandardError => e
       log_escape(address, e, "updating the Gatt_Tracker")
     end
@@ -662,6 +692,8 @@ module BlueHydra
     # state holds, which for a resumed Walk includes the Walks it continues;
     # the Device merges or replaces by outcome (Requirements 11.5 to 11.8).
     # hash_changed rides along for the Device's Requirement 11.9 check.
+    # refreshed_values, empty for every outcome but refreshed, are the values
+    # the Device patches into its stored entries.
     def walk_result(address, report)
       {
         gatt_walk:       true,
@@ -674,7 +706,8 @@ module BlueHydra
         service_uuids:   report.services.map { |service| service[:uuid] },
         characteristics: report.characteristics,
         identity:        report.identity,
-        outstanding:     report.outstanding
+        outstanding:     report.outstanding,
+        refreshed_values: report.refreshed_values
       }
     rescue StandardError => e
       log_escape(address, e, "building the result")
@@ -686,11 +719,12 @@ module BlueHydra
     # attempted increment (started_at) to the bearer close (report.ended_at),
     # both on @clock. For a resumed Walk, services, characteristics and
     # values_read are cumulative across the Walks it continues, as its report
-    # is. A Walk whose walker raised has no report: its counts are 0 and its
-    # MTU the default, and the error line before it says why. source and
-    # handoff_lag_ms (Link up to bearer connect, "-" when the Walk never got
-    # that far) are extra fields for checking the 2 s HCI_DISCONN_TIMEOUT
-    # window on device.
+    # is. For refreshed, values_read is the values re-read and services and
+    # characteristics are 0. A Walk whose walker raised has no report: its
+    # counts are 0 and its MTU the default, and the error line before it says
+    # why. source and handoff_lag_ms (Link up to bearer connect, "-" when the
+    # Walk never got that far) are extra fields for checking the 2 s
+    # HCI_DISCONN_TIMEOUT window on device.
     def log_walk_end(walk, outcome, report)
       ended_at = walk_ended_at(report)
       characteristics = report ? report.characteristics : []
@@ -704,7 +738,8 @@ module BlueHydra
                report ? report.mtu : GattWalker::DEFAULT_MTU,
                report ? report.services.size : 0,
                characteristics.size,
-               characteristics.count { |entry| entry[:read_status] == "read" },
+               characteristics.count { |entry| entry[:read_status] == "read" } +
+                 (report ? report.refreshed_values.size : 0),
                walk.source,
                lag.is_a?(Numeric) ? (lag * 1000).round.to_s : "-")
       )

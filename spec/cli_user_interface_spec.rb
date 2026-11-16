@@ -44,11 +44,11 @@ describe BlueHydra::CliUserInterface do
     let(:printable_keys) { [:_seen, :vers, :address, :rssi, :name, :manuf, :type, :range] }
     let(:tracker)        { BlueHydra::CliUserInterfaceTracker }
 
-    # Requirement 13.5: the 15 Gatt_Scanner counters in Requirement 13.1 order,
+    # Requirement 13.5: the 17 Gatt_Scanner counters in Requirement 13.1 order,
     # then name-unknown, as comma-separated name: value pairs.
     let(:zero_gatt_line) do
       "GATT: attempted: 0, in-flight: 0, complete: 0, partial: 0, " \
-      "protected: 0, unchanged: 0, busy: 0, timeout: 0, disconnected: 0, " \
+      "protected: 0, unchanged: 0, refreshed: 0, hash-retry: 0, busy: 0, timeout: 0, disconnected: 0, " \
       "error: 0, skipped: 0, deferred: 0, resumed: 0, peer-req: 0, " \
       "reset-deferred: 0, name-unknown: 0"
     end
@@ -127,8 +127,8 @@ describe BlueHydra::CliUserInterface do
 
       it "renders the scanner's counters in COUNTERS order, then name-unknown" do
         counters = {
-          attempted: 15, :"in-flight" => 2, complete: 5, partial: 3, protected: 1,
-          unchanged: 1, busy: 1, timeout: 1, disconnected: 1, error: 0,
+          attempted: 20, :"in-flight" => 2, complete: 5, partial: 3, protected: 1,
+          unchanged: 1, refreshed: 3, :"hash-retry" => 2, busy: 1, timeout: 1, disconnected: 1, error: 0,
           skipped: 7, deferred: 4, resumed: 2, :"peer-req" => 9, :"reset-deferred" => 1
         }
         expect(counters.keys).to match_array(BlueHydra::GattScanner::COUNTERS)
@@ -143,8 +143,8 @@ describe BlueHydra::CliUserInterface do
         lines = with_log_level("debug") { render_lines(runner) }
 
         expect(gatt_line(lines)).to eq([
-          "GATT: attempted: 15, in-flight: 2, complete: 5, partial: 3, protected: 1, " \
-          "unchanged: 1, busy: 1, timeout: 1, disconnected: 1, error: 0, skipped: 7, " \
+          "GATT: attempted: 20, in-flight: 2, complete: 5, partial: 3, protected: 1, " \
+          "unchanged: 1, refreshed: 3, hash-retry: 2, busy: 1, timeout: 1, disconnected: 1, error: 0, skipped: 7, " \
           "deferred: 4, resumed: 2, peer-req: 9, reset-deferred: 1, name-unknown: 2"
         ])
       end

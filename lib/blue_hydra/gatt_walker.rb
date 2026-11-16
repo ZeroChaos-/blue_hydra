@@ -25,6 +25,14 @@ module BlueHydra
   # outstanding work in the state, and resuming (Plan.resume) is continuing
   # that worklist on a new bearer.
   #
+  # A full Walk (Plan.full) reads the Database Hash before any discovery
+  # request, so a Walk cut off during discovery still reports it. When the
+  # plan carries the hash an earlier Walk of the same address read, and the
+  # value read equals it, the Walk skips discovery: it re-reads the plan's
+  # refresh targets at their stored handles and ends refreshed, or, with none,
+  # ends there unchanged. Otherwise, or when a re-read gets no value, it
+  # discovers everything on the same bearer.
+  #
   # Everything a Walk reports comes from PDUs on its own bearer, plus, for a
   # resumed Walk, the Resume_State it continues, which the earlier Walks of
   # that address built from PDUs on theirs. It reads nothing from btmon, the
@@ -97,10 +105,11 @@ module BlueHydra
       0x2B2A => :database_hash
     }.freeze
 
-    # Database Hash (Core 6.3 Vol 3 Part G 7.3), the one characteristic the
-    # hash check reads by type. Taken from IDENTITY_SET so that the Read By
-    # Type Request it names is one Requirement 7.2 allows (0x2802, 0x2803 or
-    # an Identity_Set UUID): dropping it from the set fails here at load.
+    # Database Hash (Core 6.3 Vol 3 Part G 7.3), the one characteristic a full
+    # Walk reads by type before discovery. Taken from IDENTITY_SET so that the
+    # Read By Type Request it names is one Requirement 7.2 allows (0x2802,
+    # 0x2803 or an Identity_Set UUID): dropping it from the set fails here at
+    # load.
     DATABASE_HASH      = IDENTITY_SET.key(:database_hash)
     DATABASE_HASH_TYPE = AttCodec.uuid16(DATABASE_HASH)
 
@@ -135,9 +144,10 @@ module BlueHydra
     ].freeze
 
     # Every Walk_Outcome, in the design's precedence: disconnected, busy,
-    # error, timeout, unchanged, protected, complete, partial. finish refuses
-    # anything else, so a misspelt outcome fails loudly instead of reaching a
-    # counter that does not exist.
+    # error, timeout, unchanged, refreshed, hash-retry, protected, complete,
+    # partial.
+    # finish refuses anything else, so a misspelt outcome fails loudly instead
+    # of reaching a counter that does not exist.
     #
     # A Walk records the first outcome it meets, and the precedence is how
     # the code decides when two meet at once:
@@ -151,14 +161,24 @@ module BlueHydra
     #   Walk_Bound (transact checks stopping first), and any errno other than
     #   a Link drop is error on the spot.
     # - timeout and disconnected end the Walk wherever they arise, so they
-    #   win over unchanged (a hash read with no answer proves nothing) and,
-    #   per Requirement 6.13, over protected, complete and partial.
+    #   win over unchanged, refreshed and hash-retry (a hash read with no
+    #   answer proves nothing, and re-reads cut short are discarded) and, per
+    #   Requirement 6.13, over protected, complete and partial.
+    # - unchanged and hash-retry end the Walk at the Database Hash read, before
+    #   any discovery request: unchanged when the value read equals the plan's
+    #   expected hash and the plan has no refresh targets, hash-retry when the
+    #   read is unavailable and the plan asks for a later Link rather than a
+    #   full Walk now (on_unavailable :retry).
+    # - refreshed ends the Walk after the re-reads that follow a matching
+    #   hash, before any discovery request, once every one has a value. A
+    #   re-read that gets none hands the Walk to full discovery, whose own
+    #   outcome is recorded.
     # - protected ends the Walk at the first primary-service request
     #   (Requirement 6.7), before anything could make it partial.
     # - complete needs every procedure to have ended normally and every
     #   Identity_Set read to have a value, a Security_Error or a malformed
     #   value (Requirement 6.8); otherwise the Walk is partial (6.9).
-    OUTCOMES = %i[disconnected busy error timeout unchanged protected complete partial].freeze
+    OUTCOMES = %i[disconnected busy error timeout unchanged refreshed hash-retry protected complete partial].freeze
 
     # Outcomes of a Walk that did not reach its end. Their report carries the
     # WalkState, whose outstanding work the Gatt_Scanner keeps as Resume_State.
@@ -303,6 +323,26 @@ module BlueHydra
     # Characteristic Presentation Format (Core 6.3 Vol 3 Part G 3.3.3.5).
     PRESENTATION_FORMAT = 0x2904
 
+    # The services and characteristics refreshable? singles out.
+    GENERIC_ACCESS            = 0x1800
+    GENERIC_ATTRIBUTE         = 0x1801
+    SERVER_SUPPORTED_FEATURES = 0x2B3A
+    # Peripheral Preferred Connection Parameters, Central Address Resolution
+    # and RPA Only.
+    GAP_LINK_CONFIGURATION = [0x2A04, 0x2AA6, 0x2AC9].freeze
+
+    # One value a Link re-reads while the Database Hash matches, taken from
+    # the address's last complete Walk (refresh_targets).
+    #   kind                :identity for an Identity_Set characteristic,
+    #                       decoded as its Walk read decoded it; :value
+    #                       otherwise
+    #   value_handle        the handle read, its gatt_characteristics entry's
+    #   uuid                the characteristic's AttCodec::Uuid
+    #   presentation_format the ValueDecoder::PresentationFormat its 0x2904
+    #                       gave, nil without one. The re-read sends no 0x2904
+    #                       read, and a value decodes differently without it.
+    RefreshTarget = Data.define(:kind, :value_handle, :uuid, :presentation_format)
+
     # Error Responses that end a Read Blob sequence normally (Requirement 7.1):
     # 0x0B Attribute Not Long, which a server may answer when the whole value
     # already came in the Read Response, and 0x07 Invalid Offset, an offset
@@ -366,36 +406,48 @@ module BlueHydra
     end
 
     # What the Gatt_Scanner asks of a Walk, from the Gatt_Tracker's plan_for:
-    #   Plan.full             discover everything from a fresh WalkState
-    #   Plan.hash_check(hex)  read the Database Hash first; stop when it still
-    #                         equals hex, otherwise walk from a fresh WalkState
-    #   Plan.resume(state)    continue a Resume_State: after the exchange, no
-    #                         hash check, only its outstanding procedures and
-    #                         reads, on a deep copy that leaves +state+ as it
-    #                         is (GattWalker#adopt_resume_state)
-    Plan = Data.define(:kind, :expected_hash, :state) do
-      def self.full
-        new(kind: :full, expected_hash: nil, state: nil)
-      end
-
-      def self.hash_check(expected)
-        unless expected.is_a?(String)
-          raise ArgumentError, "hash_check needs the recorded Database Hash, got #{expected.inspect}"
+    #   Plan.full(expected_hash:, on_unavailable:, refresh:)
+    #     read the Database Hash, then discover everything from a fresh
+    #     WalkState. With +expected_hash+ (the hash an earlier Walk of this
+    #     address read) the Walk skips discovery when the value still equals
+    #     it, and re-reads +refresh+, the RefreshTargets of the address's last
+    #     complete Walk, instead; with no targets it stops after the hash
+    #     read. +on_unavailable+ says what an unavailable read does when a
+    #     hash is expected: :walk walks in full on this bearer, :retry ends
+    #     the Walk hash-retry so the Gatt_Scanner can ask for one more Link.
+    #     With no expected hash an unavailable read always walks in full: most
+    #     devices have no Database Hash.
+    #   Plan.resume(state)
+    #     continue a Resume_State: after the exchange, no Database Hash read,
+    #     only its outstanding procedures and reads, on a deep copy that
+    #     leaves +state+ as it is (GattWalker#adopt_resume_state)
+    Plan = Data.define(:kind, :expected_hash, :on_unavailable, :state, :refresh) do
+      def self.full(expected_hash: nil, on_unavailable: :walk, refresh: [])
+        unless expected_hash.nil? || expected_hash.is_a?(String)
+          raise ArgumentError, "expected_hash must be a recorded Database Hash or nil, got #{expected_hash.inspect}"
         end
-        new(kind: :hash_check, expected_hash: expected, state: nil)
+        unless %i[walk retry].include?(on_unavailable)
+          raise ArgumentError, "on_unavailable must be :walk or :retry, got #{on_unavailable.inspect}"
+        end
+        if on_unavailable == :retry && expected_hash.nil?
+          raise ArgumentError, "on_unavailable: :retry needs an expected_hash"
+        end
+        unless refresh.is_a?(Array) && refresh.all?(RefreshTarget)
+          raise ArgumentError, "refresh must be an Array of RefreshTarget, got #{refresh.inspect[0, 200]}"
+        end
+        raise ArgumentError, "refresh targets need an expected_hash" if refresh.any? && expected_hash.nil?
+
+        new(kind: :full, expected_hash: expected_hash, on_unavailable: on_unavailable, state: nil,
+            refresh: refresh.dup.freeze)
       end
 
       def self.resume(state)
         raise ArgumentError, "resume needs a WalkState, got #{state.class}" unless state.is_a?(WalkState)
-        new(kind: :resume, expected_hash: nil, state: state)
+        new(kind: :resume, expected_hash: nil, on_unavailable: :walk, state: state, refresh: [].freeze)
       end
 
       def full?
         kind == :full
-      end
-
-      def hash_check?
-        kind == :hash_check
       end
 
       def resume?
@@ -424,7 +476,9 @@ module BlueHydra
     #                         the start, so this and characteristics and
     #                         identity are everything found so far across the
     #                         Walks it continues, whatever its outcome
-    #                         (Requirement 17.4)
+    #                         (Requirement 17.4). Empty, as characteristics
+    #                         is, for a Walk that re-read values without
+    #                         discovering: refreshed_values carries those
     #   characteristics       one gatt_characteristics entry per characteristic
     #                         the WalkState holds, in the in-memory form
     #                         GattCharacteristics accepts (design entry schema,
@@ -436,31 +490,37 @@ module BlueHydra
     #   identity              Identity_Set key (IDENTITY_SET's values) => value,
     #                         for each Identity_Set characteristic read with a
     #                         value: neither malformed nor a string empty once
-    #                         stripped (Requirements 7.10, 7.13, 11.12)
+    #                         stripped (Requirements 7.10, 7.13, 11.12). For
+    #                         refreshed, the Identity_Set values re-read; empty
+    #                         for any other end of a Walk that was re-reading
     #   database_hash         the Database Hash read most recently in this Walk,
     #                         rendered as ValueDecoder.decode_identity renders
     #                         0x2B2A (lowercase hex, received byte order), nil
-    #                         when none was read. For unchanged it is the hash
-    #                         the check confirmed. For a resumed Walk it starts
-    #                         as its WalkState's database_hash, the hash read by
-    #                         the Walks it continues, until it reads one itself
+    #                         when none was read. For unchanged and refreshed
+    #                         it is the plan's expected hash, which the read
+    #                         confirmed, and so is it for the full Walk a
+    #                         failed re-read hands over to.
+    #                         For a resumed Walk it starts as its WalkState's
+    #                         database_hash, the hash read by the Walks it
+    #                         continues, until it reads one itself
     #                         (adopt_resume_state). What the Gatt_Tracker
     #                         records for a Finished_Walk (Requirement 4.8) and
-    #                         what a later Plan.hash_check compares against
-    #   hash_changed          true when this Walk's hash check (Plan.hash_check)
-    #                         read a well-formed hash other than the recorded
-    #                         one, so everything after it was walked from a
-    #                         fresh WalkState over a changed database. On it the
-    #                         Gatt_Scanner discards the address's Resume_State
-    #                         before storing any new one (Requirement 17.6), and
-    #                         the Device clears its stored gatt_characteristics,
-    #                         but not gatt_service_uuids, before applying the
-    #                         result (Requirement 11.9). False for every other
-    #                         plan, and for a hash check whose read was
-    #                         unavailable (an Error Response, a Malformed or
-    #                         mismatched PDU, or a value not 16 octets): that
-    #                         walks in full but proves no change, and records
-    #                         no hash
+    #                         what a later full plan's expected_hash is
+    #   hash_changed          true when this Walk's Database Hash read found a
+    #                         well-formed hash other than its plan's
+    #                         expected_hash, so everything after it was walked
+    #                         from a fresh WalkState over a changed database.
+    #                         On it the Gatt_Scanner discards the address's
+    #                         Resume_State before storing any new one
+    #                         (Requirement 17.6), and the Device clears its
+    #                         stored gatt_characteristics, but not
+    #                         gatt_service_uuids, before applying the result
+    #                         (Requirement 11.9). False for a plan with no
+    #                         expected hash, for a resumed Walk, and when the
+    #                         read was unavailable (an Error Response, a
+    #                         Malformed or mismatched PDU, or a value not 16
+    #                         octets): that proves no change and records no
+    #                         hash
     #   state                 for timeout and disconnected, the live WalkState
     #                         with the interrupted page or read still at the
     #                         head of its list, the work this Walk finished
@@ -469,14 +529,18 @@ module BlueHydra
     #                         17.5). For a resumed Walk that is its copy of the
     #                         plan's state, so one cut short before it sent a
     #                         discovery or read request reports that state's
-    #                         outstanding work unchanged. nil for a fresh or
-    #                         hash-check Walk that ended before its worklist
-    #                         started (nothing new to keep), and for every
-    #                         other outcome (complete, partial, protected,
-    #                         unchanged, busy, error). A WalkState whose
-    #                         outstanding? is false is possible only when
-    #                         resumed from one: the Gatt_Scanner keeps no
-    #                         Resume_State for it (Requirement 17.1)
+    #                         outstanding work unchanged. nil for a full Walk
+    #                         that ended before its worklist started, in
+    #                         bearer setup, the exchange or the Database Hash
+    #                         read (nothing new to keep), for one cut short
+    #                         while re-reading values (its values are
+    #                         discarded, and the next Link reads them again),
+    #                         and for every other outcome (complete, partial,
+    #                         protected, unchanged, refreshed, hash-retry,
+    #                         busy, error). A WalkState whose outstanding? is
+    #                         false is possible only when resumed from one:
+    #                         the Gatt_Scanner keeps no Resume_State for it
+    #                         (Requirement 17.1)
     #   outstanding           {procedures: [{kind:, start:, end:, next:}],
     #                         reads: [{kind:, value_handle:}]}: state's
     #                         worklists, for the result (Requirement 11.1) and
@@ -486,9 +550,23 @@ module BlueHydra
     #                         lists are empty whenever state is nil
     #   handoff_lag           seconds from the Link coming up to the connect,
     #                         nil when the Walk never got that far
+    #   refreshed_values      for refreshed, one {value_handle:, value:,
+    #                         value_encoding:} per target, plus raw_hex: where
+    #                         the decode kept the bytes, keyed and rendered as
+    #                         a characteristic entry's read keys, so a value
+    #                         read again unchanged patches to the same entry;
+    #                         [] for every other outcome
+    #   refresh_targets       for complete, the RefreshTargets a Link re-reads
+    #                         while the hash matches (refreshable?), ascending
+    #                         value_handle, one per characteristics entry; []
+    #                         for every other outcome
     WalkReport = Data.define(:address, :outcome, :resumed, :started_at, :ended_at, :mtu, :requests_sent,
                              :services, :characteristics, :identity, :database_hash, :hash_changed, :state,
-                             :outstanding, :handoff_lag)
+                             :outstanding, :handoff_lag, :refreshed_values, :refresh_targets) do
+      def initialize(refreshed_values: [], refresh_targets: [], **fields)
+        super(refreshed_values: refreshed_values, refresh_targets: refresh_targets, **fields)
+      end
+    end
 
     # The Att_Bearer: an L2CAP socket on fixed CID 0x0004 attached to the
     # existing Link.
@@ -808,6 +886,9 @@ module BlueHydra
       @database_hash         = nil
       @hash_changed          = false
       @handoff_lag           = nil
+      # True while @state is the refresh WalkState: from a matching hash to
+      # the last re-read, or to the re-read that hands over to discovery.
+      @refreshing            = false
     end
 
     # Perform the Walk and return its WalkReport. Every return goes through
@@ -825,6 +906,11 @@ module BlueHydra
       planned = plan_state
       return finish(planned) unless planned.is_a?(WalkState)
       @state = planned
+
+      if @refreshing
+        refreshed = run_refresh
+        return finish(refreshed) if refreshed
+      end
 
       until @state.procedures.empty?
         step = run_procedure_page(@state.procedures.first)
@@ -939,8 +1025,8 @@ module BlueHydra
     # cut short anywhere, bearer setup and the exchange included, then reports
     # that state with its outstanding work, as it now stands, for the
     # Gatt_Scanner to keep as Resume_State (Requirement 17.5); a nil state
-    # would clear it (GattTracker.store_resume_state). Fresh and hash-check
-    # Walks still build theirs in plan_state, after the exchange, and report
+    # would clear it (GattTracker.store_resume_state). Full Walks build theirs
+    # in plan_state, after the exchange and the Database Hash read, and report
     # none when cut short before then: there is nothing of theirs to keep.
     #
     # The Walk works on a deep copy. The plan's state stays as given, so the
@@ -953,7 +1039,7 @@ module BlueHydra
     # Requirement 4.8's "the Database Hash read most recently in that Walk",
     # for a resumed Walk, includes the reads of the Walk it continues: without
     # the seed, a resumed Walk ending finished would clear the hash the
-    # Gatt_Tracker's next Plan.hash_check needs. hash_changed stays false: the
+    # Gatt_Tracker's next full plan expects. hash_changed stays false: the
     # Walk that read the changed hash reported it.
     #
     # A read task with offset > 0 (only the head of the worklist can be one)
@@ -975,53 +1061,127 @@ module BlueHydra
     # exchange, only the outstanding procedures and reads).
     def plan_state
       case @plan.kind
-      when :full       then WalkState.fresh
-      when :resume     then @state
-      when :hash_check then hash_check_state
+      when :full   then full_walk_state
+      when :resume then @state
       else raise ArgumentError, "unknown plan kind #{@plan.kind.inspect}"
       end
     end
 
-    # Requirements 4.4 to 4.6, after run's one exchange_mtu. :unchanged ends
-    # the Walk with no further request (run finishes it unchanged with no
-    # WalkState, so nothing is rendered or kept). A changed hash starts a fresh
-    # WalkState built against the new hash and sets @hash_changed (Requirement
-    # 17.6); an unreadable one starts a fresh WalkState with no hash, recording
-    # none. Either way the full Walk continues on this bearer and nothing here
+    # A full Walk's Database Hash read, after run's one exchange_mtu and ahead
+    # of every discovery request, so a Walk cut off during discovery still
+    # reports the hash and its WalkState is tagged with it. The read's result
+    # decides the rest:
+    #   :unchanged     with no refresh targets, ends the Walk unchanged with
+    #                  no further request (run finishes it with no WalkState,
+    #                  so nothing is rendered or kept); with targets, the
+    #                  refresh WalkState (refresh_state) that run_refresh
+    #                  works through
+    #   :unavailable   with an expected hash and on_unavailable :retry, ends
+    #                  the Walk hash-retry the same way; otherwise a fresh
+    #                  WalkState with no hash
+    #   [:changed, hex]  a fresh WalkState built against the new hash, and
+    #                  @hash_changed set (Requirement 17.6)
+    #   [:read, hex]   (no expected hash) a fresh WalkState built against it
+    # A WalkState continues as a full Walk on this bearer, and nothing here
     # sends a second Exchange MTU Request. :timeout and :disconnected from the
     # hash read end the Walk like any other request's (Requirements 3.4, 6.10):
     # after an unanswered request nothing more may be sent.
     #
+    # The 0x2B2A characteristic is read once more, as the last Identity_Set
+    # read, so its gatt_characteristics entry carries a Read_Status and value
+    # like every other characteristic's.
+    #
     # The fresh WalkState still makes first_primary_request? true for the
-    # Walk's first discovery request, as the plan is not a resume: a hash check
-    # that falls through is a full Walk, Requirement 6.7 included.
-    def hash_check_state
+    # Walk's first discovery request, as the plan is not a resume: the hash
+    # read is not a discovery request, Requirement 6.7 included.
+    def full_walk_state
       check = read_database_hash(@plan.expected_hash)
       case check
       when *INTERRUPTED_OUTCOMES then check
       when :unchanged
         @database_hash = @plan.expected_hash
-        check
-      when :unavailable then WalkState.fresh
+        if @plan.refresh.empty?
+          BlueHydra.logger.debug("gatt: #{@address} Database Hash unchanged: full Walk skipped")
+          check
+        else
+          BlueHydra.logger.debug("gatt: #{@address} Database Hash unchanged: full Walk skipped, " \
+                                 "re-reading #{@plan.refresh.size} value(s)")
+          @refreshing = true
+          refresh_state
+        end
+      when :unavailable
+        @plan.expected_hash && @plan.on_unavailable == :retry ? :"hash-retry" : WalkState.fresh
       when Array
-        _changed, hash = check
-        @hash_changed = true
+        found, hash = check
+        @hash_changed = found == :changed
         WalkState.fresh.tap { |state| record_database_hash(state, hash) }
       else raise ArgumentError, "read_database_hash returned #{check.inspect}"
       end
     end
 
-    # The one place a Database Hash read in this Walk is recorded: the changed
-    # hash of a hash check (hash_check_state), and the value of a 0x2B2A
-    # Identity_Set read that complete_read decodes during the Walk. +hex+ is
-    # ValueDecoder.decode_identity's 0x2B2A rendering in both, so the report,
-    # the Gatt_Tracker's record and the next Plan.hash_check's expected value
-    # compare like for like. Later reads replace earlier ones: the report
+    # The one place a Database Hash read in this Walk is recorded: the value
+    # of a full Walk's opening read (full_walk_state), and the value of a
+    # 0x2B2A Identity_Set read that complete_read decodes during the Walk.
+    # +hex+ is ValueDecoder.decode_identity's 0x2B2A rendering in both, so the
+    # report, the Gatt_Tracker's record and the next full plan's expected
+    # value compare like for like. Later reads replace earlier ones: the report
     # carries the hash read most recently (Requirement 4.8), and +state+, the
     # WalkState being built, is tagged with the hash it was built against.
     def record_database_hash(state, hex)
       @database_hash = hex
       state.database_hash = hex
+    end
+
+    # The WalkState of the re-reads after a matching hash: no service and no
+    # procedure, one CharRecord and one ReadTask per refresh target, in the
+    # plan's order. Each read is the Walk's own read of that kind
+    # (run_read_step, complete_read), so a long value continues with Read
+    # Blob and an identity value is decoded as an identity value. The state
+    # is never rendered, reported or kept (finish).
+    def refresh_state
+      chars = @plan.refresh.map do |target|
+        CharRecord.new(service_index: nil, decl_handle: nil, value_handle: target.value_handle,
+                       properties: READ_PROPERTY, uuid: target.uuid, descriptors: [],
+                       presentation_format: target.presentation_format)
+      end
+      reads = @plan.refresh.each_with_index.map do |target, index|
+        new_read_task(target.kind, target.value_handle, index)
+      end
+      WalkState.new(database_hash: @plan.expected_hash, services: [], characteristics: chars, procedures: [],
+                    reads: reads, reads_generated: true, partial: false, protected_root: false)
+    end
+
+    # Runs the refresh WalkState's reads. Returns :refreshed once every one
+    # has a value, or :timeout / :disconnected from a read cut short, which
+    # finish reports with nothing of the re-reads (the next Link reads them
+    # again). A read that ends without a value (protected, error or
+    # malformed) stops the re-reads and returns nil: the stored handle no
+    # longer reads as the last complete Walk read it, so the Walk discovers
+    # the whole database on this bearer, from a fresh WalkState tagged with
+    # the hash just confirmed, and keeps hash_changed false. That is not
+    # hash-retry: the hash was read and matched, so there is nothing to
+    # retry. The full Walk's outcome is the Walk's and its result is applied
+    # like any full Walk's; a complete one leaves the failed read out of the
+    # next Link's refresh targets.
+    def run_refresh
+      until @state.reads.empty?
+        task = @state.reads.first
+        step = run_read_step(task)
+        return step if interrupted?(step)
+        # Still at the head: a Read Blob follows.
+        next if @state.reads.first.equal?(task)
+
+        char = @state.characteristics.fetch(task.char_index)
+        next if char.read_status == :read
+
+        BlueHydra.logger.debug(
+          format("gatt: %s re-read at 0x%04x ended %s: full Walk", @address, task.handle, char.read_status)
+        )
+        @refreshing = false
+        @state = WalkState.fresh.tap { |state| record_database_hash(state, @plan.expected_hash) }
+        return nil
+      end
+      :refreshed
     end
 
     # Close the bearer, then build the report: Requirement 5.6 has the bearer
@@ -1034,13 +1194,20 @@ module BlueHydra
     # The report is rendered for every outcome. Only a Walk ending in error
     # can have discovered anything and still deliver no result, and its
     # counts go on the Requirement 13.6 line all the same.
+    #
+    # The refresh WalkState is never rendered or reported: it has no
+    # services to render its characteristics against, and as Resume_State it
+    # would have the next Link resume a worklist of nothing but re-reads. A
+    # Walk ending while @refreshing reports its re-read values for refreshed
+    # only, and no state for any outcome.
     def finish(outcome)
       raise ArgumentError, "unknown Walk_Outcome #{outcome.inspect}" unless OUTCOMES.include?(outcome)
 
       close_bearer
       ended_at = @clock.now
-      interrupted = interrupted?(outcome)
-      services, characteristics, identity = rendered_results
+      kept_state = interrupted?(outcome) && !@refreshing ? @state : nil
+      services, characteristics, identity, refreshed_values =
+        @refreshing ? refresh_results(outcome) : [*rendered_results, []]
       WalkReport.new(
         address:         @address,
         outcome:         outcome,
@@ -1054,16 +1221,76 @@ module BlueHydra
         identity:        identity,
         database_hash:   @database_hash,
         hash_changed:    @hash_changed,
-        state:           interrupted ? @state : nil,
-        outstanding:     outstanding_work(interrupted ? @state : nil),
-        handoff_lag:     @handoff_lag
+        state:           kept_state,
+        outstanding:     outstanding_work(kept_state),
+        handoff_lag:     @handoff_lag,
+        refreshed_values: refreshed_values,
+        refresh_targets: outcome == :complete ? refresh_targets : []
       )
     end
 
+    # [services, characteristics, identity, refreshed_values] for a Walk that
+    # ended while re-reading: the re-read identity values and one
+    # refreshed_values entry per target for refreshed, nothing for any other
+    # outcome. Each entry has a characteristic entry's read keys, built the
+    # way characteristic_entry builds them.
+    def refresh_results(outcome)
+      return [[], [], {}, []] unless outcome == :refreshed
+
+      values = @state.characteristics.map do |char|
+        value = { value_handle: char.value_handle, value: char.decoded.value, value_encoding: char.decoded.encoding }
+        value[:raw_hex] = char.decoded.raw_hex if char.decoded.raw_hex
+        value
+      end
+      [[], [], identity_values, values]
+    end
+
+    # The RefreshTargets of a complete Walk: one per characteristic
+    # refreshable? keeps, ascending value_handle. Value handles
+    # rendered_characteristics leaves out are left out here too, so every
+    # target names an entry of the Walk's result.
+    def refresh_targets
+      seen = {}
+      targets = @state.characteristics.filter_map do |char|
+        handle = char.value_handle
+        next if handle < FIRST_HANDLE || seen.key?(handle)
+
+        seen[handle] = true
+        next unless refreshable?(char, uuid16_of(@state.services.fetch(char.service_index)[:uuid]))
+
+        RefreshTarget.new(kind: identity_uuid(char) ? :identity : :value, value_handle: handle, uuid: char.uuid,
+                          presentation_format: char.presentation_format)
+      end
+      targets.sort_by(&:value_handle)
+    end
+
+    # Whether a Link re-reads +char+, of the service with 16-bit UUID
+    # +service_uuid16+ (nil for a 128-bit one), while the hash matches: the
+    # one place that decides it. Only a characteristic the complete Walk read
+    # successfully: protected, error, malformed, not-read and not-readable
+    # ones are never re-read, and with read_all false only Identity_Set
+    # values are read at all (generate_reads). Of those, every one but
+    # - in Generic Access, the values that describe how to connect to the
+    #   device rather than the device: Peripheral Preferred Connection
+    #   Parameters, Central Address Resolution and RPA Only;
+    # - in Generic Attribute, all but Server Supported Features. The Database
+    #   Hash has just been read, Client Supported Features is what a client
+    #   enabled rather than anything about the device, and Server Supported
+    #   Features can change with a firmware update that keeps the GATT table.
+    def refreshable?(char, service_uuid16)
+      return false unless char.read_status == :read
+
+      case service_uuid16
+      when GENERIC_ACCESS    then !GAP_LINK_CONFIGURATION.include?(uuid16_of(char.uuid))
+      when GENERIC_ATTRIBUTE then uuid16_of(char.uuid) == SERVER_SUPPORTED_FEATURES
+      else true
+      end
+    end
+
     # [services, characteristics, identity] in their WalkReport form, from
-    # @state; all three empty when the Walk built no WalkState (a fresh or
-    # hash-check Walk that ended in bearer setup, the exchange or the hash
-    # check). A resumed Walk always has one (adopt_resume_state).
+    # @state; all three empty when the Walk built no WalkState (a full Walk
+    # that ended in bearer setup, the exchange or the Database Hash read). A
+    # resumed Walk always has one (adopt_resume_state).
     #
     # Each distinct UUID is rendered once per role per report, so name-unknown
     # counts an unnamed UUID once for each result it appears in rather than
@@ -1340,20 +1567,21 @@ module BlueHydra
       @mtu = [@mtu, @peer_client_rx_mtu].min if @mtu
     end
 
-    # The hash check's one request (Requirement 4.4): Read By Type 0x2B2A over
-    # the whole handle range. Returns
+    # A full Walk's opening request: Read By Type 0x2B2A over the whole handle
+    # range, the request Requirement 4.4 names. Returns
     #   :unchanged          a 16-octet value equal to +expected+
-    #   [:changed, hex]     a 16-octet value that differs, as hex
+    #   [:changed, hex]     a 16-octet value that differs from +expected+, as hex
+    #   [:read, hex]        a 16-octet value, as hex, when +expected+ is nil
     #   :unavailable        an Error Response of any code (0x0A for a database
     #                       with no Database Hash, a Security_Error, anything),
     #                       a Malformed or mismatched PDU, or a value that is
     #                       not 16 octets (Requirement 4.6)
     #   :timeout, :disconnected  from transact, untouched
     #
-    # +expected+ is a WalkReport#database_hash a previous Walk reported, so the
-    # value read is rendered the same way, through ValueDecoder.decode_identity
-    # (lowercase hex in received byte order, :malformed unless 16 octets), and
-    # equal strings are equal octets.
+    # +expected+ is nil or a WalkReport#database_hash a previous Walk reported,
+    # so the value read is rendered the same way, through
+    # ValueDecoder.decode_identity (lowercase hex in received byte order,
+    # :malformed unless 16 octets), and equal strings are equal octets.
     #
     # A database may hold more than one Database Hash characteristic; the one
     # with the lowest handle is used (Requirement 4.4). Every entry of a Read
@@ -1362,7 +1590,9 @@ module BlueHydra
     # 19 value octets (Core 6.3 Vol 3 Part F 3.4.4.2), so a 16-octet hash is
     # never cut short and a longer value never passes as 16.
     #
-    # One debug line says why a hash check fell through to a full Walk.
+    # With an expected hash, one debug line says why the read did not end the
+    # Walk unchanged. With none, nothing is logged: most devices have no
+    # Database Hash, and a line per Walk saying so would be noise.
     def read_database_hash(expected)
       request  = AttCodec::ReadByTypeRequest.new(start_handle: FIRST_HANDLE, end_handle: LAST_HANDLE,
                                                  uuid: DATABASE_HASH_TYPE)
@@ -1384,6 +1614,7 @@ module BlueHydra
       if hex == :malformed
         return database_hash_unavailable(format("value at 0x%04x is %d octets, not 16", handle, value.bytesize))
       end
+      return [:read, hex] if expected.nil?
       return :unchanged if hex == expected
 
       BlueHydra.logger.debug("gatt: #{@address} Database Hash changed from #{expected} to #{hex}: full Walk")
@@ -1391,7 +1622,10 @@ module BlueHydra
     end
 
     def database_hash_unavailable(reason)
-      BlueHydra.logger.debug("gatt: #{@address} Database Hash unavailable (#{reason}): full Walk")
+      if @plan.expected_hash
+        next_step = @plan.on_unavailable == :retry ? "retrying on the next Link" : "full Walk"
+        BlueHydra.logger.debug("gatt: #{@address} Database Hash unavailable (#{reason}): #{next_step}")
+      end
       :unavailable
     end
 
@@ -1628,8 +1862,8 @@ module BlueHydra
     # that request is answered the primary procedure is still at 0x0001 with
     # no service found: a page would have moved next or ended it, and an
     # interruption would have ended the Walk. A resumed Walk never qualifies:
-    # its first request continues a Walk that has already begun. A hash check
-    # that fell through to a full Walk does: its WalkState is fresh, and the
+    # its first request continues a Walk that has already begun. A full
+    # Walk's first primary request does: its WalkState is fresh, and the
     # Database Hash read before it is not a discovery request.
     def first_primary_request?(procedure)
       !@plan.resume? && procedure.kind == :primary && procedure.next == FIRST_HANDLE && @state.services.empty?

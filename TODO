@@ -175,16 +175,19 @@ Open items
     with 0x01 / 0x03 / 0x1E only (Error Response, MTU Response, Confirmation).
   * GattWalker (gatt_walker.rb) with Bearer (L2CAP socket lifecycle, each
     kernel-dependent line cites its kernel function), WalkState (outstanding
-    procedures + reads, Marshal-copied for resume) and Plan (full /
-    hash_check / resume): discovery, Database Hash check, value reads, peer
-    handling, Walk_Bound timeouts (every wait <= min(remaining, 30 s)).
+    procedures + reads, Marshal-copied for resume) and Plan (full, with or
+    without an expected Database Hash / resume): the opening Database Hash
+    read, discovery, value reads, peer handling, Walk_Bound timeouts (every
+    wait <= min(remaining, 30 s)).
   * GattScanner (gatt_scanner.rb): handoff (no I/O on the caller's thread),
     one thread per Walk up to gatt_walk_parallel, the counters, result
     delivery to result_queue, wait_for_idle for the Reset_Deferral,
     stopping! / shutdown.
   * GattTracker (gatt_tracker.rb): in-memory, address-keyed finish records
-    (pruned at info_scan_rate) and Resume_State, forget-before-store guard;
-    forgotten from Device.mark_offline beside ConnectTracker. No DB access.
+    (pruned at info_scan_rate), the last complete Walk's Database Hash and a
+    pending hash retry (both kept until the device goes offline), and
+    Resume_State, forget-before-store guard; forgotten from
+    Device.mark_offline beside ConnectTracker. No DB access.
   * ValueDecoder (value_decoder.rb): identity strings, Appearance (0xNNNN),
     System ID, PnP ID, Database Hash; 0x2904 Presentation Format integers
     with units as 16-bit UUIDs; otherwise utf8 or hex, raw_hex kept whenever a
@@ -223,15 +226,44 @@ Open items
   gatt_walk_parallel 3 (1..8), gatt_read_all true (false reads only the
   Identity_Set: Device Name, Appearance, Device Information strings, System
   ID, PnP ID, Database Hash).
-- Counters (GATT line, 15 + name-unknown): attempted, in-flight, complete,
-  partial, protected, unchanged, busy, timeout, disconnected, error, skipped,
-  deferred, resumed, peer-req, reset-deferred, then name-unknown from
-  UuidNames; conn-limit sits on the Direct LE line. Invariant: attempted =
-  in-flight + the eight outcome counters.
+- Counters (GATT line, 17 + name-unknown): attempted, in-flight, complete,
+  partial, protected, unchanged, refreshed, hash-retry, busy, timeout,
+  disconnected, error, skipped, deferred, resumed, peer-req, reset-deferred,
+  then name-unknown from UuidNames; conn-limit sits on the Direct LE line.
+  Invariant: attempted = in-flight + the ten outcome counters.
 - Walk outcomes, in precedence order: disconnected, busy, error, timeout,
-  unchanged, protected, complete, partial. complete / partial / protected are
-  Finished_Walks and are not re-walked within info_scan_rate (a recorded
-  Database Hash is re-read first: unchanged means two requests and done).
+  unchanged, refreshed, hash-retry, protected, complete, partial. complete /
+  partial / protected are Finished_Walks.
+- Re-walks. Every full Walk reads the Database Hash first (one Read By Type
+  for 0x2B2A, straight after the Exchange MTU), so a Walk cut off during
+  discovery still has it; the hash is read again as the last Identity_Set
+  value. Within info_scan_rate of a Finished_Walk the next Link reads only
+  the hash when one was recorded (unchanged means two requests and done) and
+  is skipped when none was. After a complete Walk that read a hash, every
+  later Link to that same address, at the info_scan_rate cadence, reads the
+  hash and skips discovery while it matches and the device stays online; a
+  changed hash walks in full and the Device replaces the stored
+  characteristics. A hash read that fails on a device known to have a
+  hash ends the Walk hash-retry: the address gets one early Link
+  (FAILED_RETRY_INTERVAL, 15 s), and if that read fails too it walks in full.
+  Partial and protected Walks keep the info_scan_rate cadence until one ends
+  complete. Hashes are never compared across addresses, so each new private
+  address is walked in full; going offline forgets the hash, and the records
+  are in memory only. Characteristic values (battery level and the like) are
+  not in the hash, so a matching Link re-reads, with one Read Request at each
+  stored handle, every value the complete Walk read successfully, except
+  Peripheral Preferred Connection Parameters, Central Address Resolution and
+  RPA Only in Generic Access and every Generic Attribute value but Server
+  Supported Features; Identity_Set values go through the identity path, so
+  their gatt_* columns and the CUI NAME cell update too. That is 2 + N
+  requests for N values, and the Walk ends refreshed (unchanged when N is 0).
+  The Device patches the values into the stored entries by value handle, so
+  gatt_characteristics, the whole list, is synced only when a value changed.
+  A re-read that gets no value walks in full on the same bearer (not
+  hash-retry: the hash matched), and a complete one leaves that
+  characteristic out of the next Link's re-reads; a Link drop or Walk_Bound
+  expiry during the re-reads discards them, and the next Link reads them
+  again.
   timeout / disconnected leave Resume_State, so the next Link to that address
   continues the outstanding procedures and reads rather than starting over;
   a Database Hash change discards it and clears gatt_characteristics.

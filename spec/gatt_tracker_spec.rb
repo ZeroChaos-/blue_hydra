@@ -67,8 +67,8 @@ describe BlueHydra::GattTracker do
     # expected, Resume_State?, finish age (nil: no Finished_Walk), hash recorded?, criterion
     [
       [:full,       false, nil,         false, "4.2: no Finished_Walk"],
-      [:hash_check, false, :fresh,      true,  "4.4: just finished, hash recorded"],
-      [:hash_check, false, :just_under, true,  "4.4: just under info_scan_rate, hash recorded"],
+      [:hash_read,  false, :fresh,      true,  "4.4: just finished, hash recorded"],
+      [:hash_read,  false, :just_under, true,  "4.4: just under info_scan_rate, hash recorded"],
       [:full,       false, :exactly,    true,  "4.3: exactly info_scan_rate old ('at least'), hash recorded"],
       [:full,       false, :over,       true,  "4.3: older than info_scan_rate, hash recorded"],
       [:skip,       false, :fresh,      false, "4.7: just finished, no hash"],
@@ -76,7 +76,7 @@ describe BlueHydra::GattTracker do
       [:full,       false, :exactly,    false, "4.3: exactly info_scan_rate old ('at least'), no hash"],
       [:full,       false, :over,       false, "4.3: older than info_scan_rate, no hash"],
       [:resume,     true,  nil,         false, "4.1: Resume_State with no Finished_Walk"],
-      [:resume,     true,  :fresh,      true,  "4.1: Resume_State beats a young hash check"],
+      [:resume,     true,  :fresh,      true,  "4.1: Resume_State beats a young hash read"],
       [:resume,     true,  :fresh,      false, "4.1: Resume_State beats the 4.7 skip"],
       [:resume,     true,  :exactly,    true,  "4.1: Resume_State beats a due full Walk"],
       [:resume,     true,  :long_over,  false, "4.1: Resume_State whatever the finish age"]
@@ -92,7 +92,7 @@ describe BlueHydra::GattTracker do
 
         case expected
         when :resume     then expect(plan).to eq([:resume, stored])
-        when :hash_check then expect(plan).to eq([:hash_check, hash_a])
+        when :hash_read  then expect(plan).to eq([:full, hash_a, :retry])
         else                  expect(plan).to eq([expected])
         end
       end
@@ -102,7 +102,7 @@ describe BlueHydra::GattTracker do
       record(mac, hash_a)
       described_class.store_resume_state(other, walk_state.fresh)
 
-      expect(plan(mac)).to eq([:hash_check, hash_a])
+      expect(plan(mac)).to eq([:full, hash_a, :retry])
       expect(plan(other).first).to eq(:resume)
       expect(plan("C0:FF:EE:00:00:01")).to eq([:full])
     end
@@ -121,7 +121,7 @@ describe BlueHydra::GattTracker do
     it "applies the same boundary to an explicit now" do
       described_class.record_finished(mac, hash_a, 50.0, rate)
 
-      expect(described_class.plan_for(mac, 50.0 + rate - 0.001, rate)).to eq([:hash_check, hash_a])
+      expect(described_class.plan_for(mac, 50.0 + rate - 0.001, rate)).to eq([:full, hash_a, :retry])
       expect(described_class.plan_for(mac, 50.0 + rate, rate)).to eq([:full])
     end
 
@@ -140,7 +140,7 @@ describe BlueHydra::GattTracker do
       expect(described_class.finished(mac)[:finished_at]).to eq(5_000.0)
 
       at(5_000.0 + rate - 1)
-      expect(plan).to eq([:hash_check, hash_a])
+      expect(plan).to eq([:full, hash_a, :retry])
       at(5_000.0 + rate)
       expect(plan).to eq([:full])
     end
@@ -149,7 +149,7 @@ describe BlueHydra::GattTracker do
       described_class.clock = -> { raise "the clock must not be read when now is given" }
 
       described_class.record_finished(mac, hash_a, 10.0, rate)
-      expect(described_class.plan_for(mac, 11.0, rate)).to eq([:hash_check, hash_a])
+      expect(described_class.plan_for(mac, 11.0, rate)).to eq([:full, hash_a, :retry])
       expect(described_class.finished(mac)[:finished_at]).to eq(10.0)
     end
 
@@ -168,7 +168,7 @@ describe BlueHydra::GattTracker do
       a_day_ahead = Time.now + 86_400
       allow(Time).to receive(:now).and_return(a_day_ahead)
       mono = 7_000.0 + rate - 1
-      expect(plan).to eq([:hash_check, hash_a])
+      expect(plan).to eq([:full, hash_a, :retry])
 
       allow(Time).to receive(:now).and_return(Time.at(0))
       mono = 7_000.0 + rate
@@ -202,7 +202,7 @@ describe BlueHydra::GattTracker do
       record(mac, hash_b)
 
       expect(described_class.finished(mac)).to eq(finished_at: t0 + 10, database_hash: hash_b)
-      expect(plan).to eq([:hash_check, hash_b])
+      expect(plan).to eq([:full, hash_b, :retry])
     end
 
     it "clears the hash when the Walk read none, so the next young handoff skips" do
@@ -219,7 +219,7 @@ describe BlueHydra::GattTracker do
       record(mac, buffer)
       buffer.replace(hash_b)
 
-      expect(plan).to eq([:hash_check, hash_a])
+      expect(plan).to eq([:full, hash_a, :retry])
       expect(described_class.finished(mac)[:database_hash]).to be_frozen
     end
 
@@ -441,7 +441,7 @@ describe BlueHydra::GattTracker do
       described_class.clear_resume_state(mac)
 
       expect(described_class.resume_state(mac)).to be_nil
-      expect(plan).to eq([:hash_check, hash_a])
+      expect(plan).to eq([:full, hash_a, :retry])
     end
 
     it "ignores a nil address" do
@@ -529,8 +529,8 @@ describe BlueHydra::GattTracker do
 
       expect(described_class.resume_state(mac)).to be_nil
       expect(described_class.finished(mac)).to eq(finished_at: t0, database_hash: hash_a)
-      # back within info_scan_rate: a hash check, not a full re-walk
-      expect(plan).to eq([:hash_check, hash_a])
+      # back within info_scan_rate: a hash read, not a full re-walk
+      expect(plan).to eq([:full, hash_a, :retry])
       expect(described_class.tracked_count).to eq(1)
     end
 
@@ -546,6 +546,254 @@ describe BlueHydra::GattTracker do
       expect { described_class.forget(mac) }.not_to raise_error
       expect { described_class.forget(nil) }.not_to raise_error
       expect(described_class.tracked_count).to eq(0)
+    end
+  end
+
+  # After a complete Walk that read a Database Hash, the same address's later
+  # Links read only the hash, however long after, until the device goes
+  # offline. Nothing about one address decides another's plan.
+  describe "the complete-Walk hash" do
+    def record_complete(address, hash, planned_at: nil)
+      described_class.record_finished(address, hash, nil, rate, complete: true, planned_at: planned_at)
+    end
+
+    it "plans a hash read on every Link after the finish record has aged, however long after" do
+      record_complete(mac, hash_a)
+
+      expect(described_class.complete_hash(mac)).to eq(hash_a)
+      [t0 + rate, t0 + 10 * rate, t0 + 1_000 * rate].each do |later|
+        at(later)
+        expect(plan).to eq([:full, hash_a, :retry])
+      end
+    end
+
+    it "never plans a hash read for another address, whatever its own record" do
+      record_complete(mac, hash_a)
+      at(t0 + rate)
+
+      expect(plan(other)).to eq([:full])
+      expect(described_class.complete_hash(other)).to be_nil
+    end
+
+    it "is removed by a complete Walk with no hash and by a partial or protected one" do
+      record_complete(mac, hash_a)
+      record_complete(mac, nil)
+      expect(described_class.complete_hash(mac)).to be_nil
+
+      record_complete(mac, hash_a)
+      record(mac, hash_a)                                          # not complete
+      expect(described_class.complete_hash(mac)).to be_nil
+      at(t0 + rate)
+      expect(plan).to eq([:full])
+    end
+
+    it "takes the hash of the latest complete Walk" do
+      record_complete(mac, hash_a)
+      at(t0 + 5)
+      record_complete(mac, hash_b)
+      at(t0 + 5 + rate)
+
+      expect(plan).to eq([:full, hash_b, :retry])
+    end
+
+    it "is dropped by clear_complete_hash, leaving the finish record" do
+      record_complete(mac, hash_a)
+      described_class.clear_complete_hash(mac)
+
+      expect(described_class.complete_hash(mac)).to be_nil
+      expect(described_class.finished(mac)).to eq(finished_at: t0, database_hash: hash_a)
+      at(t0 + rate)
+      expect(plan).to eq([:full])
+    end
+
+    it "is dropped by forget: a device back after info_scan_rate is walked in full" do
+      record_complete(mac, hash_a)
+      described_class.forget(mac, t0 + 1)
+
+      expect(described_class.complete_hash(mac)).to be_nil
+      at(t0 + 1)
+      expect(plan).to eq([:full, hash_a, :retry])                  # the finish record, still young
+      at(t0 + rate)
+      expect(plan).to eq([:full])
+    end
+
+    it "is refused after a forget at or after planned_at, and kept after one before it" do
+      described_class.forget(mac, t0)
+      record_complete(mac, hash_a, planned_at: t0)
+      expect(described_class.complete_hash(mac)).to be_nil
+      expect(described_class.finished(mac)).to eq(finished_at: t0, database_hash: hash_a)
+
+      record_complete(mac, hash_a, planned_at: t0 + 0.001)
+      expect(described_class.complete_hash(mac)).to eq(hash_a)
+    end
+
+    it "ignores a nil address" do
+      described_class.clear_complete_hash(nil)
+      expect(described_class.complete_hash(nil)).to be_nil
+      expect(described_class.tracked_count).to eq(0)
+    end
+  end
+
+  # The values a complete Walk read that a matching Link re-reads ride along
+  # with the complete-Walk hash: stored with it, planned with it, dropped
+  # with it.
+  describe "the refresh targets" do
+    let(:name_target) do
+      BlueHydra::GattWalker::RefreshTarget.new(kind: :identity, value_handle: 0x0003,
+                                               uuid: BlueHydra::AttCodec.uuid16(0x2A00), presentation_format: nil)
+    end
+    let(:battery_target) do
+      BlueHydra::GattWalker::RefreshTarget.new(kind: :value, value_handle: 0x0011,
+                                               uuid: BlueHydra::AttCodec.uuid16(0x2A19), presentation_format: nil)
+    end
+    let(:targets) { [name_target, battery_target] }
+
+    def record_complete(address, hash, refresh, planned_at: nil)
+      described_class.record_finished(address, hash, nil, rate, complete: true, planned_at: planned_at,
+                                      refresh: refresh)
+    end
+
+    it "plans them as a 4th element once the finish record has aged, and a plan without any keeps 3" do
+      record_complete(mac, hash_a, targets)
+      record_complete(other, hash_b, [])
+      at(t0 + rate)
+
+      expect(plan).to eq([:full, hash_a, :retry, targets])
+      expect(plan.last).to be_frozen
+      expect(described_class.refresh_targets(mac)).to eq(targets)
+      expect(plan(other)).to eq([:full, hash_b, :retry])
+    end
+
+    it "keeps a frozen copy, so the caller's Array can change without changing them" do
+      given = targets.dup
+      record_complete(mac, hash_a, given)
+      given.clear
+      expect(described_class.refresh_targets(mac)).to eq(targets)
+    end
+
+    it "is not attached to the plan of a finish record still younger than info_scan_rate" do
+      record_complete(mac, hash_a, targets)
+      at(t0 + rate - 1)
+      expect(plan).to eq([:full, hash_a, :retry])
+    end
+
+    it "is not stored without a hash, or for a Finished_Walk that is not complete" do
+      record_complete(mac, nil, targets)
+      expect(described_class.refresh_targets(mac)).to be_nil
+      described_class.record_finished(mac, hash_a, nil, rate, refresh: targets)
+      expect(described_class.refresh_targets(mac)).to be_nil
+      at(t0 + rate)
+      expect(plan).to eq([:full])
+    end
+
+    it "is dropped by a partial or protected record, by clear_complete_hash and by forget" do
+      [
+        -> { record(mac, hash_a) },
+        -> { described_class.clear_complete_hash(mac) },
+        -> { described_class.forget(mac) }
+      ].each do |drop|
+        record_complete(mac, hash_a, targets)
+        expect(described_class.refresh_targets(mac)).to eq(targets)
+        drop.call
+        expect(described_class.refresh_targets(mac)).to be_nil
+      end
+    end
+
+    it "is refused after a forget at or after planned_at, and kept after one before it" do
+      described_class.forget(mac, t0)
+      record_complete(mac, hash_a, targets, planned_at: t0)
+      expect(described_class.refresh_targets(mac)).to be_nil
+
+      record_complete(mac, hash_a, targets, planned_at: t0 + 0.001)
+      expect(described_class.refresh_targets(mac)).to eq(targets)
+    end
+
+    it "takes the targets of the latest complete Walk" do
+      record_complete(mac, hash_a, targets)
+      at(t0 + 5)
+      record_complete(mac, hash_a, [battery_target])
+      at(t0 + 5 + rate)
+      expect(plan).to eq([:full, hash_a, :retry, [battery_target]])
+    end
+
+    it "is cleared by reset!, and a forget of another address leaves it alone" do
+      record_complete(mac, hash_a, targets)
+      record_complete(other, hash_b, [battery_target])
+      described_class.forget(other)
+
+      expect(described_class.refresh_targets(other)).to be_nil
+      expect(described_class.refresh_targets(mac)).to eq(targets)
+      described_class.reset!
+      expect(described_class.refresh_targets(mac)).to be_nil
+      expect(described_class.tracked_count).to eq(0)
+    end
+  end
+
+  # A Walk that expected a hash and could not read it asks for one early
+  # Link; that Link's Walk walks in full if its read fails too.
+  describe "a pending hash retry" do
+    before { described_class.record_finished(mac, hash_a, nil, rate, complete: true) }
+
+    it "makes the next plan walk in full on a failed read, asks for one early Link, and is spent by enqueuing it" do
+      at(t0 + rate)
+      expect(described_class.request_hash_retry(mac, planned_at: t0 + rate)).to be(true)
+
+      expect(plan).to eq([:full, hash_a, :walk])
+      expect(described_class.hash_retry_connect_due?(mac)).to be(true)
+
+      described_class.hash_retry_connect_issued(mac)
+      expect(described_class.hash_retry_connect_due?(mac)).to be(false)
+      expect(plan).to eq([:full, hash_a, :walk])
+
+      described_class.clear_hash_retry(mac)
+      expect(plan).to eq([:full, hash_a, :retry])
+    end
+
+    it "applies to a young finish record's hash read too" do
+      described_class.request_hash_retry(mac)
+      expect(plan).to eq([:full, hash_a, :walk])
+    end
+
+    it "is for its own address only" do
+      described_class.record_finished(other, hash_b, nil, rate, complete: true)
+      described_class.request_hash_retry(mac)
+
+      expect(plan(other)).to eq([:full, hash_b, :retry])
+      expect(described_class.hash_retry_connect_due?(other)).to be(false)
+    end
+
+    it "creates nothing when no early Link is due" do
+      described_class.hash_retry_connect_issued(other)
+
+      expect(described_class.hash_retry_connect_due?(other)).to be(false)
+      expect(described_class.tracked_count).to eq(1)              # mac's records only
+    end
+
+    it "is dropped by record_finished, as the address has just been walked to the end" do
+      described_class.request_hash_retry(mac)
+      described_class.record_finished(mac, hash_a, nil, rate, complete: true)
+
+      expect(described_class.hash_retry_connect_due?(mac)).to be(false)
+      expect(plan).to eq([:full, hash_a, :retry])
+    end
+
+    it "is dropped by forget, and refused after a forget at or after planned_at" do
+      described_class.request_hash_retry(mac)
+      described_class.forget(mac, t0 + 1)
+      expect(described_class.hash_retry_connect_due?(mac)).to be(false)
+
+      expect(described_class.request_hash_retry(mac, planned_at: t0 + 1)).to be(false)
+      expect(described_class.hash_retry_connect_due?(mac)).to be(false)
+      expect(described_class.request_hash_retry(mac, planned_at: t0 + 1.001)).to be(true)
+      expect(described_class.hash_retry_connect_due?(mac)).to be(true)
+    end
+
+    it "ignores a nil address" do
+      expect(described_class.request_hash_retry(nil)).to be(false)
+      expect(described_class.hash_retry_connect_due?(nil)).to be(false)
+      described_class.hash_retry_connect_issued(nil)
+      described_class.clear_hash_retry(nil)
+      expect(described_class.tracked_count).to eq(1)
     end
   end
 
@@ -649,7 +897,7 @@ describe BlueHydra::GattTracker do
       store
 
       expect(described_class.finished(mac)).to eq(finished_at: t0, database_hash: hash_a)
-      expect(plan).to eq([:hash_check, hash_a])
+      expect(plan).to eq([:full, hash_a, :retry])
     end
 
     describe "pruning with the finish records (4.10)" do
@@ -932,13 +1180,29 @@ describe BlueHydra::GattTracker do
   end
 
   describe ".tracked_count" do
-    it "counts distinct addresses holding either kind of state" do
+    it "counts distinct addresses holding any kind of state" do
       expect(described_class.tracked_count).to eq(0)
       record(mac, hash_a)
       described_class.store_resume_state(mac, walk_state.fresh)
       expect(described_class.tracked_count).to eq(1)
 
       described_class.store_resume_state(other, walk_state.fresh)
+      expect(described_class.tracked_count).to eq(2)
+    end
+
+    it "counts an address whose finish record was pruned while its complete-Walk hash or hash retry is held" do
+      described_class.record_finished(mac, hash_a, t0, rate, complete: true)
+      described_class.record_finished(other, hash_b, t0, rate, complete: true)
+      described_class.request_hash_retry(other)
+      third = "C0:FF:EE:00:00:01"
+      described_class.record_finished(third, nil, t0 + rate + 1, rate)   # prunes both finish records
+
+      expect(described_class.finished(mac)).to be_nil
+      expect(described_class.finished(other)).to be_nil
+      expect(described_class.tracked_count).to eq(3)
+      described_class.clear_complete_hash(other)
+      expect(described_class.tracked_count).to eq(3)                    # other's pending retry
+      described_class.clear_hash_retry(other)
       expect(described_class.tracked_count).to eq(2)
     end
   end
@@ -950,6 +1214,8 @@ describe BlueHydra::GattTracker do
       addresses = [mac, other, "C0:FF:EE:00:00:01"]
       record(mac, hash_a)
       record(other, nil)
+      described_class.record_finished(addresses.last, hash_b, nil, rate, complete: true)
+      described_class.request_hash_retry(addresses.last)
       described_class.store_resume_state(other, walk_state.fresh)
       described_class.store_resume_state(addresses.last, walk_state.fresh)
 
@@ -958,6 +1224,8 @@ describe BlueHydra::GattTracker do
       addresses.each do |address|
         expect(described_class.plan_for(address, t0, rate)).to eq([:full])
         expect(described_class.finished(address)).to be_nil
+        expect(described_class.complete_hash(address)).to be_nil
+        expect(described_class.hash_retry_connect_due?(address)).to be(false)
         expect(described_class.resume_state(address)).to be_nil
       end
       expect(described_class.tracked_count).to eq(0)
@@ -971,7 +1239,8 @@ describe BlueHydra::GattTracker do
   end
 
   # Walk threads record and store, the Discovery_Thread and connect_batch
-  # threads plan, the Result_Thread forgets; all through the one mutex.
+  # threads plan, the Result_Thread forgets and spends hash retries; all
+  # through the one mutex.
   it "survives concurrent recording, planning, storing and forgetting" do
     allow(BlueHydra.logger).to receive(:debug)   # guarded stores refuse once a forget has landed
     macs  = (1..20).map { |i| format("7A:BB:CC:DD:EE:%02X", i) }
@@ -982,6 +1251,18 @@ describe BlueHydra::GattTracker do
     threads << Thread.new { 100.times { macs.each { |m| described_class.store_resume_state(m, walk_state.fresh) } } }
     threads << Thread.new { 100.times { macs.each { |m| described_class.store_resume_state(m, walk_state.fresh, planned_at: t0) } } }
     threads << Thread.new { 100.times { macs.each { |m| described_class.forget(m) } } }
+    threads << Thread.new do
+      100.times do |i|
+        macs.each do |m|
+          described_class.record_finished(m, hash_b, t0 + i, rate, complete: true, planned_at: t0)
+          described_class.request_hash_retry(m, planned_at: t0)
+          described_class.hash_retry_connect_due?(m)
+          described_class.hash_retry_connect_issued(m)
+          described_class.clear_hash_retry(m) if i.odd?
+          described_class.clear_complete_hash(m) if (i % 3).zero?
+        end
+      end
+    end
     2.times do
       threads << Thread.new { 100.times { macs.each { |m| plans << described_class.plan_for(m, t0 + 50, rate) } } }
     end
@@ -992,7 +1273,7 @@ describe BlueHydra::GattTracker do
     kinds = []
     kinds << plans.pop until plans.empty?
     expect(kinds.size).to eq(2 * 100 * macs.size)
-    expect(kinds.map(&:first).uniq - [:full, :hash_check, :skip, :resume]).to eq([])
+    expect(kinds.map(&:first).uniq - [:full, :skip, :resume]).to eq([])
     # every finish record is younger than info_scan_rate, so none was pruned
     expect(described_class.tracked_count).to eq(macs.size)
   end
@@ -1004,8 +1285,9 @@ describe BlueHydra::GattTracker do
     # Every public method, so a new one added without being exercised here
     # fails the first example below.
     let(:public_methods) do
-      %i[clock clock= plan_for record_finished finished resume_state store_resume_state
-         clear_resume_state forget tracked_count reset!]
+      %i[clock clock= plan_for record_finished finished complete_hash refresh_targets clear_complete_hash
+         request_hash_retry hash_retry_connect_due? hash_retry_connect_issued clear_hash_retry
+         resume_state store_resume_state clear_resume_state forget tracked_count reset!]
     end
 
     before do
@@ -1021,7 +1303,7 @@ describe BlueHydra::GattTracker do
       described_class.clock.call
       expect(plan).to eq([:full])
       record(mac, hash_a)
-      expect(plan).to eq([:hash_check, hash_a])
+      expect(plan).to eq([:full, hash_a, :retry])
       record(other, nil)
       expect(plan(other)).to eq([:skip])
       described_class.store_resume_state(mac, walk_state.fresh)
@@ -1037,6 +1319,23 @@ describe BlueHydra::GattTracker do
       described_class.forget(mac, @now)
       expect(described_class.store_resume_state(mac, walk_state.fresh, planned_at: @now)).to be(false)
       record(mac, hash_a)                                 # prunes @forgotten too
+      # the complete-Walk hash and a hash retry, down the :retry and :walk
+      # plans, planned after the forget above
+      at(@now + 1)
+      target = BlueHydra::GattWalker::RefreshTarget.new(kind: :identity, value_handle: 0x0003,
+                                                        uuid: BlueHydra::AttCodec.uuid16(0x2A00),
+                                                        presentation_format: nil)
+      described_class.record_finished(mac, hash_a, nil, rate, complete: true, planned_at: @now, refresh: [target])
+      described_class.complete_hash(mac)
+      described_class.refresh_targets(mac)
+      at(@now + rate)
+      expect(plan).to eq([:full, hash_a, :retry, [target]])
+      expect(described_class.request_hash_retry(mac, planned_at: @now)).to be(true)
+      expect(plan).to eq([:full, hash_a, :walk, [target]])
+      expect(described_class.hash_retry_connect_due?(mac)).to be(true)
+      described_class.hash_retry_connect_issued(mac)
+      described_class.clear_hash_retry(mac)
+      described_class.clear_complete_hash(mac)
       described_class.tracked_count
       described_class.reset!
       described_class.plan_for(mac, nil, rate)            # on the real monotonic clock

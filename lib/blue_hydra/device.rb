@@ -253,9 +253,11 @@ class BlueHydra::Device
   def self.mark_offline(device)
     device.status = 'offline'
     BlueHydra::ConnectTracker.forget(device.address)
-    # Drops the Resume_State only (Requirement 17.8); the Finished_Walk record
-    # stays so a device that comes back inside info_scan_rate is still
-    # rate-limited to a hash check or a skip rather than a full re-walk.
+    # Drops the Resume_State (Requirement 17.8), the complete-Walk hash with
+    # its refresh targets and any pending hash retry, so a device that comes
+    # back after info_scan_rate is walked in full again. The Finished_Walk
+    # record stays so a device that comes back inside info_scan_rate is still
+    # rate-limited to a hash read or a skip rather than a full re-walk.
     BlueHydra::GattTracker.forget(device.address)
   end
 
@@ -439,6 +441,12 @@ class BlueHydra::Device
   #                             winning and no stored entry dropped (11.8,
   #                             17.4), so resumed Walks accumulate
   #   protected, empty partial  left as it is (11.16)
+  #   refreshed                 the re-read values patched into the stored
+  #                             entries at their value handles, when the
+  #                             record's gatt_database_hash is the result's
+  #                             (apply_refreshed_values); the Database Hash
+  #                             rule below does not apply, and
+  #                             gatt_database_hash is not written
   #
   # A replaced or merged list is trimmed to the caps before it is stored, raw_hex
   # largest-first and then whole entries from the top handle down, with one
@@ -451,18 +459,18 @@ class BlueHydra::Device
   # for, written whenever a result carries one. The stored list is cleared,
   # before the outcome rule above runs, when either
   #
-  #   * the result's hash_changed is true: the Walk's hash check read a hash
-  #     other than the one the Gatt_Tracker had recorded and walked the
+  #   * the result's hash_changed is true: the Walk's Database Hash read found
+  #     a hash other than the one the Gatt_Tracker expected and walked the
   #     changed database from scratch (17.6), or
   #   * the result carries a hash, the record holds one, and they differ: a
-  #     Walk with no hash check read a hash other than the stored list's. That
-  #     is every address's first Walk after a restart, the Gatt_Tracker being
-  #     in memory, and a hash check whose read was unavailable, which walks in
-  #     full with hash_changed false.
+  #     Walk expecting no hash read one other than the stored list's. That is
+  #     every address's first Walk after a restart, the Gatt_Tracker being in
+  #     memory, or after the device went offline, and a Walk whose hash read
+  #     was unavailable, which walks in full with hash_changed false.
   #
   # Nothing is cleared while either hash is missing. A result without one
-  # proves no change: hash_changed false means the check did not run or
-  # could not read, not that the hashes matched. A stored list without one
+  # proves no change: hash_changed false means no hash was expected or the
+  # read failed, not that the hashes matched. A stored list without one
   # was built by Walks that had not reached the hash yet, and a resumed Walk
   # that reaches it continues that structure rather than contradicting it.
   # The clear applies whatever the outcome, protected and empty partial
@@ -477,8 +485,8 @@ class BlueHydra::Device
   # not made have no entry). Each key present overwrites its column, each key
   # absent leaves its column; the check for an empty value is repeated here
   # because the rule is this method's (11.15). gatt_database_hash also takes
-  # result[:database_hash], which a hash check reads without a characteristic
-  # entry to carry it into identity.
+  # result[:database_hash], which a full Walk's opening Database Hash read
+  # sets without a characteristic entry to carry it into identity.
   #
   # == Sync (12.3, 12.4, 12.7)
   #
@@ -522,39 +530,39 @@ class BlueHydra::Device
 
     new_hash    = result[:database_hash]
     stored_hash = record.gatt_database_hash
-    cleared     = result[:hash_changed] == true || (!new_hash.nil? && !stored_hash.nil? && new_hash != stored_hash)
-    stored      = []
-    unless cleared
-      stored = stored_gatt_list(record, :gatt_characteristics) { |text| BlueHydra::GattCharacteristics.parse(text) }
-    end
-    incoming = result[:characteristics]
-
-    entries =
-      case outcome
-      when :complete then incoming
-      when :partial  then incoming.empty? ? nil : incoming
-      when *BlueHydra::GattWalker::INTERRUPTED_OUTCOMES
-        BlueHydra::GattCharacteristics.merge_by_value_handle(stored, incoming)
-      else nil # protected
+    if outcome == :refreshed
+      apply_refreshed_values(record, result[:refreshed_values], new_hash, stored_hash)
+    else
+      cleared = result[:hash_changed] == true || (!new_hash.nil? && !stored_hash.nil? && new_hash != stored_hash)
+      stored  = []
+      unless cleared
+        stored = stored_gatt_list(record, :gatt_characteristics) { |text| BlueHydra::GattCharacteristics.parse(text) }
       end
+      incoming = result[:characteristics]
 
-    if entries
-      entries, stats = BlueHydra::GattCharacteristics.fit_to_caps(entries)
-      if stats[:raw_hex_removed] > 0 || stats[:entries_dropped] > 0
-        BlueHydra.logger.warn("gatt: #{address} gatt_characteristics over cap: " \
-                              "#{stats[:bytes_before]} -> #{stats[:bytes_after]} bytes, " \
-                              "#{stats[:raw_hex_removed]} raw_hex removed, #{stats[:entries_dropped]} entries dropped")
+      entries =
+        case outcome
+        when :complete then incoming
+        when :partial  then incoming.empty? ? nil : incoming
+        when *BlueHydra::GattWalker::INTERRUPTED_OUTCOMES
+          BlueHydra::GattCharacteristics.merge_by_value_handle(stored, incoming)
+        else nil # protected
+        end
+
+      if entries
+        store_gatt_characteristics(record, entries)
+      elsif cleared
+        record.gatt_characteristics = []
       end
-      record.gatt_characteristics = entries
-    elsif cleared
-      record.gatt_characteristics = []
     end
 
     (result[:identity] || {}).each do |key, value|
       next if value.nil? || value.empty?
       record.send("#{GATT_IDENTITY_COLUMNS.fetch(key)}=", value)
     end
-    record.gatt_database_hash = new_hash if new_hash
+    # A refreshed result's hash is the one the stored list was built for, or
+    # not the record's at all; either way the column stays.
+    record.gatt_database_hash = new_hash if new_hash && outcome != :refreshed
 
     if record.valid?
       record.save
@@ -584,6 +592,38 @@ class BlueHydra::Device
     []
   end
   private_class_method :stored_gatt_list
+
+  # Stores +entries+ as gatt_characteristics once fit_to_caps has trimmed
+  # them, with one warning when it removed anything (11.18, 11.19).
+  def self.store_gatt_characteristics(record, entries)
+    entries, stats = BlueHydra::GattCharacteristics.fit_to_caps(entries)
+    if stats[:raw_hex_removed] > 0 || stats[:entries_dropped] > 0
+      BlueHydra.logger.warn("gatt: #{record.address} gatt_characteristics over cap: " \
+                            "#{stats[:bytes_before]} -> #{stats[:bytes_after]} bytes, " \
+                            "#{stats[:raw_hex_removed]} raw_hex removed, #{stats[:entries_dropped]} entries dropped")
+    end
+    record.gatt_characteristics = entries
+  end
+  private_class_method :store_gatt_characteristics
+
+  # A refreshed result's values, patched into the stored entries at their
+  # value handles (GattCharacteristics.patch_values), only when the record's
+  # gatt_database_hash is the hash the Walk confirmed: the stored list then
+  # describes the database the values were re-read from. The record can
+  # hold another hash, or none, when the complete Walk's own result never
+  # reached it, so one debug line says so and the list stays as it is.
+  def self.apply_refreshed_values(record, refreshed, confirmed_hash, stored_hash)
+    if stored_hash.nil? || stored_hash != confirmed_hash
+      BlueHydra.logger.debug("gatt: #{record.address} re-read values not applied: stored Database Hash " \
+                             "#{stored_hash || 'none'} is not #{confirmed_hash}")
+      return
+    end
+
+    stored = stored_gatt_list(record, :gatt_characteristics) { |text| BlueHydra::GattCharacteristics.parse(text) }
+    entries, patched = BlueHydra::GattCharacteristics.patch_values(stored, refreshed || [])
+    store_gatt_characteristics(record, entries) if patched > 0
+  end
+  private_class_method :apply_refreshed_values
 
   # look up the vendor for the address in the Louis gem
   # and set it

@@ -519,8 +519,8 @@ describe BlueHydra::GattWalker do
     # Each case is two Walks, both end to end: a full Walk on 256 one-handle
     # primary services, whose Read By Group Type pages carry
     # (ATT_MTU - 2) / 6 entries, so the first three pages are full at every
-    # ATT_MTU up to 517. The Link drops once the exchange and those three
-    # pages have been answered, so the Walk ends disconnected, and its report
+    # ATT_MTU up to 517. The Link drops once the exchange, the Database Hash
+    # read and those three pages have been answered, so the Walk ends disconnected, and its report
     # carries the ATT_MTU it ended with and, as the live WalkState, the
     # services it found. In both, the walker's ATT_MTU equals the expected
     # one and the one the harness paged at; every response served fits in
@@ -534,10 +534,11 @@ describe BlueHydra::GattWalker do
     #     sends an Exchange MTU Request while our exchange is outstanding
     #     (inject_peer_pdu before_request: 0, so it is answered before our
     #     exchange's answer is read: before), and one while the first primary
-    #     page is (before_request: 1: after). The walker answers each with an
-    #     Exchange MTU Response, which the harness's att_mtu counts as an
-    #     exchange too, so the page checks cover the Client Rx MTU as they do
-    #     the Server Rx MTU. A last one, before the second page, carries a
+    #     page is (before_request: 2, after the Database Hash read: after).
+    #     The walker answers each with an Exchange MTU Response, which the
+    #     harness's att_mtu counts as an exchange too, so the page checks
+    #     cover the Client Rx MTU as they do the Server Rx MTU. A last one,
+    #     before the second page (before_request: 3), carries a
     #     Client Rx MTU at or above the ATT_MTU reached and leaves it as it
     #     is: the lowest cap stands. Each reply goes through on_peer_request
     #     once.
@@ -562,7 +563,7 @@ describe BlueHydra::GattWalker do
       walk = lambda do |server_rx, script = nil|
         served = FakeAttPeer.new(paged_db, clock: FakeClock.new, server_rx_mtu: server_rx)
         script&.call(served)
-        served.drop_link_after(1 + full_pages)
+        served.drop_link_after(2 + full_pages)  # the exchange, the Database Hash read and the pages
         calls  = 0
         report = served.build_walker(on_peer_request: -> { calls += 1 }).run
         [served, report, calls]
@@ -579,7 +580,7 @@ describe BlueHydra::GattWalker do
         expect(report.requests_sent).to eq(served.requests.size)
         responses = served.delivered.select { |pdu| pdu.kind == :response }.map(&:raw)
         expect(responses.map(&:bytesize)).to all(be <= att_mtu)
-        pages = responses.drop(1)
+        pages = responses.drop(2)               # the exchange's and the Database Hash read's
         expect(pages.map { |raw| raw.getbyte(0) }).to eq([0x11] * full_pages)
         expect(pages.map(&:bytesize)).to all(be > att_mtu - entry_octets)
         per_page = (att_mtu - 2) / entry_octets
@@ -611,7 +612,7 @@ describe BlueHydra::GattWalker do
         # that would raise it
         reached = expected_mtu.(server_rx, client_rx_before, client_rx_after)
         # before_request => the Client Rx MTU the peer sends then
-        sent = { 0 => client_rx_before, 1 => client_rx_after, 2 => [reached + raise_by, 0xFFFF].min }.compact
+        sent = { 0 => client_rx_before, 2 => client_rx_after, 3 => [reached + raise_by, 0xFFFF].min }.compact
         served, report, calls = walk.(server_rx, lambda { |capped|
           sent.each do |index, client_rx|
             capped.inject_peer_pdu(codec::ExchangeMtuRequest.new(mtu: client_rx), before_request: index)
@@ -666,7 +667,7 @@ describe BlueHydra::GattWalker do
       # have ended, and its descriptors once its characteristics have.
       {
         23 => [
-          [:mtu, 517],
+          [:mtu, 517], [:hash, 0x0001, 0xFFFF],
           [:primary, 0x0001, 0xFFFF], [:primary, 0x0012, 0xFFFF], [:primary, 0x0021, 0xFFFF],
           [:secondary, 0x0001, 0xFFFF],
           [:includes, 0x0001, 0x000F],
@@ -678,7 +679,7 @@ describe BlueHydra::GattWalker do
           [:descriptors, 0x000A, 0x000F], [:descriptors, 0x000F, 0x000F]
         ],
         517 => [
-          [:mtu, 517],
+          [:mtu, 517], [:hash, 0x0001, 0xFFFF],
           [:primary, 0x0001, 0xFFFF], [:primary, 0x0021, 0xFFFF],
           [:secondary, 0x0001, 0xFFFF],
           [:includes, 0x0001, 0x000F],
@@ -720,10 +721,11 @@ describe BlueHydra::GattWalker do
         report = walker.run
 
         expect(report.outcome).to eq(:complete)
-        expect(request_summaries).to eq([[:mtu, 517], [:primary, 0x0001, 0xFFFF], [:secondary, 0x0001, 0xFFFF]])
+        expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF],
+                                         [:secondary, 0x0001, 0xFFFF]])
         not_found = codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: 0x0A)
-        expect([response_to(1), response_to(2)]).to eq([not_found, not_found])
-        expect(report.requests_sent).to eq(3)
+        expect([response_to(2), response_to(3)]).to eq([not_found, not_found])
+        expect(report.requests_sent).to eq(4)
         expect([report.services, report.characteristics, report.identity]).to eq([[], [], {}])
         expect(walked_state(walker).services).to be_empty
         expect(report.state).to be_nil
@@ -752,10 +754,10 @@ describe BlueHydra::GattWalker do
         expect(report.outcome).to eq(:complete)
         # A Read By Type page holds one value length: the two 4-octet includes
         # (length 6), then the 6-octet one (length 8).
-        expect(request_summaries.values_at(6, 7)).to eq([[:includes, 0x0001, 0x0004], [:includes, 0x0004, 0x0004]])
-        expect(response_to(6)).to have_attributes(length: 6, entries: [[0x0002, [5, 5].pack("S<S<")],
+        expect(request_summaries.values_at(7, 8)).to eq([[:includes, 0x0001, 0x0004], [:includes, 0x0004, 0x0004]])
+        expect(response_to(7)).to have_attributes(length: 6, entries: [[0x0002, [5, 5].pack("S<S<")],
                                                                        [0x0003, [0x0100, 0x0104].pack("S<S<")]])
-        expect(response_to(7).length).to eq(8)
+        expect(response_to(8).length).to eq(8)
         expect(walked_state(walker).services.first[:includes]).to eq([
           { start: 0x0005, end: 0x0005, uuid: custom_uuid },
           { start: 0x0100, end: 0x0104, uuid: nil },
@@ -806,9 +808,9 @@ describe BlueHydra::GattWalker do
           report = walker.run
 
           expect(report.outcome).to eq(:protected)
-          expect(request_summaries).to eq([[:mtu, 517], [:primary, 0x0001, 0xFFFF]])
-          expect(response_to(1)).to eq(codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: code))
-          expect(report.requests_sent).to eq(2)
+          expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
+          expect(response_to(2)).to eq(codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: code))
+          expect(report.requests_sent).to eq(3)
           expect(walked_state(walker).services).to be_empty
           expect(report.state).to be_nil
           expect_bearer_closed(walker, report)
@@ -856,7 +858,7 @@ describe BlueHydra::GattWalker do
         # the one descriptor range, then the two Identity_Set reads. No
         # request names a handle of the secondary service (0x0009..0x000C).
         expect(request_summaries).to eq([
-          [:mtu, 517], [:primary, 0x0001, 0xFFFF], [:primary, 0x0009, 0xFFFF],
+          [:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF], [:primary, 0x0009, 0xFFFF],
           [:secondary, 0x0001, 0xFFFF],
           [:includes, 0x0001, 0x0005], [:includes, 0x0003, 0x0005],
           [:characteristics, 0x0001, 0x0005], [:characteristics, 0x0004, 0x0005],
@@ -865,8 +867,8 @@ describe BlueHydra::GattWalker do
           [:descriptors, 0x0005, 0x0005],
           [:read, 0x0004], [:read, 0x0008]
         ])
-        expect(response_to(3)).to eq(codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: 0x10))
-        expect(report.requests_sent).to eq(14)
+        expect(response_to(4)).to eq(codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: 0x10))
+        expect(report.requests_sent).to eq(15)
 
         state = walked_state(walker)
         expect(state.partial).to be(false)
@@ -889,7 +891,7 @@ describe BlueHydra::GattWalker do
       end
 
       it "ends primary discovery partial on 0x10, walking what the secondary sweep finds (Requirement 6.6)" do
-        peer.answer_with_error(1, 0x10)
+        peer.answer_with_error(2, 0x10)
         walker = peer.build_walker
         report = walker.run
 
@@ -897,14 +899,14 @@ describe BlueHydra::GattWalker do
         # No second primary request; the secondary service is still found,
         # walked and its readable value read.
         expect(request_summaries).to eq([
-          [:mtu, 517], [:primary, 0x0001, 0xFFFF],
+          [:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF],
           [:secondary, 0x0001, 0xFFFF], [:secondary, 0x000D, 0xFFFF],
           [:includes, 0x0009, 0x000C],
           [:characteristics, 0x0009, 0x000C], [:characteristics, 0x000B, 0x000C],
           [:descriptors, 0x000C, 0x000C],
           [:read, 0x000B]
         ])
-        expect(response_to(1)).to eq(codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: 0x10))
+        expect(response_to(2)).to eq(codec::ErrorResponse.new(request_opcode: 0x10, handle: 0x0001, error_code: 0x10))
         state = walked_state(walker)
         expect(state.partial).to be(true)
         expect(state.services.map { |service| service.values_at(:type, :start, :end) }).to eq([[:secondary, 0x0009, 0x000C]])
@@ -919,8 +921,8 @@ describe BlueHydra::GattWalker do
     describe "a discovery response that cannot be used (Requirements 6.5, 6.6, 6.9, 6.13)" do
       # At ATT_MTU 23 the four primary services take two Read By Group Type
       # pages and the first service's four characteristics two Read By Type
-      # pages. Request 2 asks for the second primary page, from 0x000C, and
-      # only it carries the fourth service; request 6 asks for the first
+      # pages. Request 3 asks for the second primary page, from 0x000C, and
+      # only it carries the fourth service; request 7 asks for the first
       # characteristic page.
       let(:server_rx_mtu) { 23 }
       let(:db) do
@@ -937,20 +939,20 @@ describe BlueHydra::GattWalker do
         end
       end
 
-      # A Security_Error on request 2 is not on the first primary-service
+      # A Security_Error on request 3 is not on the first primary-service
       # request, so it makes the Walk partial rather than protected.
       [
-        ["handles that do not advance (the first page resent)", -> { peer.corrupt_page(2, :non_advancing) }],
-        ["a handle below the Starting Handle",                  -> { peer.corrupt_page(2, :handle_below_start) }],
-        ["handles that do not strictly increase",               -> { peer.corrupt_page(2, :non_increasing) }],
-        ["an End Group Handle below its own handle",            -> { peer.corrupt_page(2, :end_before_start) }],
-        ["a truncated page",                                    -> { peer.corrupt_page(2, :truncated) }],
-        ["a page with no entries",                              -> { peer.corrupt_page(2, :no_entries) }],
-        ["a page with a length no entry has",                   -> { peer.corrupt_page(2, :bad_length) }],
-        ["a response opcode that does not answer the request",  -> { peer.corrupt_page(2, :wrong_opcode) }],
-        ["Security_Error 0x05",                                 -> { peer.answer_with_error(2, 0x05) }],
-        ["Security_Error 0x0F",                                 -> { peer.answer_with_error(2, 0x0F) }],
-        ["Error Response 0x0E Unlikely Error",                  -> { peer.answer_with_error(2, 0x0E) }]
+        ["handles that do not advance (the first page resent)", -> { peer.corrupt_page(3, :non_advancing) }],
+        ["a handle below the Starting Handle",                  -> { peer.corrupt_page(3, :handle_below_start) }],
+        ["handles that do not strictly increase",               -> { peer.corrupt_page(3, :non_increasing) }],
+        ["an End Group Handle below its own handle",            -> { peer.corrupt_page(3, :end_before_start) }],
+        ["a truncated page",                                    -> { peer.corrupt_page(3, :truncated) }],
+        ["a page with no entries",                              -> { peer.corrupt_page(3, :no_entries) }],
+        ["a page with a length no entry has",                   -> { peer.corrupt_page(3, :bad_length) }],
+        ["a response opcode that does not answer the request",  -> { peer.corrupt_page(3, :wrong_opcode) }],
+        ["Security_Error 0x05",                                 -> { peer.answer_with_error(3, 0x05) }],
+        ["Security_Error 0x0F",                                 -> { peer.answer_with_error(3, 0x0F) }],
+        ["Error Response 0x0E Unlikely Error",                  -> { peer.answer_with_error(3, 0x0E) }]
       ].each do |why, script|
         it "ends primary discovery partial on #{why}, keeping and walking the first page's services" do
           instance_exec(&script)
@@ -960,7 +962,7 @@ describe BlueHydra::GattWalker do
           expect(report.outcome).to eq(:partial)
           # No third primary request, and every other procedure still runs.
           expect(request_summaries).to eq([
-            [:mtu, 517], [:primary, 0x0001, 0xFFFF], [:primary, 0x000C, 0xFFFF],
+            [:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF], [:primary, 0x000C, 0xFFFF],
             [:secondary, 0x0001, 0xFFFF],
             [:includes, 0x0001, 0x0009],
             [:characteristics, 0x0001, 0x0009], [:characteristics, 0x0007, 0x0009], [:characteristics, 0x0009, 0x0009],
@@ -978,10 +980,10 @@ describe BlueHydra::GattWalker do
       end
 
       [
-        ["a handle above the Ending Handle",              -> { peer.corrupt_page(6, :handle_above_end) }],
-        ["a declaration of a length no declaration has",  -> { peer.corrupt_page(6, :bad_declaration) }],
-        ["Security_Error 0x08",                           -> { peer.answer_with_error(6, 0x08) }],
-        ["Security_Error 0x0C",                           -> { peer.answer_with_error(6, 0x0C) }]
+        ["a handle above the Ending Handle",              -> { peer.corrupt_page(7, :handle_above_end) }],
+        ["a declaration of a length no declaration has",  -> { peer.corrupt_page(7, :bad_declaration) }],
+        ["Security_Error 0x08",                           -> { peer.answer_with_error(7, 0x08) }],
+        ["Security_Error 0x0C",                           -> { peer.answer_with_error(7, 0x0C) }]
       ].each do |why, script|
         it "ends a service's characteristic discovery partial on #{why} and walks the other services" do
           instance_exec(&script)
@@ -992,7 +994,8 @@ describe BlueHydra::GattWalker do
           # The first service's characteristic procedure ends at its first
           # page, so it has no characteristic and no descriptor range.
           expect(request_summaries).to eq([
-            [:mtu, 517], [:primary, 0x0001, 0xFFFF], [:primary, 0x000C, 0xFFFF], [:primary, 0x000D, 0xFFFF],
+            [:mtu, 517], [:hash, 0x0001, 0xFFFF],
+            [:primary, 0x0001, 0xFFFF], [:primary, 0x000C, 0xFFFF], [:primary, 0x000D, 0xFFFF],
             [:secondary, 0x0001, 0xFFFF],
             [:includes, 0x0001, 0x0009], [:characteristics, 0x0001, 0x0009],
             [:includes, 0x000A, 0x000A], [:characteristics, 0x000A, 0x000A],
@@ -1009,14 +1012,14 @@ describe BlueHydra::GattWalker do
       end
 
       it "records disconnected, not partial, when the Link drops after a page that made the Walk partial" do
-        peer.corrupt_page(2, :non_advancing)
-        peer.drop_link_after(6) # responses 0 to 5 read: up to the first characteristic page
+        peer.corrupt_page(3, :non_advancing)
+        peer.drop_link_after(7) # responses 0 to 6 read: up to the first characteristic page
         walker = peer.build_walker
         report = walker.run
 
         expect(report.outcome).to eq(:disconnected)
         expect(request_summaries.last).to eq([:characteristics, 0x0007, 0x0009])
-        expect(peer.requests.map(&:lost)).to eq([false] * 6 + [true])
+        expect(peer.requests.map(&:lost)).to eq([false] * 7 + [true])
         # The live WalkState, with what was discovered before the drop and the
         # interrupted page still at the head of the worklist.
         state = report.state
@@ -1045,12 +1048,13 @@ describe BlueHydra::GattWalker do
     #   discovered service starts at), characteristics (declaration and value
     #   handle, properties, UUID) and descriptors (handle, UUID)
     #   (Requirements 6.1 to 6.4, 6.8, 6.11);
-    # - sends its one Exchange MTU Request first and after it only Read By
-    #   Group Type for 0x2800/0x2801, Read By Type for 0x2802/0x2803 or an
-    #   Identity_Set UUID, Find Information with start <= end, and Read or
-    #   Read Blob of a handle Requirement 7.2 allows: a readable Identity_Set
-    #   value and, with read_all, any other readable value or its 0x2904, in
-    #   a discovered service;
+    # - sends its one Exchange MTU Request first, the Database Hash read
+    #   (Read By Type 0x2B2A over the whole range) second, and after them
+    #   only Read By Group Type for 0x2800/0x2801, Read By Type for
+    #   0x2802/0x2803 or an Identity_Set UUID, Find Information with start <=
+    #   end, and Read or Read Blob of a handle Requirement 7.2 allows: a
+    #   readable Identity_Set value and, with read_all, any other readable
+    #   value or its 0x2904, in a discovered service;
     # - runs exactly the discovery procedures the discovered services call
     #   for, each from its range start and none for an empty descriptor
     #   range, primary before secondary, both before any include or
@@ -1218,6 +1222,8 @@ describe BlueHydra::GattWalker do
         problems  = []
 
         expect(requests.first.pdu).to eq(codec::ExchangeMtuRequest.new(mtu: 517))
+        expect(requests[1].pdu)
+          .to eq(codec::ReadByTypeRequest.new(start_handle: 0x0001, end_handle: 0xFFFF, uuid: codec.uuid16(0x2B2A)))
         requests.drop(1).each do |request|
           unless allowed.(request.pdu, reads)
             problems << "request #{request.index} is not one Requirement 7.2 allows: #{request.pdu.inspect}"
@@ -1320,9 +1326,10 @@ describe BlueHydra::GattWalker do
     end
   end
 
-  # Plan.hash_check (Requirements 4.4 to 4.6). The database is one service
-  # holding a readable Database Hash, so the full Walk a hash check falls
-  # through to also reads that hash as an Identity_Set value.
+  # A full Walk's opening Database Hash read against the hash an earlier Walk
+  # recorded (Plan.full with an expected_hash; Requirements 4.4 to 4.6). The
+  # database is one service holding a readable Database Hash, so a Walk that
+  # goes on in full also reads that hash as an Identity_Set value.
   describe "the Database Hash check (Requirements 4.4 to 4.6)" do
     recorded = "00112233445566778899aabbccddeeff"
 
@@ -1343,7 +1350,22 @@ describe BlueHydra::GattWalker do
     let(:hash_request) do
       codec::ReadByTypeRequest.new(start_handle: 0x0001, end_handle: 0xFFFF, uuid: codec.uuid16(0x2B2A))
     end
-    let(:plan) { BlueHydra::GattWalker::Plan.hash_check(recorded_hash) }
+    let(:plan) { BlueHydra::GattWalker::Plan.full(expected_hash: recorded_hash, on_unavailable: :walk) }
+    let(:retry_plan) { BlueHydra::GattWalker::Plan.full(expected_hash: recorded_hash, on_unavailable: :retry) }
+
+    it "refuses a plan that is not a recorded hash or nil, an unknown on_unavailable, and :retry with no hash" do
+      plans = BlueHydra::GattWalker::Plan
+      expect { plans.full(expected_hash: :recorded) }.to raise_error(ArgumentError, /expected_hash/)
+      expect { plans.full(expected_hash: recorded_hash, on_unavailable: :skip) }.to raise_error(ArgumentError, /on_unavailable/)
+      expect { plans.full(on_unavailable: :retry) }.to raise_error(ArgumentError, /needs an expected_hash/)
+      battery = BlueHydra::GattWalker::RefreshTarget.new(kind: :value, value_handle: 0x0003,
+                                                         uuid: codec.uuid16(0x2A19), presentation_format: nil)
+      expect { plans.full(expected_hash: recorded_hash, refresh: nil) }.to raise_error(ArgumentError, /refresh must be/)
+      expect { plans.full(expected_hash: recorded_hash, refresh: [0x0003]) }.to raise_error(ArgumentError, /refresh must be/)
+      expect { plans.full(refresh: [battery]) }.to raise_error(ArgumentError, /refresh targets need an expected_hash/)
+      expect(plans.full).to have_attributes(kind: :full, expected_hash: nil, on_unavailable: :walk, state: nil,
+                                            refresh: [])
+    end
 
     it "records unchanged after exactly two client requests when the hash equals the recorded one (Requirement 4.5)" do
       walker = peer.build_walker(plan: plan)
@@ -1356,6 +1378,7 @@ describe BlueHydra::GattWalker do
       expect(report.hash_changed).to be(false)
       expect(report.state).to be_nil
       expect(walked_state(walker)).to be_nil
+      expect(logged(:debug)).to eq(["gatt: #{address} Database Hash unchanged: full Walk skipped"])
       expect_bearer_closed(walker, report)
     end
 
@@ -1406,6 +1429,39 @@ describe BlueHydra::GattWalker do
           expect(logged(:debug)).to include(a_string_including("#{address} Database Hash").and(a_string_ending_with("full Walk")))
           expect_bearer_closed(walker, report)
         end
+
+        # A device that has a hash and cannot be read this time gets one more
+        # Link before it is walked in full; a hash that differs is a change.
+        unless hash_changed
+          it "ends hash-retry after the hash read, sending nothing more, when the plan asks for a retry" do
+            instance_exec(&script)
+            walker = peer.build_walker(plan: retry_plan)
+            report = walker.run
+
+            expect(report.outcome).to eq(:"hash-retry")
+            expect(peer.requests.map(&:pdu)).to eq([codec::ExchangeMtuRequest.new(mtu: 517), hash_request])
+            expect(report.requests_sent).to eq(2)
+            expect(report.hash_changed).to be(false)
+            expect(report.database_hash).to be_nil
+            expect(report.state).to be_nil
+            expect(walked_state(walker)).to be_nil
+            expect(logged(:debug)).to contain_exactly(
+              a_string_starting_with("gatt: #{address} Database Hash unavailable (")
+                .and(a_string_ending_with("): retrying on the next Link"))
+            )
+            expect_bearer_closed(walker, report)
+          end
+        else
+          it "walks in full when the plan asks for a retry, as a hash that differs is a change, not a failed read" do
+            walker = peer.build_walker(plan: retry_plan)
+            report = walker.run
+
+            expect(report.outcome).to eq(:complete)
+            expect(request_summaries.first(3)).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
+            expect(report.hash_changed).to be(true)
+            expect(report.database_hash).to eq(reported)
+          end
+        end
       end
     end
 
@@ -1425,6 +1481,218 @@ describe BlueHydra::GattWalker do
         expect(report.state).to be_nil
         expect_bearer_closed(walker, report)
       end
+    end
+  end
+
+  # A complete Walk names the values a later Link re-reads while the hash
+  # matches (refresh_targets), and a full plan carrying them re-reads them at
+  # their handles instead of discovering. The database holds one of each
+  # kind the selection treats differently: Identity_Set values in Generic
+  # Access and Device Information, a Generic Access link-configuration value
+  # (RPA Only), the Database Hash, Client Supported Features and Server
+  # Supported Features in Generic Attribute, and a Battery Level with a
+  # Presentation Format.
+  describe "re-reading values while the Database Hash matches" do
+    recorded = "00112233445566778899aabbccddeeff"
+    battery_format = [0x04, 0x00, 0xAD, 0x27, 0x01, 0x00, 0x00]
+
+    let(:recorded_hash) { recorded }
+    let(:device_name) { "Sensor A" }
+    let(:firmware_read_error) { nil }
+    let(:db) do
+      name     = device_name
+      fw_error = firmware_read_error
+      hash     = [recorded].pack("H*")
+      GattDatabase.build do
+        primary 0x1800 do
+          characteristic 0x2A00, value: name
+          characteristic 0x2A01, value: [0xC1, 0x03]
+          characteristic 0x2AC9, value: [0x00]
+        end
+        primary 0x1801 do
+          characteristic 0x2B2A, value: hash
+          characteristic 0x2B29, value: [0x00]
+          characteristic 0x2B3A, value: [0x01]
+        end
+        primary 0x180A do
+          characteristic 0x2A26, value: "1.0", read_error: fw_error
+        end
+        primary 0x180F do
+          characteristic 0x2A19, props: [:read, :notify], value: [0x32] do
+            descriptor 0x2904, value: battery_format
+          end
+        end
+      end
+    end
+
+    def handle_of(uuid16)
+      db.characteristics.find { |char| char.uuid == codec.uuid16(uuid16) }.value_handle
+    end
+
+    # The value handles re-read, ascending: Device Name, Appearance, Server
+    # Supported Features, Firmware Revision and Battery Level.
+    def reread_handles
+      [0x2A00, 0x2A01, 0x2B3A, 0x2A26, 0x2A19].map { |uuid16| handle_of(uuid16) }.sort
+    end
+
+    # The report of a complete Walk of db on a peer of its own, so the let
+    # peer serves only the Walk under test.
+    def complete_walk(**overrides)
+      first  = FakeAttPeer.new(db, clock: clock, server_rx_mtu: server_rx_mtu)
+      report = first.build_walker(**overrides).run
+      expect(first.violations).to be_empty
+      expect(report.outcome).to eq(:complete)
+      report
+    end
+
+    def refresh_plan(targets, expected_hash: recorded_hash)
+      BlueHydra::GattWalker::Plan.full(expected_hash: expected_hash, on_unavailable: :walk, refresh: targets)
+    end
+
+    it "takes from a complete Walk every value it read but the link configuration and the Generic Attribute ones" do
+      target = BlueHydra::GattWalker::RefreshTarget
+      format = BlueHydra::ValueDecoder.parse_presentation_format(battery_format.pack("C*"))
+      expect(format).not_to be_nil
+      expect(complete_walk.refresh_targets).to eq([
+        target.new(kind: :identity, value_handle: handle_of(0x2A00), uuid: codec.uuid16(0x2A00), presentation_format: nil),
+        target.new(kind: :identity, value_handle: handle_of(0x2A01), uuid: codec.uuid16(0x2A01), presentation_format: nil),
+        target.new(kind: :value,    value_handle: handle_of(0x2B3A), uuid: codec.uuid16(0x2B3A), presentation_format: nil),
+        target.new(kind: :identity, value_handle: handle_of(0x2A26), uuid: codec.uuid16(0x2A26), presentation_format: nil),
+        target.new(kind: :value,    value_handle: handle_of(0x2A19), uuid: codec.uuid16(0x2A19), presentation_format: format)
+      ])
+    end
+
+    it "takes only the Identity_Set values with gatt_read_all false, as no other value is read" do
+      expect(complete_walk(read_all: false).refresh_targets.map(&:value_handle))
+        .to eq([handle_of(0x2A00), handle_of(0x2A01), handle_of(0x2A26)])
+    end
+
+    context "when the Walk is not complete" do
+      let(:firmware_read_error) { 0x0E }
+
+      it "names no targets for partial, protected or disconnected" do
+        expect(peer.build_walker.run).to have_attributes(outcome: :partial, refresh_targets: [])
+
+        protected_peer = FakeAttPeer.new(db, clock: clock).security_error_on_first_primary
+        expect(protected_peer.build_walker.run).to have_attributes(outcome: :protected, refresh_targets: [])
+        dropped_peer = FakeAttPeer.new(db, clock: clock).drop_link_after(4)
+        expect(dropped_peer.build_walker.run).to have_attributes(outcome: :disconnected, refresh_targets: [])
+        expect(protected_peer.violations + dropped_peer.violations).to be_empty
+      end
+    end
+
+    it "re-reads each target at its handle after the hash, sending nothing else, and ends refreshed" do
+      complete = complete_walk
+      walker   = peer.build_walker(plan: refresh_plan(complete.refresh_targets))
+      report   = walker.run
+
+      expect(report.outcome).to eq(:refreshed)
+      expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], *reread_handles.map { |h| [:read, h] }])
+      expect(report.requests_sent).to eq(7)
+      expect(report).to have_attributes(database_hash: recorded, hash_changed: false, state: nil, services: [],
+                                        characteristics: [], refresh_targets: [],
+                                        outstanding: { procedures: [], reads: [] })
+      expect(report.identity).to eq(complete.identity.except(:database_hash))
+      expect(report.identity).to include(device_name: "Sensor A", firmware_revision: "1.0")
+      # Each as the complete Walk's entry renders it, so an unchanged value
+      # patches to the same entry.
+      expect(report.refreshed_values).to eq(
+        complete.characteristics.select { |entry| reread_handles.include?(entry[:value_handle]) }
+                .map { |entry| entry.slice(:value_handle, :value, :value_encoding, :raw_hex) }
+      )
+      expect(report.refreshed_values.last).to eq(value_handle: handle_of(0x2A19), value: "50",
+                                                 value_encoding: "format:uint8;unit:0x27ad", raw_hex: "32")
+      expect(logged(:debug))
+        .to include("gatt: #{address} Database Hash unchanged: full Walk skipped, re-reading 5 value(s)")
+      expect_bearer_closed(walker, report)
+    end
+
+    context "at ATT_MTU 23 with a Device Name longer than one part" do
+      let(:server_rx_mtu) { 23 }
+      let(:device_name) { "Sensor with a name longer than one part" }
+
+      it "continues the re-read with Read Blob, as the Walk's own read does" do
+        targets = complete_walk.refresh_targets
+        report  = peer.build_walker(plan: refresh_plan(targets)).run
+
+        expect(report.outcome).to eq(:refreshed)
+        name = handle_of(0x2A00)
+        expect(request_summaries.first(5)).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:read, name],
+                                                  [:read_blob, name, 22], [:read, handle_of(0x2A01)]])
+        expect(report.identity[:device_name]).to eq("Sensor with a name longer than one part")
+      end
+    end
+
+    # Request 3 is the Appearance re-read, after Device Name's at request 2.
+    [
+      ["a Security_Error",          "protected", -> { peer.answer_with_error(3, 0x05) }],
+      ["Error Response 0x0E",       "error",     -> { peer.answer_with_error(3, 0x0E) }],
+      ["Error Response 0x01",       "error",     -> { peer.answer_with_error(3, 0x01) }],
+      ["a mismatched response",     "error",     -> { peer.corrupt_page(3, :wrong_opcode) }],
+      ["a 3-octet Appearance",      "malformed", -> { peer.answer_with(3, codec::ReadResponse.new(value: "\x01\x02\x03")) }]
+    ].each do |answer, status, script|
+      it "walks in full on the same bearer when a re-read is answered with #{answer}, and keeps the hash" do
+        targets = complete_walk.refresh_targets
+        instance_exec(&script)
+        walker = peer.build_walker(plan: refresh_plan(targets))
+        report = walker.run
+
+        expect(report.outcome).to eq(:complete)
+        expect(request_summaries.first(5)).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:read, handle_of(0x2A00)],
+                                                  [:read, handle_of(0x2A01)], [:primary, 0x0001, 0xFFFF]])
+        expect(peer.requests.map(&:pdu).grep(codec::ExchangeMtuRequest).size).to eq(1)
+        expect(peer.open_count).to eq(1)
+        expect(report).to have_attributes(hash_changed: false, database_hash: recorded, refreshed_values: [])
+        state = walked_state(walker)
+        expect(state.database_hash).to eq(recorded)
+        expect(discovered(state)).to eq(db.expected_discovery)
+        expect(report.characteristics.size).to eq(db.characteristics.size)
+        expect(logged(:debug)).to include(format("gatt: %s re-read at 0x%04x ended %s: full Walk", address,
+                                                 handle_of(0x2A01), status))
+        expect_bearer_closed(walker, report)
+      end
+    end
+
+    [
+      [:disconnected, "the Link drops",     -> { peer.drop_link_after(3) }],
+      [:timeout,      "Walk_Bound expires", -> { peer.delay_response(3, Float::INFINITY) }]
+    ].each do |outcome, why, script|
+      it "records #{outcome} with no state, identity or value when #{why} during the re-reads" do
+        targets = complete_walk.refresh_targets
+        instance_exec(&script)
+        walker = peer.build_walker(plan: refresh_plan(targets))
+        report = walker.run
+
+        expect(report.outcome).to eq(outcome)
+        expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:read, handle_of(0x2A00)],
+                                         [:read, handle_of(0x2A01)]])
+        expect(report).to have_attributes(state: nil, identity: {}, refreshed_values: [], services: [],
+                                          characteristics: [], refresh_targets: [], database_hash: recorded,
+                                          outstanding: { procedures: [], reads: [] })
+        expect_bearer_closed(walker, report)
+      end
+    end
+
+    it "walks in full, re-reading nothing first, when the hash differs or cannot be read" do
+      targets = complete_walk.refresh_targets
+      changed = refresh_plan(targets, expected_hash: "ffeeddccbbaa99887766554433221100")
+      expect(peer.build_walker(plan: changed).run).to have_attributes(outcome: :complete, hash_changed: true,
+                                                                      refreshed_values: [])
+      expect(request_summaries.first(3)).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
+
+      unreadable = FakeAttPeer.new(db, clock: clock).answer_with_error(1, 0x0E)
+      expect(unreadable.build_walker(plan: refresh_plan(targets)).run)
+        .to have_attributes(outcome: :complete, hash_changed: false, refreshed_values: [])
+      expect(request_summaries(unreadable).first(3))
+        .to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
+      expect(unreadable.violations).to be_empty
+    end
+
+    it "ends unchanged after the hash read, logging as before, when the plan has no targets" do
+      report = peer.build_walker(plan: refresh_plan([])).run
+
+      expect(report).to have_attributes(outcome: :unchanged, requests_sent: 2, refreshed_values: [])
+      expect(logged(:debug)).to eq(["gatt: #{address} Database Hash unchanged: full Walk skipped"])
     end
   end
 
@@ -1481,8 +1749,8 @@ describe BlueHydra::GattWalker do
     ]
 
     let(:plain_requests) do
-      [[:mtu, 517], [:primary, 0x0001, 0xFFFF], [:primary, 0x0004, 0xFFFF], [:secondary, 0x0001, 0xFFFF],
-       [:includes, 0x0001, 0x0003], [:characteristics, 0x0001, 0x0003], [:characteristics, 0x0003, 0x0003],
+      [[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF], [:primary, 0x0004, 0xFFFF],
+       [:secondary, 0x0001, 0xFFFF], [:includes, 0x0001, 0x0003], [:characteristics, 0x0001, 0x0003], [:characteristics, 0x0003, 0x0003],
        [:read, 0x0003]]
     end
     # The fake-clock time of each on_peer_request call.
@@ -1493,24 +1761,25 @@ describe BlueHydra::GattWalker do
       peer.build_walker(on_peer_request: -> { calls << clock.now }, **overrides)
     end
 
-    # Request 1's response comes 0.5 s after it, so a reply that goes out
-    # before then went out while request 1 was outstanding.
+    # Request 2's response (the first primary page) comes 0.5 s after it, so
+    # a reply that goes out before then went out while request 2 was
+    # outstanding.
     peer_pdus.each do |what, pdu, reply, requirement|
       verb = reply ? "answers" : "discards"
-      it "#{verb} #{what} during the wait for request 1 and still takes request 1's response (Requirement #{requirement})" do
-        peer.delay_response(1, 0.5)
-        peer.inject_peer_pdu(pdu, before_request: 1)
+      it "#{verb} #{what} during the wait for request 2 and still takes request 2's response (Requirement #{requirement})" do
+        peer.delay_response(2, 0.5)
+        peer.inject_peer_pdu(pdu, before_request: 2)
         walker = counting_walker
         report = walker.run
         injection = peer.injections.first
 
         expect(report.outcome).to eq(:complete)
-        # Request 1 was neither resent nor answered by the peer's PDU: its
+        # Request 2 was neither resent nor answered by the peer's PDU: its
         # own response came next, carried the service, and the Walk went on
         # as it would have without the PDU.
-        expect(peer.delivered.first(3).map { |pdu_read| [pdu_read.kind, pdu_read.request_index] })
-          .to eq([[:response, 0], [:peer, nil], [:response, 1]])
-        expect(response_to(1)).to be_a(codec::ReadByGroupTypeResponse)
+        expect(peer.delivered.first(4).map { |pdu_read| [pdu_read.kind, pdu_read.request_index] })
+          .to eq([[:response, 0], [:response, 1], [:peer, nil], [:response, 2]])
+        expect(response_to(2)).to be_a(codec::ReadByGroupTypeResponse)
         expect(request_summaries).to eq(plain_requests)
         expect(report.requests_sent).to eq(plain_requests.size)
         expect(report.services.map { |service| service[:start] }).to eq([0x0001])
@@ -1519,13 +1788,13 @@ describe BlueHydra::GattWalker do
         if reply
           expect(peer.peer_received.map(&:pdu)).to eq([reply])
           expect(injection.reply).to eq(peer.peer_received.first)
-          # Inside request 1's wait: after request 1 and before request 2
-          # went out, at the moment the PDU was read, ahead of request 1's
+          # Inside request 2's wait: after request 2 and before request 3
+          # went out, at the moment the PDU was read, ahead of request 2's
           # response (Requirement 8.6).
-          expect(peer.received.index(injection.reply)).to eq(2)
+          expect(peer.received.index(injection.reply)).to eq(3)
           expect(injection.reply.at).to eq(injection.delivered_at)
           expect(injection.reply.at).to be <= injection.queued_at + 1.0
-          expect(injection.reply.at).to be < peer.delivered[2].at
+          expect(injection.reply.at).to be < peer.delivered[3].at
           expect(peer_request_calls).to eq([injection.reply.at])
         else
           expect(injection.delivered_at).not_to be_nil
@@ -1541,7 +1810,7 @@ describe BlueHydra::GattWalker do
       # Spread over three of the walker's waits: the first primary page, the
       # secondary procedure and the Device Name read.
       peer_pdus.each_with_index do |(_what, pdu, _reply), index|
-        peer.inject_peer_pdu(pdu, before_request: [1, 3, 7][index % 3])
+        peer.inject_peer_pdu(pdu, before_request: [2, 4, 8][index % 3])
       end
       walker = counting_walker
       report = walker.run
@@ -1560,7 +1829,7 @@ describe BlueHydra::GattWalker do
 
     it "ends the Walk disconnected, counting no peer request, when sending a reply finds the Link gone (Requirement 6.10)" do
       peer.inject_peer_pdu(codec::ReadByGroupTypeRequest.new(start_handle: 0x0001, end_handle: 0xFFFF,
-                                                             uuid: codec.uuid16(0x2800)), before_request: 1)
+                                                             uuid: codec.uuid16(0x2800)), before_request: 2)
       fail_send(Errno::EPIPE) { |raw| raw.getbyte(0) == 0x01 }
       walker = counting_walker
       report = walker.run
@@ -1568,12 +1837,12 @@ describe BlueHydra::GattWalker do
       expect(report.outcome).to eq(:disconnected)
       expect(peer_request_calls).to be_empty
       expect(peer.peer_received).to be_empty
-      # Nothing after the failed reply: request 1's response was never read
+      # Nothing after the failed reply: request 2's response was never read
       # and no other request went out.
-      expect(request_summaries).to eq([[:mtu, 517], [:primary, 0x0001, 0xFFFF]])
-      expect(peer.delivered.map(&:kind)).to eq(%i[response peer])
-      expect(call_names.count(:send)).to eq(2)
-      expect(report.requests_sent).to eq(2)
+      expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
+      expect(peer.delivered.map(&:kind)).to eq(%i[response response peer])
+      expect(call_names.count(:send)).to eq(3)
+      expect(report.requests_sent).to eq(3)
       expect(report.state).to equal(walked_state(walker))
       expect(report.outstanding[:procedures].first).to eq(kind: :primary, start: 0x0001, end: 0xFFFF, next: 0x0001)
       expect(logged(:warn) + logged(:error)).to be_empty
@@ -1599,10 +1868,10 @@ describe BlueHydra::GattWalker do
 
       # [when the peer sends it, its Client Rx MTU, the ATT_MTU from then on]
       [
-        [1,   40,  40, "after our exchange"],
+        [2,   40,  40, "after our exchange"],
         [0,   40,  40, "before our exchange is answered"],
-        [1,   10,  23, "below 23, floored at 23"],
-        [1,  600, 517, "above our own 517"]
+        [2,   10,  23, "below 23, floored at 23"],
+        [2,  600, 517, "above our own 517"]
       ].each do |before_request, client_rx, att_mtu, why|
         it "pages at ATT_MTU #{att_mtu} for a Client Rx MTU of #{client_rx} sent #{why}" do
           peer.inject_peer_pdu(codec::ExchangeMtuRequest.new(mtu: client_rx), before_request: before_request)
@@ -1639,8 +1908,8 @@ describe BlueHydra::GattWalker do
 
       it "sends no Att_Server reply, no Handle Value Confirmation and no further request" do
         peer.inject_peer_pdu(codec::ReadByGroupTypeRequest.new(start_handle: 0x0001, end_handle: 0xFFFF,
-                                                               uuid: codec.uuid16(0x2800)), before_request: 1)
-        peer.inject_peer_pdu(codec::HandleValueIndication.new(handle: 0x0003, value: "\x01".b), before_request: 1)
+                                                               uuid: codec.uuid16(0x2800)), before_request: 2)
+        peer.inject_peer_pdu(codec::HandleValueIndication.new(handle: 0x0003, value: "\x01".b), before_request: 2)
         walker = counting_walker(stopping: stopping)
         report = walker.run
 
@@ -1648,11 +1917,11 @@ describe BlueHydra::GattWalker do
         expect(peer.injections.map(&:delivered_at)).to all(be_a(Float))
         expect(peer.peer_received).to be_empty
         expect(peer_request_calls).to be_empty
-        # Request 1's response was still read; nothing was sent after it.
-        expect(response_to(1)).to be_a(codec::ReadByGroupTypeResponse)
-        expect(request_summaries).to eq([[:mtu, 517], [:primary, 0x0001, 0xFFFF]])
-        expect(call_names.count(:send)).to eq(2)
-        expect(report.requests_sent).to eq(2)
+        # Request 2's response was still read; nothing was sent after it.
+        expect(response_to(2)).to be_a(codec::ReadByGroupTypeResponse)
+        expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
+        expect(call_names.count(:send)).to eq(3)
+        expect(report.requests_sent).to eq(3)
         expect_bearer_closed(walker, report)
       end
 
@@ -1680,9 +1949,9 @@ describe BlueHydra::GattWalker do
     # case quick (0 to 8 services, 0 to 6 characteristics each, 0 to 2
     # descriptors, values of 0 to 100 octets, so Read Blobs occur at ATT_MTU
     # 23), any Server Rx MTU, read_all true or false, Walk_Bound 10 s or
-    # 60 s, a fresh Walk under Plan.full or Plan.hash_check (against the
-    # database's own Database Hash when it has one, so the check sometimes
-    # ends the Walk unchanged, otherwise against a hash it cannot have), cut
+    # 60 s, a fresh Walk under Plan.full with or without an expected hash
+    # (the database's own Database Hash when it has one, so the hash read
+    # sometimes ends the Walk unchanged, otherwise a hash it cannot have), cut
     # or not at a random request by a Link drop or a response that never
     # comes, and then, when it reported a Resume_State, a Plan.resume Walk of
     # it, cut or not the same way, against a peer that misbehaves at random
@@ -1733,7 +2002,7 @@ describe BlueHydra::GattWalker do
     # i is sent so that a corruption is resolved against the answer the
     # database gives that request (pick chooses among the modes it allows);
     # one replacement per index, the last listed. Indices mostly fall in 0..6
-    # (corruptions in 1..16) so that they land on requests the Walk sends; an
+    # (corruptions in 1..17) so that they land on requests the Walk sends; an
     # index past the Walk's last request does nothing. A plain Array is not
     # shrinkable in rantly, so a failing case is printed as generated.
     it "Property 16: every PDU sent on a fresh or resumed Walk carries an allowlisted opcode, whatever the peer sends or answers" do
@@ -1904,10 +2173,10 @@ describe BlueHydra::GattWalker do
              [1, proc { choose(0, 22, 518, 0xFFFF) }])
       }
       # Request indices: mostly early ones, so that they land on requests the
-      # Walk sends, requests 1 and 2 (the first primary-service request of a
-      # full Walk and of a hash check that fell through, Requirement 6.7)
-      # more often than the rest.
-      index  = proc { freq([2, :literal, 1], [1, :literal, 2], [3, proc { range(0, 6) }], [2, proc { range(0, 60) }]) }
+      # Walk sends, requests 1 and 2 (a full Walk's Database Hash read and its
+      # first primary-service request, Requirement 6.7) more often than the
+      # rest, the primary-service one most.
+      index  = proc { freq([1, :literal, 1], [2, :literal, 2], [3, proc { range(0, 6) }], [2, proc { range(0, 60) }]) }
       handle = proc { freq([3, proc { range(1, 0x40) }], [1, proc { range(0, 0xFFFF) }]) }
       octets = proc { array(range(0, 24)) { range(0, 255) }.pack("C*") }
       uuid   = proc {
@@ -1965,12 +2234,12 @@ describe BlueHydra::GattWalker do
              # Corruptions reach past the service pages so that include,
              # characteristic and descriptor pages, whose Ending Handle is
              # below 0xFFFF, get their share.
-             [4, proc { [:corrupt, freq([1, proc { range(1, 6) }], [2, proc { range(1, 16) }]), range(0, 99)] }],
+             [4, proc { [:corrupt, freq([1, proc { range(1, 7) }], [2, proc { range(1, 17) }]), range(0, 99)] }],
              [2, proc { [:raw, call(index), [choose(*response_opcodes)].pack("C") + call(octets)] }])
       }
-      # A hash check against a hash the database cannot have falls through to
-      # a full Walk, so half the Walks starting as one costs little.
-      plan = proc { choose(:full, :hash_check) }
+      # A Walk expecting a hash the database cannot have goes on in full, so
+      # giving half the Walks an expected hash costs little.
+      plan = proc { choose(:full, :full_with_expected_hash) }
       cut  = proc { freq([2, :literal, nil], [2, proc { [:drop, call(index)] }], [1, proc { [:timeout, call(index)] }]) }
 
       property_of {
@@ -1980,10 +2249,10 @@ describe BlueHydra::GattWalker do
         db         = GattDatabase.generate(seed, **db_options)
         clock      = FakeClock.new
         first_plan =
-          if plan_kind == :hash_check
+          if plan_kind == :full_with_expected_hash
             served_hash = db.characteristics.find { |char| GattDatabase.same_uuid?(char.uuid, database_hash) }
             recorded    = served_hash&.value&.bytesize == 16 ? served_hash.value.unpack1("H*") : format("%032x", seed)
-            BlueHydra::GattWalker::Plan.hash_check(recorded)
+            BlueHydra::GattWalker::Plan.full(expected_hash: recorded, on_unavailable: :walk)
           else
             BlueHydra::GattWalker::Plan.full
           end
@@ -2021,7 +2290,7 @@ describe BlueHydra::GattWalker do
           modes.each { |mode| seen[:"corrupt_#{mode}"] += 1 }
           seen[:read_blob] += 1 if served.requests.any? { |request| request.pdu.is_a?(att::ReadBlobRequest) }
           if served.requests.any? { |request| request.pdu.is_a?(att::ReadByTypeRequest) && GattDatabase.same_uuid?(request.pdu.uuid, database_hash) }
-            seen[:hash_checked] += 1
+            seen[:hash_read_sent] += 1
           end
         end
 
@@ -2051,12 +2320,12 @@ describe BlueHydra::GattWalker do
       }
 
       # Every non-response opcode reached some Walk's Att_Server. A hash
-      # check ending unchanged (fresh_unchanged) is tallied but not required:
-      # it needs a database holding a readable 16-octet Database Hash, rare
-      # at this size, and sends no opcode a hash check that falls through
-      # does not.
+      # read ending the Walk unchanged (fresh_unchanged) is tallied but not
+      # required: it needs a database holding a readable 16-octet Database
+      # Hash, rare at this size, and sends no opcode a Walk that goes on in
+      # full does not.
       expect(peer_opcodes - injected_opcodes.to_a).to be_empty
-      expect(seen.keys).to include(:full, :hash_check, :hash_checked, :resumed, :nothing_to_resume,
+      expect(seen.keys).to include(:full, :full_with_expected_hash, :hash_read_sent, :resumed, :nothing_to_resume,
                                    :fresh_complete, :fresh_partial, :fresh_protected, :fresh_timeout,
                                    :fresh_disconnected, :resumed_complete, :resumed_timeout, :resumed_disconnected,
                                    :peer_pdu_read, :peer_pdu_discarded, :peer_request_answered,
@@ -2072,9 +2341,9 @@ describe BlueHydra::GattWalker do
 
   # A Walk ending before its end (Requirements 3.4, 3.5, 6.10, 6.13). At
   # ATT_MTU 23 the four primary services take two Read By Group Type pages:
-  # request 1 from 0x0001, request 2 from 0x000C, and request 3, from
-  # 0x000D, is answered 0x0A. The examples that cut the Walk at request 3
-  # leave the same worklist: primary discovery at 0x000D at its head, the
+  # after the Database Hash read (request 1), request 2 from 0x0001, request
+  # 3 from 0x000C, and request 4, from 0x000D, is answered 0x0A. The examples
+  # that cut the Walk at request 4 leave the same worklist: primary discovery at 0x000D at its head, the
   # four services found, no characteristic yet.
   describe "a Walk cut short" do
     let(:server_rx_mtu) { 23 }
@@ -2092,16 +2361,17 @@ describe BlueHydra::GattWalker do
       end
     end
     let(:deadline) { clock.now + 10.0 }
-    let(:requests_to_3) do
-      [[:mtu, 517], [:primary, 0x0001, 0xFFFF], [:primary, 0x000C, 0xFFFF], [:primary, 0x000D, 0xFFFF]]
+    let(:requests_to_last_primary_page) do
+      [[:mtu, 517], [:hash, 0x0001, 0xFFFF],
+       [:primary, 0x0001, 0xFFFF], [:primary, 0x000C, 0xFFFF], [:primary, 0x000D, 0xFFFF]]
     end
 
     # The Walk ended +outcome+ with +sent+ client requests on the bearer,
-    # holding what it found before request 3 and that request's page still
+    # holding what it found before request 4 and that request's page still
     # to ask for, and sent nothing after.
-    def expect_cut_at_request_3(walker, report, outcome, sent:)
+    def expect_cut_at_last_primary_page(walker, report, outcome, sent:)
       expect(report.outcome).to eq(outcome)
-      expect(request_summaries).to eq(requests_to_3.first(sent))
+      expect(request_summaries).to eq(requests_to_last_primary_page.first(sent))
       expect(report.requests_sent).to eq(sent)
       expect(call_names.count(:send)).to eq(sent)
       expect(report.state).to equal(walked_state(walker))
@@ -2117,14 +2387,14 @@ describe BlueHydra::GattWalker do
     end
 
     describe "by Walk_Bound (Requirement 3.4)" do
-      it "records timeout when request 3 is still unanswered as Walk_Bound expires, sending nothing after" do
-        peer.delay_response(2, 9.5)
-        peer.delay_response(3, Float::INFINITY)
+      it "records timeout when request 4 is still unanswered as Walk_Bound expires, sending nothing after" do
+        peer.delay_response(3, 9.5)
+        peer.delay_response(4, Float::INFINITY)
         walker = peer.build_walker(deadline: deadline)
         report = walker.run
 
-        expect_cut_at_request_3(walker, report, :timeout, sent: 4)
-        # Request 3's wait is what was left of Walk_Bound, and the bearer
+        expect_cut_at_last_primary_page(walker, report, :timeout, sent: 5)
+        # Request 4's wait is what was left of Walk_Bound, and the bearer
         # closed at its expiry.
         expect(peer.waits.last.to_h.slice(:kind, :timeout)).to eq(kind: :readable, timeout: 0.5)
         expect(socket_call(:close).at).to eq(deadline)
@@ -2134,25 +2404,25 @@ describe BlueHydra::GattWalker do
         )
       end
 
-      it "records timeout without sending request 3 when request 2's response arrives as Walk_Bound expires" do
-        peer.delay_response(2, 10.0)
+      it "records timeout without sending request 4 when request 3's response arrives as Walk_Bound expires" do
+        peer.delay_response(3, 10.0)
         walker = peer.build_walker(deadline: deadline)
         report = walker.run
 
         expect(peer.delivered.last.at).to eq(deadline)
-        expect_cut_at_request_3(walker, report, :timeout, sent: 3)
+        expect_cut_at_last_primary_page(walker, report, :timeout, sent: 4)
         expect(socket_call(:close).at).to eq(deadline)
       end
 
       it "records timeout, not partial, when Walk_Bound expires after a page that made the Walk partial (Requirement 6.13)" do
-        peer.corrupt_page(2, :non_advancing)
-        peer.delay_response(6, Float::INFINITY) # the second characteristic page
+        peer.corrupt_page(3, :non_advancing)
+        peer.delay_response(7, Float::INFINITY) # the second characteristic page
         walker = peer.build_walker(deadline: deadline)
         report = walker.run
 
         expect(report.outcome).to eq(:timeout)
         expect(request_summaries.last).to eq([:characteristics, 0x0007, 0x0009])
-        expect(report.requests_sent).to eq(7)
+        expect(report.requests_sent).to eq(8)
         state = report.state
         expect(state).to equal(walked_state(walker))
         expect(state.partial).to be(true)
@@ -2186,16 +2456,16 @@ describe BlueHydra::GattWalker do
     end
 
     describe "by the 30 s ATT transaction timeout (Requirements 3.4, 3.5)" do
-      it "records timeout when request 3 goes 30 s unanswered inside a 60 s Walk_Bound, sending nothing after" do
-        peer.delay_response(3, Float::INFINITY)
+      it "records timeout when request 4 goes 30 s unanswered inside a 60 s Walk_Bound, sending nothing after" do
+        peer.delay_response(4, Float::INFINITY)
         walk_bound_end = clock.now + 60.0
         walker = peer.build_walker(deadline: walk_bound_end)
         report = walker.run
 
-        expect_cut_at_request_3(walker, report, :timeout, sent: 4)
+        expect_cut_at_last_primary_page(walker, report, :timeout, sent: 5)
         expect(peer.waits.last.to_h.slice(:kind, :timeout)).to eq(kind: :readable, timeout: 30.0)
-        # 30 s after request 3, with 30 s of Walk_Bound still left.
-        expect(socket_call(:close).at).to eq(peer.requests[3].at + 30.0)
+        # 30 s after request 4, with 30 s of Walk_Bound still left.
+        expect(socket_call(:close).at).to eq(peer.requests[4].at + 30.0)
         expect(walk_bound_end - socket_call(:close).at).to eq(30.0)
         expect(logged(:debug)).to include(
           a_string_including("#{address} no response to opcode 0x10 after 30.00s: ATT transaction timeout")
@@ -2206,17 +2476,17 @@ describe BlueHydra::GattWalker do
     # The harness queues every injected PDU the moment the request it is
     # scripted before arrives, so here time passes between them through
     # on_peer_request, which moves the fake clock on as each reply goes out.
-    # Request 1's wait still ends where it began by ending: each wait after a
+    # Request 2's wait still ends where it began by ending: each wait after a
     # peer PDU is what is left of the first.
     [
       ["the 30 s transaction timeout", 60.0, 10.0, [30.0, 20.0, 10.0], "ATT transaction timeout"],
       ["Walk_Bound",                   10.0, 3.0,  [10.0, 7.0, 4.0],   "Walk_Bound expired"]
     ].each do |bound, walk_bound, step, waits, reason|
-      it "ends the wait for request 1 at #{bound} however many peer PDUs arrive during it (Requirement 3.5)" do
-        peer.delay_response(1, Float::INFINITY)
+      it "ends the wait for request 2 at #{bound} however many peer PDUs arrive during it (Requirement 3.5)" do
+        peer.delay_response(2, Float::INFINITY)
         [0x2A00, 0x2A01].each do |uuid|
           peer.inject_peer_pdu(codec::ReadByTypeRequest.new(start_handle: 0x0001, end_handle: 0xFFFF,
-                                                            uuid: codec.uuid16(uuid)), before_request: 1)
+                                                            uuid: codec.uuid16(uuid)), before_request: 2)
         end
         replies = 0
         walker = peer.build_walker(deadline: clock.now + walk_bound,
@@ -2227,8 +2497,8 @@ describe BlueHydra::GattWalker do
         expect(replies).to eq(2)
         expect(peer.peer_received.size).to eq(2)
         expect(peer.waits.last(3).map { |wait| [wait.kind, wait.timeout] }).to eq(waits.map { |left| [:readable, left] })
-        expect(socket_call(:close).at).to eq(peer.requests[1].at + waits.first)
-        expect(request_summaries).to eq(requests_to_3.first(2))
+        expect(socket_call(:close).at).to eq(peer.requests[2].at + waits.first)
+        expect(request_summaries).to eq(requests_to_last_primary_page.first(3))
         expect(logged(:debug)).to include(
           a_string_including(format("no response to opcode 0x10 after %.2fs: %s", waits.first, reason))
         )
@@ -2238,33 +2508,33 @@ describe BlueHydra::GattWalker do
 
     describe "by the Link dropping (Requirement 6.10)" do
       it "records disconnected when the bearer reports EOF" do
-        peer.drop_link_after(3)
+        peer.drop_link_after(4)
         walker = peer.build_walker
         report = walker.run
 
-        expect(peer.requests.map(&:lost)).to eq([false, false, false, true])
-        expect_cut_at_request_3(walker, report, :disconnected, sent: 4)
+        expect(peer.requests.map(&:lost)).to eq([false, false, false, false, true])
+        expect_cut_at_last_primary_page(walker, report, :disconnected, sent: 5)
         expect(logged(:warn) + logged(:error)).to be_empty
       end
 
       BlueHydra::GattWalker::BEARER_DISCONNECT_ERRORS.each do |errno|
         it "records disconnected when a recv fails with #{errno.name}" do
-          peer.raise_on_recv(errno, after: 3)
+          peer.raise_on_recv(errno, after: 4)
           walker = peer.build_walker
           report = walker.run
 
-          expect(peer.requests.map(&:lost)).to eq([false, false, false, true])
-          expect_cut_at_request_3(walker, report, :disconnected, sent: 4)
+          expect(peer.requests.map(&:lost)).to eq([false, false, false, false, true])
+          expect_cut_at_last_primary_page(walker, report, :disconnected, sent: 5)
           expect(logged(:warn) + logged(:error)).to be_empty
         end
 
-        it "records disconnected when sending request 3 fails with #{errno.name}" do
-          fail_send(errno) { |_raw| peer.requests.size == 3 }
+        it "records disconnected when sending request 4 fails with #{errno.name}" do
+          fail_send(errno) { |_raw| peer.requests.size == 4 }
           walker = peer.build_walker
           report = walker.run
 
           # requests_sent counts only requests that went out.
-          expect_cut_at_request_3(walker, report, :disconnected, sent: 3)
+          expect_cut_at_last_primary_page(walker, report, :disconnected, sent: 4)
           expect(logged(:warn) + logged(:error)).to be_empty
         end
       end
@@ -2299,8 +2569,9 @@ describe BlueHydra::GattWalker do
     # - the Walk ends timeout exactly when a bound was hit: the connect window
     #   cut short by Walk_Bound, a wait run out (the debug line naming which
     #   bound), a reply finishing at or past the bound, or a response landing
-    #   on the deadline with work still to do (taken, then nothing more sent).
-    #   A connect window of the full 1 s run out is disconnected, and
+    #   on the deadline with work still to do (taken, then nothing more sent;
+    #   when it is the exchange's, the Walk has no WalkState yet, as a full
+    #   Walk builds one after its Database Hash read). A connect window of the full 1 s run out is disconnected, and
     #   otherwise the Walk reaches its end: complete.
     #
     # The input is [seed, Server Rx MTU, Walk_Bound, [connect, after], delays,
@@ -2493,8 +2764,16 @@ describe BlueHydra::GattWalker do
           if last
             expect(last.kind).to eq(:response)
             expect(last.at).to be_within(eps).of(deadline)
-            expect(report.outstanding.values.flatten).not_to be_empty
-            seen[:response_on_deadline_then_refused] += 1
+            if last.request_index.zero?
+              # The exchange's answer: the refused request is the Database
+              # Hash read, and a full Walk builds its WalkState only after it.
+              expect(report.state).to be_nil
+              expect(report.outstanding).to eq(procedures: [], reads: [])
+              seen[:exchange_on_deadline_then_refused] += 1
+            else
+              expect(report.outstanding.values.flatten).not_to be_empty
+              seen[:response_on_deadline_then_refused] += 1
+            end
           else
             expect(requests).to be_empty
             expect(connect_wait.at + connect_wait.timeout).to be_within(eps).of(deadline)
@@ -2553,9 +2832,9 @@ describe BlueHydra::GattWalker do
     it "carries the address, outcome, timings, client request count, MTU and what the Walk found and read" do
       started = clock.now
       peer.connect_outcome(:pending, after: 0.5)
-      peer.delay_response(2, 0.25)
-      peer.inject_peer_pdu(codec::ExchangeMtuRequest.new(mtu: 100), before_request: 1)
-      peer.inject_peer_pdu(codec::HandleValueIndication.new(handle: 0x0008, value: "\x01".b), before_request: 3)
+      peer.delay_response(3, 0.25)
+      peer.inject_peer_pdu(codec::ExchangeMtuRequest.new(mtu: 100), before_request: 2)
+      peer.inject_peer_pdu(codec::HandleValueIndication.new(handle: 0x0008, value: "\x01".b), before_request: 4)
       walker = peer.build_walker(link_up: ->(_address) { started - 0.25 })
       report = walker.run
 
@@ -2577,11 +2856,11 @@ describe BlueHydra::GattWalker do
 
     it "reports ATT_MTU 23 with no Exchange MTU Response, and no characteristics for a Walk cut before them" do
       peer.answer_with_error(0, 0x06)
-      peer.drop_link_after(3) # the exchange, then primary discovery's two requests
+      peer.drop_link_after(4) # the exchange, the Database Hash read, then primary discovery's two requests
       walker = peer.build_walker
       report = walker.run
 
-      expect(report).to have_attributes(outcome: :disconnected, mtu: 23, requests_sent: 4)
+      expect(report).to have_attributes(outcome: :disconnected, mtu: 23, requests_sent: 5)
       expect(request_summaries.last).to eq([:secondary, 0x0001, 0xFFFF])
       expect(report.services.size).to eq(2)
       expect(report.characteristics).to eq([])
@@ -2597,9 +2876,9 @@ describe BlueHydra::GattWalker do
   # what the Device stores.
   #
   # A database of one primary service whose characteristics are contiguous
-  # and end at the service end takes requests 0 to 6 to discover (the
-  # exchange, two primary, one secondary, one include and two characteristic
-  # requests), so its first read is request 7.
+  # and end at the service end takes requests 0 to 7 to discover (the
+  # exchange, the Database Hash read, two primary, one secondary, one include
+  # and two characteristic requests), so its first read is request 8.
   describe "value reads (Requirement 7)" do
     # Each characteristic's read outcome as its entry renders it, by value
     # handle. slice keeps only the keys the entry has, so a key it must not
@@ -2654,7 +2933,7 @@ describe BlueHydra::GattWalker do
 
             expect(report.outcome).to eq(:complete)
             expect(reads_sent).to eq(expected_reads)
-            expect((7...peer.requests.size).sum { |index| response_to(index).value.bytesize }).to be > 512
+            expect((8...peer.requests.size).sum { |index| response_to(index).value.bytesize }).to be > 512
             expect(char_at(walker, 0x0003).value_bytes).to eq(long_value.byteslice(0, 512))
             expect(read_fields(report)).to eq(
               0x0003 => { read_status: "read", value: hex(long_value.byteslice(0, 512)), value_encoding: "hex" }
@@ -2668,7 +2947,7 @@ describe BlueHydra::GattWalker do
         let(:server_rx_mtu) { 23 }
 
         it "leaves the read outstanding at the collected offset, its characteristic rendered not-read" do
-          peer.drop_link_after(10) # the Read and two Read Blobs answered: 66 octets in
+          peer.drop_link_after(11) # the Read and two Read Blobs answered: 66 octets in
           walker = peer.build_walker
           report = walker.run
 
@@ -2687,8 +2966,8 @@ describe BlueHydra::GattWalker do
       end
     end
 
-    # At ATT_MTU 23 the 50-octet value comes as request 7's Read and request
-    # 8's and 9's Read Blobs at offsets 22 and 44, the last a short part of 6.
+    # At ATT_MTU 23 the 50-octet value comes as request 8's Read and request
+    # 9's and 10's Read Blobs at offsets 22 and 44, the last a short part of 6.
     # The characteristic is outside the Identity_Set, so no failure here makes
     # the Walk partial (Requirement 6.9 counts Identity_Set reads only). None
     # of these blobs is carried over from an earlier Walk, so 0x0B ends the
@@ -2713,7 +2992,7 @@ describe BlueHydra::GattWalker do
 
         expect(report.outcome).to eq(:complete)
         expect(reads_sent).to eq(all_reads)
-        expect(response_to(9).value.bytesize).to eq(6)
+        expect(response_to(10).value.bytesize).to eq(6)
         expect(read_fields(report)).to eq(0x0003 => { read_status: "read", value: hex(value), value_encoding: "hex" })
       end
 
@@ -2726,14 +3005,14 @@ describe BlueHydra::GattWalker do
 
           expect(report.outcome).to eq(:complete)
           expect(reads_sent).to eq([[:read, 0x0003], [:read_blob, 0x0003, 22]])
-          expect(response_to(8)).to eq(codec::ErrorResponse.new(request_opcode: 0x0C, handle: 0x0003, error_code: 0x0B))
+          expect(response_to(9)).to eq(codec::ErrorResponse.new(request_opcode: 0x0C, handle: 0x0003, error_code: 0x0B))
           expect(read_fields(report)).to eq(0x0003 => { read_status: "read", value: hex(value), value_encoding: "hex" })
         end
       end
 
       [[0x0B, "Attribute Not Long"], [0x07, "Invalid Offset"]].each do |code, name|
         it format("ends the value with the 44 octets collected on 0x%02x %s to the second Read Blob", code, name) do
-          peer.answer_with_error(9, code)
+          peer.answer_with_error(10, code)
           walker = peer.build_walker
           report = walker.run
 
@@ -2749,10 +3028,10 @@ describe BlueHydra::GattWalker do
       # only a Read Blob sequence normally; to the opening Read they are
       # errors like any other code.
       [
-        ["the first Read Blob", 8, 0x05, "protected"],
-        ["the first Read Blob", 8, 0x0E, "error"],
-        ["the Read",            7, 0x0B, "error"],
-        ["the Read",            7, 0x07, "error"]
+        ["the first Read Blob", 9, 0x05, "protected"],
+        ["the first Read Blob", 9, 0x0E, "error"],
+        ["the Read",            8, 0x0B, "error"],
+        ["the Read",            8, 0x07, "error"]
       ].each do |answered, index, code, status|
         it format("records %s with code 0x%02x and drops the octets collected on 0x%02x to %s", status, code, code, answered) do
           peer.answer_with_error(index, code)
@@ -2760,7 +3039,7 @@ describe BlueHydra::GattWalker do
           report = walker.run
 
           expect(report.outcome).to eq(:complete)
-          expect(reads_sent).to eq(all_reads.first(index - 6))
+          expect(reads_sent).to eq(all_reads.first(index - 7))
           expect(char_at(walker, 0x0003).value_bytes).to be_nil
           expect(read_fields(report)).to eq(0x0003 => { read_status: status, error_code: code })
           expect(logged(:debug)).to include(a_string_including(format("value read at 0x0003 %s: Error Response 0x%02x", status, code)))
@@ -2770,13 +3049,13 @@ describe BlueHydra::GattWalker do
       # A Read Blob Response (0x0D) answering the Read: no ATT error code to
       # record, and the entry keeps error_code with nil.
       it "records error with error_code nil when the Read is answered with a response that does not answer it" do
-        peer.corrupt_page(7, :wrong_opcode)
+        peer.corrupt_page(8, :wrong_opcode)
         walker = peer.build_walker
         report = walker.run
 
         expect(report.outcome).to eq(:complete)
         expect(reads_sent).to eq([[:read, 0x0003]])
-        expect(response_to(7)).to be_a(codec::ReadBlobResponse)
+        expect(response_to(8)).to be_a(codec::ReadBlobResponse)
         expect(char_at(walker, 0x0003).value_bytes).to be_nil
         expect(read_fields(report)).to eq(0x0003 => { read_status: "error", error_code: nil })
         expect(logged(:debug)).to include(a_string_including("value read at 0x0003 error: mismatched response opcode 0x0d"))
@@ -2838,8 +3117,8 @@ describe BlueHydra::GattWalker do
       # The entry keeps error_code, nil: a Malformed or mismatched PDU has no
       # ATT error code to record.
       [
-        ["a response opcode that does not answer the Read", -> { peer.corrupt_page(7, :wrong_opcode) }],
-        ["a malformed Error Response",                       -> { peer.answer_with(7, "\x01\x0A".b) }]
+        ["a response opcode that does not answer the Read", -> { peer.corrupt_page(8, :wrong_opcode) }],
+        ["a malformed Error Response",                       -> { peer.answer_with(8, "\x01\x0A".b) }]
       ].each do |why, script|
         it "records Device Name error with no code on #{why}, and makes the Walk partial" do
           instance_exec(&script)
@@ -2847,7 +3126,7 @@ describe BlueHydra::GattWalker do
           report = walker.run
 
           expect(report.outcome).to eq(:partial)
-          expect(request_summaries[7]).to eq([:read, 0x0003])
+          expect(request_summaries[8]).to eq([:read, 0x0003])
           expect(reads_sent).to eq([[:read, 0x0003], [:read, 0x0005]])
           expect(read_fields(report))
             .to eq(0x0003 => { read_status: "error", error_code: nil }, 0x0005 => appearance_read)
@@ -2910,11 +3189,12 @@ describe BlueHydra::GattWalker do
           end
         end
       end
-      # Requests 0 to 13, the same whatever gatt_read_all says. The 0x2904 is
+      # Requests 0 to 14, the same whatever gatt_read_all says. The 0x2904 is
       # discovered either way; only reading it depends on gatt_read_all.
       let(:discovery) do
         [
-          [:mtu, 517], [:primary, 0x0001, 0xFFFF], [:primary, 0x0011, 0xFFFF], [:secondary, 0x0001, 0xFFFF],
+          [:mtu, 517], [:hash, 0x0001, 0xFFFF],
+          [:primary, 0x0001, 0xFFFF], [:primary, 0x0011, 0xFFFF], [:secondary, 0x0001, 0xFFFF],
           [:includes, 0x0001, 0x0008], [:characteristics, 0x0001, 0x0008], [:characteristics, 0x0008, 0x0008],
           [:includes, 0x0009, 0x000B], [:characteristics, 0x0009, 0x000B], [:characteristics, 0x000B, 0x000B],
           [:includes, 0x000C, 0x0010], [:characteristics, 0x000C, 0x0010], [:characteristics, 0x0010, 0x0010],
@@ -2964,7 +3244,7 @@ describe BlueHydra::GattWalker do
       end
 
       # Requirement 16.2's "Identity_Set captured when a Walk is cut off after
-      # discovery": the identity reads, requests 14 to 16, come ahead of
+      # discovery": the identity reads, requests 15 to 17, come ahead of
       # every other read, so a Walk cut off once they are in still reports
       # them, and the reads it never finished stay in its WalkState for
       # Resume_State.
@@ -2972,10 +3252,10 @@ describe BlueHydra::GattWalker do
         # The answer to the last identity read arrives just as Walk_Bound
         # expires, so the next read is never sent.
         [:timeout, "Walk_Bound expires as the last Identity_Set value arrives",
-         -> { peer.delay_response(16, 10.0) }, []],
+         -> { peer.delay_response(17, 10.0) }, []],
         # The 0x2904 read goes out on a dead Link and is lost.
         [:disconnected, "the Link drops after the Identity_Set reads",
-         -> { peer.drop_link_after(17) }, [[:read, 0x0004]]]
+         -> { peer.drop_link_after(18) }, [[:read, 0x0004]]]
       ].each do |outcome, why, script, sent_after|
         it "reports the Identity_Set and keeps the other reads outstanding when #{why}" do
           instance_exec(&script)
@@ -3193,7 +3473,7 @@ describe BlueHydra::GattWalker do
 
             expect(report.outcome).to eq(:complete)
             expect(reads_sent).to eq([[:read, 0x0004], [:read, 0x0003]])
-            expect(response_to(8)).to eq(codec::ErrorResponse.new(request_opcode: 0x0A, handle: 0x0004, error_code: code))
+            expect(response_to(9)).to eq(codec::ErrorResponse.new(request_opcode: 0x0A, handle: 0x0004, error_code: code))
             expect(char_at(walker, 0x0003).presentation_format).to be_nil
             expect(read_fields(report)).to eq(0x0003 => { read_status: "read", value: "2909", value_encoding: "hex" })
             expect(logged(:debug)).to include(a_string_including(
@@ -3207,7 +3487,7 @@ describe BlueHydra::GattWalker do
     # A peer declaring characteristics no gatt_characteristics list may hold:
     # GattCharacteristics refuses a value handle outside 0x0001..0xFFFF or one
     # two entries share (Requirement 11.10). The service has no
-    # characteristics of its own; request 5, its characteristic discovery
+    # characteristics of its own; request 6, its characteristic discovery
     # over 0x0001..0x0007, is answered with three notify-only declarations
     # whose value handles are 0x0000, 0x0005 and 0x0005 again.
     describe "a declared value handle the result cannot carry (Requirement 11.10)" do
@@ -3218,7 +3498,7 @@ describe BlueHydra::GattWalker do
       end
 
       it "leaves out a value handle of 0x0000 and each repeat of one, keeping the first, with one debug line" do
-        peer.answer_with(5, codec::ReadByTypeResponse.new(length: 7, entries: [
+        peer.answer_with(6, codec::ReadByTypeResponse.new(length: 7, entries: [
           [0x0002, declaration(0x0000, 0x2A19)],
           [0x0004, declaration(0x0005, 0x2A1A)],
           [0x0007, declaration(0x0005, 0x2A1B)]
@@ -3227,7 +3507,7 @@ describe BlueHydra::GattWalker do
         report = walker.run
 
         expect(report.outcome).to eq(:complete)
-        expect(request_summaries[5]).to eq([:characteristics, 0x0001, 0x0007])
+        expect(request_summaries[6]).to eq([:characteristics, 0x0001, 0x0007])
         expect(walked_state(walker).characteristics.map { |char| [char.decl_handle, char.value_handle] })
           .to eq([[0x0002, 0x0000], [0x0004, 0x0005], [0x0007, 0x0005]])
         expect(report.characteristics.map { |entry| entry.slice(:decl_handle, :value_handle) })
@@ -3530,9 +3810,9 @@ describe BlueHydra::GattWalker do
   # it cuts sends full_requests.first(k + 1) and a Walk resumed from its state
   # sends [:mtu, 517] + full_requests.drop(k).
   #
-  # At ATT_MTU 23 the uninterrupted Walk of the database below is the 27
-  # requests of full_requests: three primary pages (three services fit a
-  # page), the secondary request, an include and two characteristic requests
+  # At ATT_MTU 23 the uninterrupted Walk of the database below is the 28
+  # requests of full_requests: the exchange, the Database Hash read, three
+  # primary pages (three services fit a page), the secondary request, an include and two characteristic requests
   # per service, the one descriptor request, the four Identity_Set reads
   # (Device Name, Appearance, Manufacturer Name, Database Hash), the 0x2904
   # read, Battery Level, and the 50-octet value as a Read and two Read Blobs.
@@ -3565,16 +3845,17 @@ describe BlueHydra::GattWalker do
     let(:full_requests) do
       [
         [:mtu, 517],
-        [:primary, 0x0001, 0xFFFF], [:primary, 0x0011, 0xFFFF], [:primary, 0x0014, 0xFFFF],      # 1 to 3
-        [:secondary, 0x0001, 0xFFFF],                                                           # 4
-        [:includes, 0x0001, 0x0008], [:characteristics, 0x0001, 0x0008], [:characteristics, 0x0008, 0x0008], # 5 to 7
-        [:includes, 0x0009, 0x000B], [:characteristics, 0x0009, 0x000B], [:characteristics, 0x000B, 0x000B], # 8 to 10
-        [:includes, 0x000C, 0x0010], [:characteristics, 0x000C, 0x0010], [:characteristics, 0x0010, 0x0010], # 11 to 13
-        [:includes, 0x0011, 0x0013], [:characteristics, 0x0011, 0x0013], [:characteristics, 0x0013, 0x0013], # 14 to 16
-        [:descriptors, 0x0004, 0x0004],                                                         # 17
-        [:read, 0x000E], [:read, 0x0010], [:read, 0x000B], [:read, 0x0013],                     # 18 to 21
-        [:read, 0x0004], [:read, 0x0003],                                                       # 22, 23
-        [:read, 0x0006], [:read_blob, 0x0006, 22], [:read_blob, 0x0006, 44]                     # 24 to 26
+        [:hash, 0x0001, 0xFFFF],                                                                # 1
+        [:primary, 0x0001, 0xFFFF], [:primary, 0x0011, 0xFFFF], [:primary, 0x0014, 0xFFFF],      # 2 to 4
+        [:secondary, 0x0001, 0xFFFF],                                                           # 5
+        [:includes, 0x0001, 0x0008], [:characteristics, 0x0001, 0x0008], [:characteristics, 0x0008, 0x0008], # 6 to 8
+        [:includes, 0x0009, 0x000B], [:characteristics, 0x0009, 0x000B], [:characteristics, 0x000B, 0x000B], # 9 to 11
+        [:includes, 0x000C, 0x0010], [:characteristics, 0x000C, 0x0010], [:characteristics, 0x0010, 0x0010], # 12 to 14
+        [:includes, 0x0011, 0x0013], [:characteristics, 0x0011, 0x0013], [:characteristics, 0x0013, 0x0013], # 15 to 17
+        [:descriptors, 0x0004, 0x0004],                                                         # 18
+        [:read, 0x000E], [:read, 0x0010], [:read, 0x000B], [:read, 0x0013],                     # 19 to 22
+        [:read, 0x0004], [:read, 0x0003],                                                       # 23, 24
+        [:read, 0x0006], [:read_blob, 0x0006, 22], [:read_blob, 0x0006, 44]                     # 25 to 27
       ]
     end
     let(:identity) do
@@ -3626,7 +3907,7 @@ describe BlueHydra::GattWalker do
     end
 
     # The resumed Walk on +served+ sent its exchange and then exactly +sent+,
-    # no hash check among them, reached its end and reports no state
+    # no Database Hash read by type among them, reached its end and reports no state
     # (Requirements 17.3, 17.7).
     def expect_resumed_to_end(served, walker, report, sent:)
       expect(report.outcome).to eq(:complete)
@@ -3711,18 +3992,18 @@ describe BlueHydra::GattWalker do
     # the first read, among the Identity_Set reads, at the 0x2904 read, at a
     # value read and in the middle of a Read Blob sequence.
     [
-      [1,  "the first primary page, before any service is in"],
-      [2,  "the second primary page, three services in"],
-      [4,  "the secondary request, primary discovery ended"],
-      [5,  "the first include request, both service procedures ended"],
-      [7,  "the first service's second characteristic page"],
-      [17, "the descriptor request, every characteristic in"],
-      [18, "the Device Name read, discovery done and the reads generated"],
-      [21, "the Database Hash read, three Identity_Set values in"],
-      [22, "the 0x2904 read, the Identity_Set in"],
-      [23, "the Battery Level read, its 0x2904 parsed"],
-      [25, "the first Read Blob, 22 of the 50 octets collected"],
-      [26, "the second Read Blob, 44 octets collected"]
+      [2,  "the first primary page, before any service is in"],
+      [3,  "the second primary page, three services in"],
+      [5,  "the secondary request, primary discovery ended"],
+      [6,  "the first include request, both service procedures ended"],
+      [8,  "the first service's second characteristic page"],
+      [18, "the descriptor request, every characteristic in"],
+      [19, "the Device Name read, discovery done and the reads generated"],
+      [22, "the Database Hash's Identity_Set read, three Identity_Set values in"],
+      [23, "the 0x2904 read, the Identity_Set in"],
+      [24, "the Battery Level read, its 0x2904 parsed"],
+      [26, "the first Read Blob, 22 of the 50 octets collected"],
+      [27, "the second Read Blob, 44 octets collected"]
     ].each do |k, lost|
       context "when the Link drops as request #{k}, #{lost}, is sent" do
         it "leaves its state, and the Walk resumed from it sends the exchange then only the requests left and finishes" do
@@ -3768,10 +4049,10 @@ describe BlueHydra::GattWalker do
       { kind: :value, value_handle: 0x0003 }, { kind: :value, value_handle: 0x0006 }
     ]
     [
-      [2, 3, "both in service discovery",
+      [3, 3, "both in service discovery",
        { procedures: [primary_from_0x0011, secondary_from_0x0001], reads: [] },
        { procedures: [secondary_from_0x0001], reads: [] }],
-      [7, 13, "in characteristic discovery, then among the Identity_Set reads",
+      [8, 13, "in characteristic discovery, then among the Identity_Set reads",
        { procedures: [
          { kind: :characteristics, start: 0x0001, end: 0x0008, next: 0x0008 },
          { kind: :includes, start: 0x0009, end: 0x000B, next: 0x0009 },
@@ -3782,7 +4063,7 @@ describe BlueHydra::GattWalker do
          { kind: :characteristics, start: 0x0011, end: 0x0013, next: 0x0011 }
        ], reads: [] },
        { procedures: [], reads: reads_from_appearance }],
-      [20, 3, "both among the reads",
+      [21, 3, "both among the reads",
        { procedures: [], reads: reads_from_appearance.drop(1) },
        { procedures: [], reads: reads_from_appearance.drop(3) }]
     ].each do |k, j, where, outstanding_first, outstanding_second|
@@ -3822,7 +4103,7 @@ describe BlueHydra::GattWalker do
     # plan's state is byte for byte what it was, however far the Walk gets,
     # and shares no Array or record with the Walk's.
     it "leaves the plan's state as it was, sharing nothing with it, when the resumed Walk discovers and reads" do
-      _, _, report = interrupted_at(7)
+      _, _, report = interrupted_at(8)
       state    = report.state
       snapshot = Marshal.dump(state)
       services_before = state.services.size
@@ -3862,7 +4143,7 @@ describe BlueHydra::GattWalker do
          {}]
       ].each do |outcome, why, sent, script, overrides|
         it "reports #{outcome} with the plan's outstanding work, equal and not the same object, when #{why}" do
-          _, _, report = interrupted_at(7)
+          _, _, report = interrupted_at(8)
           state    = report.state
           snapshot = Marshal.dump(state)
 
@@ -3878,13 +4159,15 @@ describe BlueHydra::GattWalker do
           expect(rereport.outstanding).to eq(report.outstanding)
           expect(Marshal.dump(state)).to eq(snapshot)
           expect(result_of(rereport)).to eq(result_of(report))
-          expect(rereport.database_hash).to be_nil
+          # The interrupted Walk read the hash before discovery, so its state
+          # carries it.
+          expect(rereport.database_hash).to eq(served_hash)
           expect_bearer_closed(rewalker, rereport, second)
         end
       end
 
       it "reports busy with no state when the connect raises EBUSY: Resume_State is left as it is" do
-        _, _, report = interrupted_at(7)
+        _, _, report = interrupted_at(8)
         state    = report.state
         snapshot = Marshal.dump(state)
 
@@ -3906,7 +4189,7 @@ describe BlueHydra::GattWalker do
     # offset at their count; the resumed Walk sends the Read Blob at that
     # offset first, no Read, and ends with the whole value.
     describe "a pending Read Blob (Requirement 17.3)" do
-      [[25, 22], [26, 44]].each do |k, offset|
+      [[26, 22], [27, 44]].each do |k, offset|
         it "resumes the value at offset #{offset} with the #{offset} octets collected, sending no Read for it" do
           _, _, report = interrupted_at(k)
           task = report.state.reads.first
@@ -3953,7 +4236,7 @@ describe BlueHydra::GattWalker do
         logged(:debug).select { |line| line.include?("to the carried Read Blob") }
       end
 
-      [[25, 22], [26, 44]].each do |k, offset|
+      [[26, 22], [27, 44]].each do |k, offset|
         it "re-reads the value with a Read Request when the blob at offset #{offset} is answered 0x0B at 517, and stores all of it" do
           _, _, report = interrupted_at(k)
           state    = report.state
@@ -3986,7 +4269,7 @@ describe BlueHydra::GattWalker do
       end
 
       it "is unchanged at the same ATT_MTU: the carried blob is answered with its part and nothing is re-read" do
-        _, _, report = interrupted_at(25)
+        _, _, report = interrupted_at(26)
 
         second, rewalker, rereport = walk(plan: resume_plan(report.state))
 
@@ -3994,7 +4277,7 @@ describe BlueHydra::GattWalker do
         expect(response_to(1, second)).to be_a(codec::ReadBlobResponse)
         expect(response_to(1, second).value).to eq(long_value.byteslice(22, 22))
         expect(rereport.mtu).to eq(23)
-        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(25))
+        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(26))
         expect(read_entry(rereport, 0x0006)).to eq(whole)
         expect(reread_lines).to be_empty
       end
@@ -4011,7 +4294,7 @@ describe BlueHydra::GattWalker do
          "a server answers 0x0B to the carried blob and again to the blob after the re-read's full part of 32"]
       ].each do |server_rx, scripted, sent, stored, how|
         it "ends the read on a second 0x0B with the #{stored} octets the re-read collected and no third attempt, when #{how}" do
-          _, _, report = interrupted_at(25)
+          _, _, report = interrupted_at(26)
           state    = report.state
           snapshot = Marshal.dump(state)
 
@@ -4041,7 +4324,7 @@ describe BlueHydra::GattWalker do
       # examples under "a read ended by an Error Response"), whatever the
       # ATT_MTU of the Walk that found the characteristic.
       it "leaves a Read Blob that was not carried to end the value on 0x0B with the octets collected" do
-        _, _, report = interrupted_at(22)
+        _, _, report = interrupted_at(23)
         expect(report.state.reads.map(&:offset)).to all(eq(0))
 
         second, rewalker, rereport = walk(plan: resume_plan(report.state)) { |served| served.answer_with_error(5, 0x0B) }
@@ -4050,7 +4333,7 @@ describe BlueHydra::GattWalker do
           exchange, [:read, 0x0004], [:read, 0x0003], [:read, 0x0006], [:read_blob, 0x0006, 22], [:read_blob, 0x0006, 44]
         ])
         expect(response_to(5, second)).to eq(not_long)
-        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(22))
+        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(23))
         expect(read_entry(rereport, 0x0006))
           .to eq(read_status: "read", value: long_value.byteslice(0, 44).unpack1("H*"), value_encoding: "hex")
         expect(reread_lines).to be_empty
@@ -4062,7 +4345,7 @@ describe BlueHydra::GattWalker do
       # Request and, restarted holding across the resume, re-reads no second
       # time when a blob of its own is answered 0x0B.
       it "reports the read at offset 0, carried and restarted, when the Link drops as the re-read is sent, and a further resume re-reads no second time" do
-        _, _, report = interrupted_at(25)
+        _, _, report = interrupted_at(26)
         state    = report.state
         snapshot = Marshal.dump(state)
 
@@ -4099,7 +4382,7 @@ describe BlueHydra::GattWalker do
     # against until the resumed Walk reads one itself.
     describe "the Database Hash across Walks (Requirements 4.8, 17.3)" do
       it "carries the hash the interrupted Walk read and reads 0x2B2A no second time" do
-        _, _, report = interrupted_at(22)
+        _, _, report = interrupted_at(23)
         expect(report.database_hash).to eq(served_hash)
         expect(report.state.database_hash).to eq(served_hash)
         expect(report.identity).to eq(identity)
@@ -4109,14 +4392,14 @@ describe BlueHydra::GattWalker do
         expect(request_summaries(second)).to eq([
           exchange, [:read, 0x0004], [:read, 0x0003], [:read, 0x0006], [:read_blob, 0x0006, 22], [:read_blob, 0x0006, 44]
         ])
-        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(22))
+        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(23))
         expect(rereport.database_hash).to eq(served_hash)
         expect(rereport.hash_changed).to be(false)
         expect(rereport.identity).to eq(identity)
         expect(read_entry(rereport, 0x0013)).to eq(read_status: "read", value: served_hash, value_encoding: "identity")
       end
 
-      # A hash check whose read finds a hash other than the recorded one
+      # A full Walk whose hash read finds a hash other than the expected one
       # starts a fresh WalkState built against that hash (Requirement 17.6)
       # and walks on; cut short, its state carries it. The resumed Walk's
       # own 0x2B2A read, of the hash the database serves, then replaces it in
@@ -4125,14 +4408,14 @@ describe BlueHydra::GattWalker do
       it "replaces the hash its state was built against with the one the resumed Walk reads" do
         recorded = "ffeeddccbbaa99887766554433221100"
         checked  = "0f" * 16
-        first, walker, report = walk(plan: BlueHydra::GattWalker::Plan.hash_check(recorded), drop_after: 6) do |served|
+        expecting_recorded = BlueHydra::GattWalker::Plan.full(expected_hash: recorded, on_unavailable: :walk)
+        first, walker, report = walk(plan: expecting_recorded, drop_after: 6) do |served|
           served.answer_with(1, codec::ReadByTypeResponse.new(length: 18, entries: [[0x0013, [checked].pack("H*")]]))
         end
 
-        # The exchange, the hash check, then full requests 1 to 5, the last
-        # lost.
-        expect_interrupted(first, walker, report, sent: [exchange, [:hash, 0x0001, 0xFFFF]] + full_requests[1, 5],
-                                                  resumed: false)
+        # The exchange, the hash read, then full requests 2 to 6, the last
+        # lost: the same requests whether or not a hash is expected.
+        expect_interrupted(first, walker, report, sent: full_requests.first(7), resumed: false)
         expect(report.hash_changed).to be(true)
         expect(report.database_hash).to eq(checked)
         expect(report.state.database_hash).to eq(checked)
@@ -4141,7 +4424,7 @@ describe BlueHydra::GattWalker do
 
         second, rewalker, rereport = walk(plan: resume_plan(state))
 
-        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(5))
+        expect_resumed_to_end(second, rewalker, rereport, sent: full_requests.drop(6))
         expect(rereport.database_hash).to eq(served_hash)
         expect(rereport.hash_changed).to be(false)
         expect(walked_state(rewalker).database_hash).to eq(served_hash)
@@ -4160,7 +4443,7 @@ describe BlueHydra::GattWalker do
         _, _, fresh = walk { |served| served.security_error_on_first_primary(0x05) }
         expect(fresh.outcome).to eq(:protected)
 
-        _, _, report = interrupted_at(1)
+        _, _, report = interrupted_at(2)
         expect(report.outstanding[:procedures].first).to eq(kind: :primary, start: 0x0001, end: 0xFFFF, next: 0x0001)
         expect(report.services).to be_empty
 
@@ -4196,14 +4479,15 @@ describe BlueHydra::GattWalker do
     # of one to three interruptions, each a Link drop or a Walk_Bound expiry
     # (the response never arriving) at that Walk's k-th request, with R the
     # requests of the uninterrupted Walk:
-    # - the fresh Walk sends R.first(k + 1), the last of them unanswered,
-    #   ends disconnected or timeout and reports its WalkState with work
-    #   outstanding (Requirement 17.1);
+    # - the fresh Walk, cut after its Database Hash read (one cut at or
+    #   before it has built no WalkState to resume), sends R.first(k + 1),
+    #   the last of them unanswered, ends disconnected or timeout and reports
+    #   its WalkState with work outstanding (Requirement 17.1);
     # - a Walk resumed from a reported state sends [:mtu, 517] and then
     #   exactly the requests of R from the unanswered one on, up to its own
     #   cut: no request R had answered, no handle an earlier page delivered,
-    #   no value whose read an earlier Walk finished, no 0x2B2A hash check
-    #   (17.3); it ends within its Walk_Bound (17.9) with resumed true; cut
+    #   no value whose read an earlier Walk finished, no Database Hash read by
+    #   type (17.3); it ends within its Walk_Bound (17.9) with resumed true; cut
     #   short again it reports a state with strictly fewer of R's requests
     #   left to send, and so not the state it resumed from, when any request
     #   of R was answered, and one equal to it, a pending Read Blob flagged
@@ -4238,7 +4522,8 @@ describe BlueHydra::GattWalker do
     # with read_errors: 0.2, read_error_codes: [0x0E] when other_errors.
     # Each cut is [where, mode]: where in 0..1000 places k among the
     # requests the Walk has left (0 the first of them, which for a resumed
-    # Walk is its exchange; 1000 past them all), or is [:blob, where], the
+    # Walk is its exchange and for the fresh Walk the request after its
+    # Database Hash read; 1000 past them all), or is [:blob, where], the
     # first Read Blob the Walk has left and where when it has none, which
     # weights the cuts, the first above all, towards a pending value read,
     # the only way into the 7.19 re-read; mode is :drop or :timeout. The
@@ -4393,20 +4678,25 @@ describe BlueHydra::GattWalker do
         cuts.each_with_index do |(where, mode), step|
           resumed = !p.nil?
           switch_reference.() if resumed
-          # The requests this Walk has left after its exchange, and k among
-          # them: where in 0..1000 scaled over them (a fresh Walk's exchange
-          # is never the cut); for [:blob, where] the first Read Blob among
-          # them, where when there is none.
-          left_requests = resumed ? reference.drop(p) : full_requests.drop(1)
+          # The requests this Walk has left after its exchange, and for the
+          # fresh Walk after its Database Hash read too, and k among them:
+          # where in 0..1000 scaled over them (neither the fresh Walk's
+          # exchange nor its hash read is ever the cut: it would leave no
+          # WalkState); for [:blob, where] the first Read Blob among them,
+          # where when there is none. first_left is the request index of
+          # left_requests' first, last_index the Walk's last request's.
+          first_left    = resumed ? 1 : 2
+          left_requests = resumed ? reference.drop(p) : full_requests.drop(first_left)
           left = left_requests.size
+          last_index = left + first_left - 1
           blob_at = where.is_a?(Array) ? left_requests.index { |kind, *| kind == :read_blob } : nil
           where   = where.last if where.is_a?(Array)
           k =
-            if blob_at then blob_at + 1
+            if blob_at then blob_at + first_left
             elsif resumed then (where * (left + 1)) / 1000
-            else 1 + (where * left) / 1000
+            else first_left + (where * left) / 1000
             end
-          if k > left
+          if k > last_index
             final_cut = [mode, k]
             break
           end
@@ -4434,12 +4724,13 @@ describe BlueHydra::GattWalker do
 
           # Requirement 17.3: after the exchange, only requests not yet
           # answered (the 7.19 re-read aside), for handles no page had
-          # delivered and values no read had finished, and no hash check.
+          # delivered and values no read had finished, and, resumed, no
+          # Database Hash read by type.
           note_reread.(served, requests, label)
           expect_no_repeat.(requests, label)
           expect(handles_paged(served) & paged.to_a).to be_empty, "#{label}: paged handles already delivered"
-          expect(requests.map(&:first)).not_to include(:hash), label
           if resumed
+            expect(requests.map(&:first)).not_to include(:hash), label
             expect(read_handles.(requests) & finished_reads(state)).to be_empty, "#{label}: read a finished value"
             # Requirement 17.2 and 17.5: the plan's state untouched, the
             # report's its own, with strictly less left when any request was

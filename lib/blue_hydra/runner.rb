@@ -1620,7 +1620,14 @@ module BlueHydra
       # as well - and a failed LE connect is no evidence at all about whether the
       # device answers a classic page. Classic gets its own accounting if and when
       # TODO item 13 extends strikes to it.
-      interval = if mode == :le && BlueHydra::ConnectTracker.retry_soon?(address)
+      #
+      # A GATT Walk that expected a Database Hash and could not read it asks
+      # for one early Link too (GattTracker.request_hash_retry), so the retry
+      # does not wait a whole info_scan_rate. The flag is spent when the
+      # address is enqueued, so a retry Link that never yields a Walk cannot
+      # keep the short interval.
+      interval = if mode == :le && (BlueHydra::ConnectTracker.retry_soon?(address) ||
+                                    BlueHydra::GattTracker.hash_retry_connect_due?(address))
                    BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL
                  else
                    BlueHydra.config["info_scan_rate"].to_i
@@ -1629,6 +1636,7 @@ module BlueHydra
       if (Time.now.to_i - interval) >= last_info
         queue.push({command: command, address: address, le_address_type: le_address_type})
         self.query_history[track_addr][mode] = Time.now.to_i
+        BlueHydra::GattTracker.hash_retry_connect_issued(address) if mode == :le
       end
     end
 

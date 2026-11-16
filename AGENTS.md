@@ -131,8 +131,9 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
 - chunker: `multi-address-line`, `multiple-unique-address`, `zero-address`,
   `truncation-detected` should all read 0.
 - discovery re-arm: read `issued`, `rate-limited`, `watchdog`, `refused` together.
-- GATT: `attempted` = `in-flight` + the eight outcome counters (`complete`,
-  `partial`, `protected`, `unchanged`, `busy`, `timeout`, `disconnected`, `error`)
+- GATT: `attempted` = `in-flight` + the ten outcome counters (`complete`,
+  `partial`, `protected`, `unchanged`, `refreshed`, `hash-retry`, `busy`,
+  `timeout`, `disconnected`, `error`)
   in every snapshot; `skipped`, `deferred`, `resumed`, `peer-req`, `reset-deferred`
   and `name-unknown` sit outside that invariant.
 

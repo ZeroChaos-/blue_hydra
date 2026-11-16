@@ -100,6 +100,53 @@ module BlueHydra
         merged.keys.sort.map { |handle| merged[handle] }
       end
 
+      # stored: the Device's current list, as parse returns it. refreshed: the
+      # values a refreshed Walk re-read, each a Hash with an Integer
+      # :value_handle, :value, a String :value_encoding and, when the decode
+      # kept the raw bytes, :raw_hex. Returns [list, patched]: stored, in its
+      # order, with each entry whose value_handle a refreshed value names
+      # replaced by a copy that is a read entry holding that value, and
+      # patched the number of entries replaced. The copy keeps every key that
+      # describes the characteristic and loses the outcome keys of the read
+      # before, error_code and raw_hex_truncated included; it has raw_hex only
+      # when the re-read gave one. Every other entry is the stored Hash itself.
+      #
+      # A refreshed value whose value_handle no stored entry holds is ignored:
+      # the walker re-reads only handles of the address's last complete Walk,
+      # so its entry was dropped since, by fit_to_caps for one.
+      #
+      # Raises ArgumentError for a stored list merge_by_value_handle would
+      # refuse, or a refreshed value that is not a Hash with an Integer
+      # :value_handle and a String :value_encoding.
+      def patch_values(stored, refreshed)
+        where = "GattCharacteristics.patch_values"
+        index_by_value_handle(stored, "#{where} stored")
+        raise ArgumentError, "#{where} refreshed: #{refreshed.class} is not an Array" unless refreshed.is_a?(Array)
+        by_handle = {}
+        refreshed.each_with_index do |item, i|
+          unless item.is_a?(Hash) && item[:value_handle].is_a?(Integer) && item[:value_encoding].is_a?(String)
+            raise ArgumentError, "#{where} refreshed: item #{i} must be a Hash with an Integer :value_handle " \
+                                 "and a String :value_encoding"
+          end
+          by_handle[item[:value_handle]] = item
+        end
+
+        patched = 0
+        list = stored.map do |entry|
+          item = by_handle[entry[:value_handle]]
+          next entry unless item
+
+          patched += 1
+          entry.reject { |key, _| CONDITIONAL_KEYS.include?(key) }.tap do |copy|
+            copy[:read_status]    = "read"
+            copy[:value]          = item[:value]
+            copy[:value_encoding] = item[:value_encoding]
+            copy[:raw_hex]        = item[:raw_hex] if item.key?(:raw_hex)
+          end
+        end
+        [list, patched]
+      end
+
       # entries: a list as parse returns it, in any order. Returns [list,
       # stats], list meeting both caps of Requirement 11.18: serialised text
       # of at most MAX_BYTES and at most MAX_ENTRIES entries. A list already

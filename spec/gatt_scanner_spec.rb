@@ -201,7 +201,8 @@ module ScriptedGatt
       @calls = []
     end
 
-    %i[plan_for record_finished store_resume_state clear_resume_state].each do |name|
+    %i[plan_for record_finished store_resume_state clear_resume_state clear_complete_hash request_hash_retry
+       clear_hash_retry].each do |name|
       define_method(name) do |*args, **kwargs|
         @mutex.synchronize { @calls << (kwargs.empty? ? [name, *args] : [name, *args, kwargs]) }
         BlueHydra::GattTracker.public_send(name, *args, **kwargs)
@@ -546,7 +547,7 @@ describe BlueHydra::GattScanner do
 
       expect(resumed.keywords[:plan]).to eq(plan.resume(stored))
       expect(full.keywords[:plan]).to eq(plan.full)
-      expect(checked.keywords[:plan]).to eq(plan.hash_check(hash_a))
+      expect(checked.keywords[:plan]).to eq(plan.full(expected_hash: hash_a, on_unavailable: :retry))
 
       finish(resumed, report(:complete, resumed: true))
       finish(full, report(:complete, address: other))
@@ -644,7 +645,26 @@ describe BlueHydra::GattScanner do
                                 characteristics: characteristics, identity: identity, outstanding: outstanding)
       expect(result[:ended_at]).to be_between(before, after)
       expect(result.keys).to match_array(%i[gatt_walk address outcome resumed ended_at database_hash
-                                            hash_changed service_uuids characteristics identity outstanding])
+                                            hash_changed service_uuids characteristics identity outstanding
+                                            refreshed_values])
+      expect(result[:refreshed_values]).to eq([])
+    end
+
+    it "carries a refreshed Walk's re-read values and identity, and counts the values on its end line" do
+      refreshed = [{ value_handle: 3, value: "Pixel 9", value_encoding: "identity" },
+                   { value_handle: 18, value: "50", value_encoding: "format:uint8;unit:0x27ad", raw_hex: "32" }]
+      walker = start_walk(mac)
+      finish(walker, report(:refreshed, database_hash: hash_a, requests_sent: 4, identity: { device_name: "Pixel 9" },
+                                        refreshed_values: refreshed))
+
+      result = results.pop
+      expect(result).to include(outcome: :refreshed, database_hash: hash_a, hash_changed: false, service_uuids: [],
+                                characteristics: [], identity: { device_name: "Pixel 9" },
+                                refreshed_values: refreshed)
+      expect(logs(:debug)).to eq([
+        "gatt: walk #{mac} outcome=refreshed resumed=false duration_ms=0 requests=4 mtu=23 services=0 " \
+        "characteristics=0 values_read=2 source=auto handoff_lag_ms=-"
+      ])
     end
 
     it "logs one debug line per Walk with the Requirement 13.6 fields (13.6)" do
@@ -841,10 +861,11 @@ describe BlueHydra::GattScanner do
     #
     # For any Walk_Parallel 1..4, any pool of 2..5 addresses each pre-seeded
     # with one of the tracker's four plans (nothing: full; a young
-    # Finished_Walk without a hash: skip; one with a hash: hash_check; a stored
-    # Resume_State: resume), and any script of 6..30 actions in 3..6 rounds,
-    # where each action is a handoff of a pool address from a thread of its
-    # own, the ending of a Walk in flight (any of the eight Walk_Outcomes, an
+    # Finished_Walk without a hash: skip; one with a hash: full expecting
+    # that hash; a stored Resume_State: resume), and any script of 6..30
+    # actions in 3..6 rounds, where each action is a handoff of a pool
+    # address from a thread of its own, the ending of a Walk in flight (any
+    # of the ten Walk_Outcomes, an
     # exception escaping run, or a return that is no WalkReport; optionally
     # with a Database Hash, a Resume_State, or an on_peer_request call from the
     # Walk thread first), or an on_peer_request call, with stopping! fired
@@ -852,7 +873,8 @@ describe BlueHydra::GattScanner do
     # sampler thread spinning throughout, every one a Walk thread takes as
     # its Walk is about to end, and every one taken between rounds,
     # satisfies attempted == in-flight + complete + partial + protected +
-    # unchanged + busy + timeout + disconnected + error and
+    # unchanged + refreshed + hash-retry + busy + timeout + disconnected +
+    # error and
     # 0 <= in-flight <= Walk_Parallel; and once every Walk has ended, in-flight
     # is 0, attempted equals the number of :attempted returns and of walkers
     # built, skipped and deferred equal their returns, each outcome counter
@@ -913,7 +935,7 @@ describe BlueHydra::GattScanner do
       property_of {
         wp     = range(1, 4)
         pool   = range(2, 5)
-        plans  = array(pool) { freq([3, :literal, :full], [1, :literal, :skip], [2, :literal, :hash_check],
+        plans  = array(pool) { freq([3, :literal, :full], [1, :literal, :skip], [2, :literal, :full_expecting_hash],
                                     [2, :literal, :resume]) }
         rounds = array(range(3, 6)) {
           array(range(2, 5)) {
@@ -932,9 +954,9 @@ describe BlueHydra::GattScanner do
         real_tracker.clock = tracker_guard
         plans.each_with_index do |kind, i|
           case kind
-          when :skip       then real_tracker.record_finished(addresses[i], nil, t0, rate)
-          when :hash_check then real_tracker.record_finished(addresses[i], hash_a, t0, rate)
-          when :resume     then real_tracker.store_resume_state(addresses[i], outstanding_state)
+          when :skip                then real_tracker.record_finished(addresses[i], nil, t0, rate)
+          when :full_expecting_hash then real_tracker.record_finished(addresses[i], hash_a, t0, rate)
+          when :resume              then real_tracker.store_resume_state(addresses[i], outstanding_state)
           end
         end
 
@@ -1093,6 +1115,7 @@ describe BlueHydra::GattScanner do
         seen[:"parallel_#{wp}"] += 1
         handoff_results.tally.each { |result, _n| seen[result || :stopped_nil] += 1 }
         built.map { |walker| walker.keywords[:plan].kind }.uniq.each { |kind| seen[:"plan_#{kind}"] += 1 }
+        seen[:plan_full_expecting_hash] += 1 if built.any? { |walker| walker.keywords[:plan].expected_hash }
         seen[:peer_req] += 1 if peer_calls.positive?
         seen[:at_capacity] += 1 if max_in_flight == wp
         seen[:resumed_counted] += 1 if resumed.positive?
@@ -1100,7 +1123,7 @@ describe BlueHydra::GattScanner do
 
       expect(seen.keys).to include(:attempted, :skipped, :deferred, :stopped_nil, *outcomes, :raise, :garbage,
                                    :ending_with_hash, :ending_with_state, :ending_with_peer, :peer_req,
-                                   :plan_full, :plan_hash_check, :plan_resume, :resumed_counted,
+                                   :plan_full, :plan_full_expecting_hash, :plan_resume, :resumed_counted,
                                    :young_finished_walk_handoff, :at_capacity, :concurrent_handoffs,
                                    :handoff_races_finish, :parallel_1, :parallel_4)
     end
@@ -1123,11 +1146,37 @@ describe BlueHydra::GattScanner do
         end
 
         expect(tracker.calls_for(mac).drop(1)).to eq([[:clear_resume_state, mac],
-                                                      [:record_finished, mac, hash, t0 + 2.5, rate]])
+                                                      [:record_finished, mac, hash, t0 + 2.5, rate,
+                                                       { complete: outcome == :complete, planned_at: t0,
+                                                         refresh: [] }]])
         expect(real_tracker.resume_state(mac)).to be_nil
         expect(real_tracker.finished(mac)).to eq(finished_at: t0 + 2.5, database_hash: hash)
         expect(scanner.counters).to include(outcome => 1, resumed: 1, :"in-flight" => 0)
       end
+    end
+
+    it "complete: records the report's refresh targets, which the next Link's walker plan carries" do
+      targets = [BlueHydra::GattWalker::RefreshTarget.new(kind: :identity, value_handle: 3,
+                                                          uuid: BlueHydra::AttCodec.uuid16(0x2A00),
+                                                          presentation_format: nil)]
+      walker = start_walk(mac)
+      finish(walker) do
+        clock.advance(2.5)
+        report(:complete, database_hash: hash_a, refresh_targets: targets)
+      end
+
+      expect(tracker.calls_for(mac).drop(1)).to eq([[:clear_resume_state, mac],
+                                                    [:record_finished, mac, hash_a, t0 + 2.5, rate,
+                                                     { complete: true, planned_at: t0, refresh: targets }]])
+      expect(real_tracker.refresh_targets(mac)).to eq(targets)
+
+      clock.advance(rate)
+      later = start_walk(mac)
+      expect(later.keywords[:plan]).to have_attributes(kind: :full, expected_hash: hash_a, on_unavailable: :retry,
+                                                       refresh: targets)
+      finish(later, report(:refreshed, database_hash: hash_a))
+      expect(real_tracker.refresh_targets(mac)).to eq(targets)
+      expect(scanner.counters).to include(complete: 1, refreshed: 1, :"in-flight" => 0)
     end
 
     %i[timeout disconnected].each do |outcome|
@@ -1166,24 +1215,25 @@ describe BlueHydra::GattScanner do
           expect(real_tracker.resume_state(mac)).to eq(old_state)
         end
 
-        it "clears Resume_State when the hash changed, storing nothing for a report without state (17.6)" do
+        it "clears Resume_State and the complete-Walk hash when the hash changed, storing nothing for a " \
+           "report without state (17.6)" do
           walker = start_walk(mac)
           finish(walker, report(outcome, hash_changed: true, database_hash: hash_a, state: nil))
 
-          expect(tracker.calls_for(mac).drop(1)).to eq([[:clear_resume_state, mac]])
+          expect(tracker.calls_for(mac).drop(1)).to eq([[:clear_resume_state, mac], [:clear_complete_hash, mac]])
           expect(real_tracker.resume_state(mac)).to be_nil
           expect(real_tracker.finished(mac)).to eq(finished_at: t0 - 50, database_hash: hash_b)
         end
       end
     end
 
-    it "a hash-changed Walk cut short with work outstanding clears the old Resume_State, then stores " \
-       "the new one (17.6, 17.5)" do
+    it "a hash-changed Walk cut short with work outstanding clears the old Resume_State and complete-Walk " \
+       "hash, then stores the new one (17.6, 17.5)" do
       real_tracker.store_resume_state(mac, outstanding_state)
       walker = start_walk(mac)
       finish(walker, report(:disconnected, hash_changed: true, database_hash: hash_a, state: advanced_state))
 
-      expect(tracker.calls_for(mac).drop(1)).to eq([[:clear_resume_state, mac],
+      expect(tracker.calls_for(mac).drop(1)).to eq([[:clear_resume_state, mac], [:clear_complete_hash, mac],
                                                     [:store_resume_state, mac, advanced_state, { planned_at: t0 }]])
       expect(real_tracker.resume_state(mac)).to eq(advanced_state)
     end
@@ -1241,7 +1291,90 @@ describe BlueHydra::GattScanner do
       end
     end
 
-    %i[unchanged busy error].each do |outcome|
+    # The same address's later Links read only its hash once a complete Walk
+    # has recorded one; partial and protected Walks keep being walked.
+    describe "the complete-Walk hash" do
+      before { real_tracker.record_finished(mac, hash_b, t0 - 50, rate, complete: true) }
+
+      it "complete with a hash records it as the address's complete-Walk hash" do
+        walker = start_walk(mac)
+        finish(walker, report(:complete, database_hash: hash_a))
+
+        expect(real_tracker.complete_hash(mac)).to eq(hash_a)
+        clock.advance(10 * rate)
+        expect(real_tracker.plan_for(mac, clock.now, rate)).to eq([:full, hash_a, :retry])
+      end
+
+      %i[partial protected].each do |outcome|
+        it "#{outcome} removes it, so the address is walked in full once its finish record ages" do
+          walker = start_walk(mac)
+          finish(walker, report(outcome, database_hash: hash_a))
+
+          expect(real_tracker.complete_hash(mac)).to be_nil
+          clock.advance(rate)
+          expect(real_tracker.plan_for(mac, clock.now, rate)).to eq([:full])
+        end
+      end
+
+      it "is refused when the device is forgotten at or after the handoff" do
+        walker = start_walk(mac)
+        real_tracker.forget(mac, t0)
+        finish(walker, report(:complete, database_hash: hash_a))
+
+        expect(real_tracker.complete_hash(mac)).to be_nil
+        expect(real_tracker.finished(mac)).to eq(finished_at: t0, database_hash: hash_a)
+      end
+    end
+
+    describe "hash-retry" do
+      # A complete Walk's hash, its finish record aged: the next Link reads
+      # only the hash.
+      before do
+        real_tracker.record_finished(mac, hash_a, t0 - rate - 1, rate, complete: true)
+        real_tracker.store_resume_state(other, outstanding_state)
+      end
+
+      it "asks the tracker for one early Link with planned_at the handoff, and changes nothing else" do
+        walker = start_walk(mac)
+        expect(walker.keywords[:plan]).to eq(plan.full(expected_hash: hash_a, on_unavailable: :retry))
+        finish(walker, report(:"hash-retry", requests_sent: 2))
+
+        expect(tracker.calls_for(mac).drop(1)).to eq([[:request_hash_retry, mac, { planned_at: t0 }]])
+        expect(real_tracker.hash_retry_connect_due?(mac)).to be(true)
+        expect(real_tracker.finished(mac)).to eq(finished_at: t0 - rate - 1, database_hash: hash_a)
+        expect(real_tracker.complete_hash(mac)).to eq(hash_a)
+        expect(real_tracker.resume_state(mac)).to be_nil
+        expect(real_tracker.resume_state(other)).to eq(outstanding_state)
+        expect(results).to be_empty
+        expect(scanner.counters).to eq(zero.merge(attempted: 1, "hash-retry": 1))
+      end
+
+      described_class::OUTCOMES.reject { |outcome| outcome == :"hash-retry" }.each do |outcome|
+        it "#{outcome}: the Walk the retry asked for clears it, and the next plan asks for a retry again" do
+          real_tracker.request_hash_retry(mac)
+          walker = start_walk(mac)
+          expect(walker.keywords[:plan]).to eq(plan.full(expected_hash: hash_a, on_unavailable: :walk))
+          finish(walker, report(outcome, database_hash: hash_a))
+
+          expect(tracker.calls_for(mac)[1]).to eq([:clear_hash_retry, mac])
+          expect(real_tracker.hash_retry_connect_due?(mac)).to be(false)
+          clock.advance(1)
+          expect(real_tracker.plan_for(mac, clock.now, rate)).to eq([:full, hash_a, :retry])
+        end
+      end
+
+      it "is refused when the device is forgotten at or after the handoff" do
+        walker = start_walk(mac)
+        real_tracker.forget(mac, t0)
+        finish(walker, report(:"hash-retry"))
+
+        expect(tracker.calls_for(mac).drop(1)).to eq([[:request_hash_retry, mac, { planned_at: t0 }]])
+        expect(real_tracker.hash_retry_connect_due?(mac)).to be(false)
+        expect(real_tracker.tracked_count).to eq(2)    # mac's aged finish record and other's Resume_State
+      end
+    end
+
+    %i[unchanged refreshed busy error].each do |outcome|
       it "#{outcome}: leaves the tracker as it was, whatever the report carries (4.9)" do
         old_state = walk_state.fresh.tap { |state| state.database_hash = hash_b }
         real_tracker.record_finished(mac, hash_b, t0 - 50, rate)

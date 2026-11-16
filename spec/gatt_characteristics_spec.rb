@@ -630,6 +630,89 @@ describe BlueHydra::GattCharacteristics do
     end
   end
 
+  describe ".patch_values" do
+    battery = { uuid: "Battery Level (0x2a19)", service_uuid: "Battery (0x180f)",
+                descriptors: [{ uuid: "Characteristic Presentation Format (0x2904)", handle: 8 }] }
+
+    it "replaces the value keys of the entries the re-read values name, and keeps every other key and entry" do
+      stored = [entry(3), entry(7, **battery, value: "40", value_encoding: "format:uint8;unit:0x27ad", raw_hex: "28"),
+                entry(9, "not-read")]
+      list, patched = described_class.patch_values(
+        stored, [{ value_handle: 7, value: "50", value_encoding: "format:uint8;unit:0x27ad", raw_hex: "32" }]
+      )
+      expect(patched).to eq(1)
+      expect(list).to eq([entry(3), entry(7, **battery, value: "50", value_encoding: "format:uint8;unit:0x27ad",
+                                                         raw_hex: "32"), entry(9, "not-read")])
+      expect(list[0]).to equal(stored[0])
+      expect(list[2]).to equal(stored[2])
+      expect(list[1]).not_to equal(stored[1])
+    end
+
+    it "makes a read entry of a protected or error one, and drops raw_hex_truncated and a raw_hex the re-read lacks" do
+      stored = [entry(3, "protected"), entry(5, "error", error_code: nil),
+                entry(7, value: "40", value_encoding: "utf8", raw_hex_truncated: true),
+                entry(9, value: "40", value_encoding: "utf8", raw_hex: "3430")]
+      list, patched = described_class.patch_values(
+        stored, [{ value_handle: 3, value: "Kitchen Sensor", value_encoding: "identity" },
+                 { value_handle: 5, value: "Kitchen Sensor", value_encoding: "identity" },
+                 { value_handle: 7, value: "50", value_encoding: "utf8", raw_hex: "3530" },
+                 { value_handle: 9, value: "3530", value_encoding: "hex" }]
+      )
+      expect(patched).to eq(4)
+      expect(list).to eq([entry(3), entry(5), entry(7, value: "50", value_encoding: "utf8", raw_hex: "3530"),
+                          entry(9, value: "3530", value_encoding: "hex")])
+      expect(list.map(&:keys)).to all(satisfy { |keys| !keys.include?(:error_code) &&
+                                                       !keys.include?(:raw_hex_truncated) })
+    end
+
+    it "ignores a re-read value at a value handle no stored entry holds" do
+      stored = [entry(3), entry(5, "not-read")]
+      list, patched = described_class.patch_values(stored, [{ value_handle: 4, value: "x", value_encoding: "utf8" }])
+      expect(patched).to eq(0)
+      expect(list).to eq(stored)
+      expect(list.zip(stored)).to all(satisfy { |kept, given| kept.equal?(given) })
+      expect(described_class.patch_values([], [{ value_handle: 4, value: "x", value_encoding: "utf8" }])).to eq([[], 0])
+    end
+
+    it "gives the stored text byte for byte when every re-read value equals the stored one" do
+      stored = described_class.parse(described_class.serialize(
+        [entry(3), entry(7, **battery, value: "40", value_encoding: "format:uint8;unit:0x27ad", raw_hex: "28")]
+      ))
+      text = described_class.serialize(stored)
+      list, patched = described_class.patch_values(
+        stored, [{ value_handle: 3, value: "Kitchen Sensor", value_encoding: "identity" },
+                 { value_handle: 7, value: "40", value_encoding: "format:uint8;unit:0x27ad", raw_hex: "28" }]
+      )
+      expect(patched).to eq(2)
+      expect(described_class.serialize(list)).to eq(text)
+    end
+
+    it "never modifies its arguments" do
+      stored    = deep_freeze.([entry(3, "protected"), entry(7, value: "40", value_encoding: "utf8", raw_hex: "3430")])
+      refreshed = deep_freeze.([{ value_handle: 3, value: "Kitchen Sensor", value_encoding: "identity" },
+                                { value_handle: 7, value: "50", value_encoding: "utf8", raw_hex: "3530" }])
+      before = deep_copy([stored, refreshed])
+      expect { described_class.patch_values(stored, refreshed) }.not_to raise_error
+      expect([stored, refreshed]).to eq(before)
+    end
+
+    it "refuses a stored list merge_by_value_handle refuses, and a re-read value without its handle or encoding" do
+      expect { described_class.patch_values(nil, []) }.to raise_error(
+        ArgumentError, "GattCharacteristics.patch_values stored: NilClass is not an Array"
+      )
+      expect { described_class.patch_values([entry(3)], nil) }.to raise_error(
+        ArgumentError, "GattCharacteristics.patch_values refreshed: NilClass is not an Array"
+      )
+      [["x"], [{ value_handle: "3", value: "x", value_encoding: "utf8" }],
+       [{ value_handle: 3, value: "x" }], [{ value_handle: 3, value: "x", value_encoding: :utf8 }]].each do |bad|
+        expect { described_class.patch_values([entry(3)], bad) }.to raise_error(
+          ArgumentError, "GattCharacteristics.patch_values refreshed: item 0 must be a Hash with an Integer " \
+                         ":value_handle and a String :value_encoding"
+        )
+      end
+    end
+  end
+
   # Feature: gatt-service-scanning, Property 11: Merge by value handle keeps every stored entry and lets the newer win
   #
   # Validates: Requirements 11.8, 17.4

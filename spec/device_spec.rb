@@ -651,7 +651,8 @@ describe BlueHydra::Device, "Gatt_Columns" do
       gatt_device(mac)
       expect { apply(walk_result(mac, :unchanged)) }.to raise_error(
         ArgumentError,
-        "gatt: #{mac} Walk result has outcome :unchanged, not one of complete, partial, protected, timeout, disconnected"
+        "gatt: #{mac} Walk result has outcome :unchanged, not one of complete, partial, protected, timeout, " \
+        "disconnected, refreshed"
       )
     end
   end
@@ -767,6 +768,111 @@ describe BlueHydra::Device, "Gatt_Columns" do
       expect(record.gatt_characteristics).to eq(text)
       expect(stored_chars(reload(mac))).to eq([e3, e5])
       expect(record.filthy_attributes).to eq([:last_seen])
+    end
+  end
+
+  # A refreshed result carries no characteristic entries, only the values a
+  # Walk re-read at stored value handles while the hash matched.
+  describe "re-read values (refreshed results)" do
+    let(:name)    { gatt_entry(3) }
+    let(:battery) do
+      gatt_entry(7, uuid: "Battery Level (0x2a19)", service_uuid: "Battery (0x180f)", value: "40",
+                    value_encoding: "format:uint8;unit:0x27ad", raw_hex: "28")
+    end
+    let(:unread) { gatt_entry(9, "not-read") }
+    # The hash the refreshed Walks confirmed, and the one the record holds.
+    let(:confirmed_hash) { hash_a }
+    let(:stored_hash) { hash_a }
+
+    def battery_value(value, raw_hex)
+      { value_handle: 7, value: value, value_encoding: "format:uint8;unit:0x27ad", raw_hex: raw_hex }
+    end
+
+    def refreshed(values, ended_at: 1_700_000_010, **overrides)
+      walk_result(mac, :refreshed, ended_at: ended_at, database_hash: confirmed_hash, refreshed_values: values,
+                                   **overrides)
+    end
+
+    before do
+      gatt_device(mac)
+      apply(walk_result(mac, :complete, ended_at: 1_700_000_000, database_hash: stored_hash,
+                        service_uuids: [svc(0x1800), svc(0x180f)], characteristics: [name, battery, unread],
+                        identity: { device_name: "Kitchen Sensor", appearance: "0x0340" }))
+    end
+
+    it "patches a changed value into its entry only, and syncs the whole list" do
+      record = apply(refreshed([{ value_handle: 3, value: "Kitchen Sensor", value_encoding: "identity" },
+                                battery_value("50", "32")]))
+
+      patched = gatt_entry(7, uuid: "Battery Level (0x2a19)", service_uuid: "Battery (0x180f)", value: "50",
+                              value_encoding: "format:uint8;unit:0x27ad", raw_hex: "32")
+      expect(stored_chars(reload(mac))).to eq([name, patched, unread])
+      expect(record.filthy_attributes).to match_array(%i[last_seen gatt_characteristics])
+      expect(record.stream_builder_data[:gatt_characteristics])
+        .to eq(JSON.parse(BlueHydra::GattCharacteristics.serialize([name, patched, unread])))
+      expect(record.gatt_database_hash).to eq(hash_a)
+    end
+
+    it "leaves the column text alone, and ships no Gatt_Column, when every value is the stored one" do
+      text = reload(mac).gatt_characteristics
+      record = apply(refreshed([{ value_handle: 3, value: "Kitchen Sensor", value_encoding: "identity" },
+                                battery_value("40", "28")],
+                               identity: { device_name: "Kitchen Sensor", appearance: "0x0340" }))
+
+      expect(record.gatt_characteristics).to eq(text)
+      expect(record.filthy_attributes).to eq([:last_seen])
+      expect(record.stream_builder_data.keys & gatt_columns).to eq([])
+    end
+
+    it "writes a re-read identity value to its column as well as to its entry" do
+      record = apply(refreshed([{ value_handle: 3, value: "Hall Sensor", value_encoding: "identity" }],
+                               identity: { device_name: "Hall Sensor" }))
+
+      expect(record.gatt_device_name).to eq("Hall Sensor")
+      expect(record.gatt_appearance).to eq("0x0340")
+      expect(stored_chars(reload(mac)).first).to eq(gatt_entry(3, value: "Hall Sensor"))
+      expect(record.filthy_attributes).to match_array(%i[last_seen gatt_characteristics gatt_device_name])
+    end
+
+    it "ignores a value at a handle the stored list does not hold" do
+      text = reload(mac).gatt_characteristics
+      record = apply(refreshed([{ value_handle: 5, value: "x", value_encoding: "utf8" }]))
+
+      expect(record.gatt_characteristics).to eq(text)
+      expect(record.filthy_attributes).to eq([:last_seen])
+    end
+
+    context "when the stored list carries raw_hex_truncated" do
+      let(:battery) do
+        gatt_entry(7, uuid: "Battery Level (0x2a19)", service_uuid: "Battery (0x180f)", value: "40",
+                      value_encoding: "format:uint8;unit:0x27ad", raw_hex_truncated: true)
+      end
+
+      it "gives the entry its raw_hex back" do
+        apply(refreshed([battery_value("40", "28")]))
+
+        expect(stored_chars(reload(mac))[1]).to eq(gatt_entry(7, uuid: "Battery Level (0x2a19)",
+                                                               service_uuid: "Battery (0x180f)", value: "40",
+                                                               value_encoding: "format:uint8;unit:0x27ad",
+                                                               raw_hex: "28"))
+      end
+    end
+
+    [["another hash", hash_b, hash_b], ["no hash", nil, "none"]].each do |label, held, logged_as|
+      context "when the record holds #{label}" do
+        let(:stored_hash) { held }
+
+        it "leaves the list and gatt_database_hash as they are, and says why at debug" do
+          text = reload(mac).gatt_characteristics
+          record = apply(refreshed([battery_value("50", "32")], identity: { device_name: "Hall Sensor" }))
+
+          expect(record.gatt_characteristics).to eq(text)
+          expect(record.gatt_database_hash).to eq(held)
+          expect(record.gatt_device_name).to eq("Hall Sensor")
+          expect(BlueHydra.logger).to have_received(:debug)
+            .with("gatt: #{mac} re-read values not applied: stored Database Hash #{logged_as} is not #{hash_a}")
+        end
+      end
     end
   end
 
