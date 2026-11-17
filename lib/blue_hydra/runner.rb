@@ -518,8 +518,9 @@ module BlueHydra
     # replaces the external dbus `test-discovery` helper: it cooperates with
     # bluetoothd at the kernel level instead of fighting it at the raw hci
     # layer. Starts discovery, lets it run for +discovery_time+ seconds, then
-    # stops it. If the controller is not ready, BlueHydra::Mgmt attempts rfkill
-    # recovery and, failing that, raises BluezNotReadyError for us to escalate.
+    # stops it. If the controller is not ready, BlueHydra::Mgmt recovers
+    # internally (rfkill, or waiting for an absent controller to come back) and,
+    # failing that, raises BluezNotReadyError for us to escalate.
     def run_mgmt_discovery(discovery_time)
       # Reset before enabling discovery (the SCAN-on transition). SAFE here: the
       # previous CONNECT phase cleared auto_connect_list, so the kernel auto-
@@ -1007,9 +1008,16 @@ module BlueHydra
 
     # Put discovery back on unconditionally. Best effort: this runs in an ensure,
     # so a failure here must not mask whatever the phase was already raising.
+    # The exception is an absent controller that did not come back, which ends
+    # the process: that error replaces whatever the phase was raising, which is
+    # right because the process exits on it.
     def resume_discovery_after_connects
       return unless mgmt
       warn_resume_failed("after connect phase", mgmt.start_discovery)
+    rescue ControllerAbsentError
+      # An absent controller that did not come back ends the process; logging
+      # it here would hand the FATAL to whichever command came next.
+      raise
     rescue => e
       BlueHydra.logger.error("failed to resume discovery after connect phase: #{e.message}")
     end
@@ -1086,8 +1094,8 @@ module BlueHydra
     # enabled), and exit non-zero so the supervisor restarts or flags the unit
     # rather than leaving it running and silently blind.
     #
-    # exit from this thread does terminate the process - same as the
-    # BluezNotReadyError path in start_discovery_thread.
+    # exit from this thread does terminate the process - same as
+    # bluez_not_ready_fatal.
     def discovery_failed_fatal(status, attempts: 1)
       label   = BlueHydra::Mgmt.status_label(status)
       # attempts == 1 is only reachable on the first cycle, which gets no retries
@@ -1107,6 +1115,39 @@ module BlueHydra
       BlueHydra.send_event('blue_hydra',
         {key: 'blue_hydra_start_discovery_failed',
         title: 'Blue Hydra Could Not Start Discovery',
+        message: message,
+        severity: 'FATAL'
+        })
+      exit 1
+    end
+
+    # BlueHydra::Mgmt has already tried to recover and could not: an absent
+    # controller did not come back, or rfkill failed on a present one. Either
+    # way this process cannot do its job, so log fatal, notify and exit 1.
+    # exit 1 from this thread raises SystemExit in the main thread, whose
+    # ensure in bin/blue_hydra runs Runner#stop.
+    def bluez_not_ready_fatal(error)
+      device = BlueHydra.config["bt_device"]
+      if error.is_a?(ControllerAbsentError)
+        message = format(
+          "%s has been absent for %ds and did not come back. Check the kernel log (dmesg) " \
+          "for a controller reset or USB re-enumeration, then replug the adapter or reboot",
+          device, error.absent_seconds.round
+        )
+        console = [message]
+      else
+        message = "Bluez reported #{device} not ready and failed to reset with rfkill"
+        console = ["Bluez reported #{device} not ready and failed to auto-reset with rfkill",
+                   "Try removing and replugging the card, or toggling rfkill on and off"]
+      end
+      unless BlueHydra.daemon_mode
+        self.cui_thread.kill if self.cui_thread
+        console.each { |line| puts line }
+      end
+      BlueHydra.logger.fatal(message)
+      BlueHydra.send_event('blue_hydra',
+        {key: 'blue_hydra_bluez_error',
+        title: 'Blue Hydra Encountered Bluez Error',
         message: message,
         severity: 'FATAL'
         })
@@ -1177,7 +1218,8 @@ module BlueHydra
     # full rationale (in short: hcitool's LE Create Connection is rejected with
     # "Command Disallowed" while the controller is still scanning). Best effort:
     # any failure is logged and swallowed so a flaky mgmt socket never blocks
-    # the info scan.
+    # the info scan, except an absent controller that did not come back, which
+    # ends the process.
     #
     # TODO: remove this in a future release to improve speed. Once the info-scan
     # connection is itself driven through the mgmt API (cooperatively with
@@ -1185,6 +1227,10 @@ module BlueHydra
     # socket round-trip is pure added latency in the scan/info-scan cycle.
     def disable_scan_before_connect
       mgmt.stop_discovery
+    rescue ControllerAbsentError
+      # An absent controller that did not come back ends the process; logging
+      # it here would hand the FATAL to whichever command came next.
+      raise
     rescue => e
       BlueHydra.logger.error("mgmt stop discovery before connect failed: #{e.message}")
     end
@@ -1196,9 +1242,9 @@ module BlueHydra
     # controller off clears its state (open connections, scanning) and powering
     # it back on readies it - the cooperative, kernel-level equivalent of the
     # old reset that no longer needs bluetoothd on the dbus. If the controller
-    # is not ready, BlueHydra::Mgmt attempts rfkill recovery internally and, if
-    # that fails, raises BluezNotReadyError for start_discovery_thread to
-    # escalate.
+    # is not ready, BlueHydra::Mgmt recovers internally (rfkill, or waiting for
+    # an absent controller to come back) and, if that fails, raises
+    # BluezNotReadyError for start_discovery_thread to escalate.
     #
     # Powering off drops every Link, and with it every GATT Walk in flight, so
     # with defer_for_walks (the default) the reset first waits for the walks to
@@ -1239,8 +1285,10 @@ module BlueHydra
           # thread and reuse it for every command (reset, discovery, disable
           # scan). BlueHydra::Mgmt opens lazily on first use and transparently
           # reopens if the socket is ever closed unexpectedly, so we just hold
-          # the instance here and close it in #stop.
-          self.mgmt = BlueHydra::Mgmt.new(mgmt_index)
+          # the instance here and close it in #stop. A controller that resets
+          # and drops off the bus is waited for (Mgmt::CONTROLLER_RETURN_TIMEOUT)
+          # rather than ending the process at once.
+          self.mgmt = BlueHydra::Mgmt.new(mgmt_index, wait_for_controller: true)
 
           # Dedicated raw-HCI reader that issues Read Remote Version Information
           # for each LE connection the kernel opens (the kernel auto-reads LE
@@ -1299,13 +1347,15 @@ module BlueHydra
           # a controller with LE supported-but-disabled answers REJECTED to the
           # interleaved request and no discovery runs at all. Logs the
           # controller's supported/current settings, which is the first thing to
-          # look at when a device scans nothing. Best effort.
+          # look at when a device scans nothing. Best effort, except for
+          # ControllerAbsentError.
           mgmt.ensure_transports_enabled
 
           # We only read device info, never bond. Configure the controller
           # non-bondable + NoInputNoOutput once so info/reachability connects
           # don't create bonds or trigger PIN/passkey prompts (the mgmt reader
-          # also auto-rejects any pairing-request events). Best effort.
+          # also auto-rejects any pairing-request events). Best effort, except
+          # for ControllerAbsentError.
           mgmt.configure_no_pairing
 
           if BlueHydra.info_scan
@@ -1418,22 +1468,8 @@ module BlueHydra
               # external dbus test-discovery helper)
               run_mgmt_discovery(discovery_time)
 
-            rescue BluezNotReadyError
-              # BlueHydra::Mgmt has already attempted rfkill recovery and could
-              # not bring #{bt_device} back, so this is unrecoverable - escalate.
-              unless BlueHydra.daemon_mode
-                self.cui_thread.kill if self.cui_thread
-                puts "Bluez reported #{BlueHydra.config["bt_device"]} not ready and failed to auto-reset with rfkill"
-                puts "Try removing and replugging the card, or toggling rfkill on and off"
-              end
-              BlueHydra.logger.fatal("Bluez reported #{BlueHydra.config["bt_device"]} not ready and failed to reset with rfkill")
-              BlueHydra.send_event('blue_hydra',
-              {key: 'blue_hydra_bluez_error',
-              title: 'Blue Hydra Encountered Bluez Error',
-              message: "Bluez reported #{BlueHydra.config["bt_device"]} not ready and failed to reset with rfkill",
-              severity: 'FATAL'
-              })
-              exit 1
+            rescue BluezNotReadyError => e
+              bluez_not_ready_fatal(e)
             rescue MgmtSocketError => e
               # BlueHydra::Mgmt already emitted a specific socket-error event
               # before giving up, so don't send a duplicate generic one here.
@@ -1456,6 +1492,11 @@ module BlueHydra
             end
           end
 
+        rescue BluezNotReadyError => e
+          # Transport and pairing setup run before the loop and outside its
+          # rescue. Without this, an absent controller there would end the
+          # thread with blue_hydra_discovery_thread_error and no exit.
+          bluez_not_ready_fatal(e)
         rescue => e
           BlueHydra.logger.error("Discovery thread #{e.message}")
           e.backtrace.each do |x|

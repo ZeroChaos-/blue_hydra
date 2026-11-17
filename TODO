@@ -718,3 +718,56 @@ Open items
   (and restore a name-sig / SIG-fallback counter); decode Appearance to category and
   subcategory; and map 0x2904 Unit UUIDs to names. Nordic stays the preferred source;
   SIG is the fallback.
+--------------------------------------------------------------------------------
+17. Track controller presence in Mgmt and handle hci0 drops in one place
+--------------------------------------------------------------------------------
+- Today an absent controller is found through command errors. When a command on
+  the discovery thread's Mgmt answers INVALID_INDEX (or NOT_POWERED / RFKILLED,
+  and rfkill-reset then exits 187), Mgmt#recover_not_ready waits up to
+  CONTROLLER_RETURN_TIMEOUT for Index Added, restores the controller (Set Powered,
+  ensure_transports_enabled, configure_no_pairing) and retries that one command.
+  Index Removed only dates the start of the absence, and the discovery re-arm
+  pause and HciCommand's once-per-outage logging each check the absence on their
+  own.
+- That makes a controller drop a special case of command handling:
+  * A controller that resets and comes back while the discovery thread sends no
+    command is never restored. It returns powered off, with LE disabled on a
+    dual-mode part, and the next cycle ends in blue_hydra_start_discovery_failed.
+  * Every best-effort caller that logs a failed command and carries on has to
+    re-raise ControllerAbsentError, and so does thread start. A new caller that
+    forgets to brings back a second wait before the FATAL.
+  * Only a Mgmt built with wait_for_controller: true waits. The address read at
+    library load, and the discovery Mgmt once stopping! has been called, keep
+    the rfkill-then-retry path.
+- Proposal: make presence a state the Mgmt reader thread keeps from Index Removed
+  and Index Added for our index, and handle a drop from that state, generically,
+  instead of from whichever command trips over it:
+  * Index Removed: mark the controller absent, stop discovery re-arms, start the
+    CONTROLLER_RETURN_TIMEOUT clock and tell the Runner to pause discovery, the
+    connect phases and GATT work.
+  * Index Added: confirm with Read Controller Information, run the restore
+    sequence once, then let the paused work resume.
+  * Timeout: one FATAL, through one path.
+  * Commands sent while the controller is absent wait on that state, or fail at
+    once after the timeout, so no caller needs its own rescue for it and the
+    recovery flags in exec_command go away.
+- Constraints: the reader thread cannot send the restore commands itself, since
+  it is the thread that reads their replies, so the restore runs on the
+  discovery thread or on one woken by the state change. Validate on hardware
+  with a forced controller reset and a USB re-enumeration, including whether the
+  returning controller keeps the same index.
+--------------------------------------------------------------------------------
+18. Don't run rfkill-reset during shutdown
+--------------------------------------------------------------------------------
+- Runner#stop ends with a final hci_reset, which clears the kernel's auto-connect
+  list before the control socket closes. By then stopping! has been called, so a
+  not-ready answer to its Set Powered takes the old path: bin/rfkill-reset runs
+  once and the command is retried at once.
+- After the FATAL for a controller that did not come back, that is an
+  rfkill-reset run against an hci0 that is not there, followed by an error in the
+  log just after the FATAL. It adds no delay, but it says nothing new and can
+  mislead whoever reads the log.
+- Proposal: once stopping! has been called, Mgmt hands a not-ready status back
+  to the caller without running rfkill-reset, and the shutdown reset logs it like
+  any other failed status. With no controller there is no auto-connect list to
+  clear, and the next start runs its own reset and recovery.

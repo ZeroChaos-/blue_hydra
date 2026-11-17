@@ -753,6 +753,12 @@ describe "BlueHydra::Runner GATT integration" do
       expect(runner.result_queue).to be_empty
       expect(gatt_logs(:error)).to be_empty
     end
+
+    it "builds the discovery thread's Mgmt so it waits for an absent controller to come back" do
+      run_discovery_thread
+
+      expect(BlueHydra::Mgmt).to have_received(:new).with(0, wait_for_controller: true)
+    end
   end
 
   #############################################################################

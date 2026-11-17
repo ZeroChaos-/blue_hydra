@@ -33,7 +33,7 @@ across.
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns | write `cui_status` (it sits behind DB writes and would delay the live table) |
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets | |
-| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added count and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | CUI and file-API threads | nothing | write `cui_status`; they read a whole-Hash, whole-row `dup` (`CliUserInterface#cui_status`) |
@@ -92,6 +92,16 @@ detail.
 - `Runner#hci_reset`: the cycle-start controller reset is load-bearing (removing
   it regressed version reads), so it is deferred while GATT walks are in flight,
   never removed.
+- `Mgmt#recover_not_ready`: a mgmt command for a removed controller, or one
+  still in setup, answers `0x11` INVALID_INDEX, and Index Added arrives once
+  setup ends. A controller that comes back is a new kernel device. It powers
+  itself off 2 s after setup unless Set Powered arrives, and a dual-mode one
+  starts with LE disabled, so power, transports and pairing settings are applied
+  again before the retry. The wait counts from Index Removed when the kernel
+  sent one. A wait that times out is the only one and ends the process: the
+  best-effort callers let `ControllerAbsentError` through, and later commands
+  on that Mgmt fail at once. No discovery re-arm is sent while the controller
+  is removed, or while the wait and the restore run.
 
 ## Chunking is where most bugs have come from
 
@@ -215,7 +225,9 @@ strongest verification short of hardware.
 - Best-effort paths degrade rather than raise. Transport setup, pairing
   suppression, scan resumption and GATT walks all log and carry on, because
   scanning imperfectly beats not scanning. Reserve fatal for "this process cannot
-  do its job at all", and say what was enabled at the time.
+  do its job at all", and say what was enabled at the time. The exception is
+  `ControllerAbsentError`: an absent controller that did not come back ends the
+  process, so those paths let it through.
 - Tests land with the code they cover, and a spec that pins a device-observed
   behaviour cites the observation.
 - Nothing that tracks one device is committed in specs, fixtures, `TODO` or

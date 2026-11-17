@@ -54,7 +54,8 @@ module BlueHydra
     # how long the reader thread blocks in select before re-checking @running
     READER_POLL = 0.5
 
-    # backoff after a failed (re)open so we don't spin on a missing adapter
+    # backoff after a failed (re)open so we don't spin on a missing adapter. A
+    # failed open is logged once per outage; see note_socket_open_failed.
     REOPEN_BACKOFF = 0.5
 
     # == Parameters
@@ -68,6 +69,10 @@ module BlueHydra
       @reader_thread = nil
       # Shutdown intent; see #stopping!.
       @stopping      = false
+      # Failed opens in the current outage, and the monotonic time of the
+      # first one. The reader thread owns them.
+      @open_failures      = 0
+      @open_failing_since = nil
     end
 
     # Declare that we are shutting down: stop issuing version reads.
@@ -180,13 +185,41 @@ module BlueHydra
         if @sock.nil? || @sock.closed?
           begin
             @sock = open_socket
+            note_socket_opened
           rescue => e
-            BlueHydra.logger.error("hci: cannot open raw socket on #{device}: #{e.message}")
+            note_socket_open_failed(e)
             @sock = nil
           end
         end
         @sock
       end
+    end
+
+    # While a controller is gone, for example re-enumerating after a reset,
+    # the reader loop retries the open every REOPEN_BACKOFF (0.5 s), so one
+    # line per outage replaces about 120 a minute. The retry itself goes on,
+    # because it is how the reader picks the controller up again.
+    def note_socket_open_failed(error)
+      @open_failures += 1
+      return unless @open_failures == 1
+      @open_failing_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      BlueHydra.logger.error(
+        "hci: cannot open raw socket on #{device}: #{error.message}; " \
+        "retrying every #{REOPEN_BACKOFF}s, logged again when it opens"
+      )
+    end
+
+    # Close an outage note_socket_open_failed started, with one line saying
+    # how long it lasted.
+    def note_socket_opened
+      return if @open_failures.zero?
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      BlueHydra.logger.info(
+        format("hci: raw socket on %s open again after %d failed attempts over %.1fs",
+               device, @open_failures, now - @open_failing_since)
+      )
+      @open_failures      = 0
+      @open_failing_since = nil
     end
 
     def close_socket

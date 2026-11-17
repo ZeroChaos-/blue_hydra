@@ -138,3 +138,64 @@ describe "BlueHydra::HciCommand shutdown" do
     expect(BlueHydra.logger).not_to have_received(:debug).with(/reading remote version/)
   end
 end
+
+# While the controller is gone (a reset re-enumerating it, say) the reader
+# loop retries the open every REOPEN_BACKOFF. ensure_socket_open is driven
+# directly here, with no reader thread and no sleep.
+describe "BlueHydra::HciCommand reopening its raw socket" do
+  let(:hci)  { BlueHydra::HciCommand.new(0) }
+  let(:pair) { Socket.pair(:UNIX, :SOCK_DGRAM, 0) }
+
+  before do
+    allow(BlueHydra.logger).to receive(:error)
+    allow(BlueHydra.logger).to receive(:info)
+  end
+
+  after do
+    pair.each { |sock| sock.close unless sock.closed? }
+  end
+
+  # The next +times+ opens fail the way bind does for a missing controller,
+  # then the open succeeds.
+  def open_fails(times)
+    attempts = 0
+    allow(hci).to receive(:open_socket) do
+      attempts += 1
+      raise RuntimeError, "bind(hci0, RAW) failed: Errno::ENODEV: No such device" if attempts <= times
+      pair[0]
+    end
+  end
+
+  def try_open
+    hci.send(:ensure_socket_open)
+  end
+
+  it "logs a failed open once per outage and says when the socket opens again" do
+    open_fails(3)
+    3.times { expect(try_open).to be_nil }
+    expect(try_open).to be(pair[0])
+
+    expect(BlueHydra.logger).to have_received(:error)
+      .with(/cannot open raw socket on hci0: bind\(hci0, RAW\) failed/).once
+    expect(BlueHydra.logger).to have_received(:info)
+      .with(/raw socket on hci0 open again after 3 failed attempts over \d+\.\ds/).once
+  end
+
+  it "logs again for a new outage after the socket has opened" do
+    open_fails(3)
+    4.times { try_open }
+    hci.send(:close_socket)
+    open_fails(1)
+    expect(try_open).to be_nil
+
+    expect(BlueHydra.logger).to have_received(:error).with(/cannot open raw socket on hci0/).twice
+  end
+
+  it "logs nothing when the socket opens at the first attempt" do
+    open_fails(0)
+    expect(try_open).to be(pair[0])
+
+    expect(BlueHydra.logger).not_to have_received(:error)
+    expect(BlueHydra.logger).not_to have_received(:info)
+  end
+end

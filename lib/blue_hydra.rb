@@ -35,6 +35,20 @@ require 'blue_hydra/gatt_config'
 
 # Helpful Errors to raise in specific cased.
 class BluezNotReadyError < StandardError; end
+
+# raised by BlueHydra::Mgmt when an absent controller did not come back within
+# Mgmt::CONTROLLER_RETURN_TIMEOUT, and by any later command on that Mgmt.
+# absent_seconds counts from the kernel's Index Removed for the controller, or,
+# when none was seen, from the first command that found it absent.
+class ControllerAbsentError < BluezNotReadyError
+  attr_reader :absent_seconds
+
+  def initialize(absent_seconds)
+    @absent_seconds = absent_seconds
+    super(format("controller absent for %.1fs", absent_seconds))
+  end
+end
+
 class FailedThreadError < StandardError; end
 class BtmonExitedError < StandardError; end
 
