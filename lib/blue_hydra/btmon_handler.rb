@@ -235,6 +235,14 @@ module BlueHydra
               @rawlog_writer.puts(line.chomp)
             end
 
+            # btmon prints a device's advertised or remote name byte for byte
+            # (BlueZ monitor/packet.c copies it into a "%s" field), so a name
+            # cut inside a multibyte character, or sent in another charset,
+            # arrives as invalid UTF-8, and any regex match on such a line
+            # raises ArgumentError. Replace the bad bytes with U+FFFD; the raw
+            # log above keeps them as received.
+            line = line.scrub unless line.valid_encoding?
+
             # strip out color codes, unless we asked btmon not to emit them
             # (--color=never), in which case there is nothing to strip
             if @strip_colors
@@ -250,14 +258,7 @@ module BlueHydra
                 "\e[0m",
               ]
 
-              begin
-                known_colors.each do |c|
-                  line = line.gsub(c, "")
-                end
-              rescue ArgumentError
-                BlueHydra.logger.warn("Non UTF-8 encoding in line: #{line.chomp}")
-                next
-              end
+              known_colors.each { |c| line = line.gsub(c, "") }
             end
 
             # A new message starts on a non-whitespace line. Compute once and

@@ -391,6 +391,69 @@ describe BlueHydra::BtmonHandler do
     end
   end
 
+  describe "a btmon line that is not valid UTF-8" do
+    # btmon copies an advertised name into its output byte for byte (BlueZ
+    # monitor/packet.c prints the AD field with "%s"; btmon 5.85 was seen to
+    # pass 0xC3, 0xE2 0x80 and 0xFF through unchanged), so a name cut inside a
+    # multibyte character, or sent in another charset, reaches the handler as
+    # invalid UTF-8. Any regex match on such a line raises ArgumentError,
+    # whichever color path is in use, so both are covered.
+
+    # one LE Advertising Report as btmon -T renders it
+    def advertising_report(address, name)
+      "> HCI Event: LE Meta Event (0x3e) plen 27".b.ljust(133) + "#1 [hci0] 2026-11-18 11:06:40.000000\n".b +
+        "      LE Advertising Report (0x02)\n" \
+        "        Num reports: 1\n" \
+        "        Event type: Connectable undirected - ADV_IND (0x00)\n" \
+        "        Address type: Public (0x00)\n" \
+        "        Address: #{address} (OUI 02-00-00)\n" \
+        "        Data length: 15\n" \
+        "        Flags: 0x06\n" \
+        "          LE General Discoverable Mode\n" \
+        "          BR/EDR Not Supported\n".b +
+        "        Name (complete): ".b + name.b + "\n".b +
+        "        RSSI: -60 dBm (0xc4)\n".b
+    end
+
+    # run the shipped PTY read loop over +bytes+ and return what it enqueued
+    def messages_enqueued_by_spawn(bytes, strip_colors:)
+      require 'tempfile'
+      file = Tempfile.new(["btmon_invalid_utf8", ".log"])
+      file.binmode
+      file.write(bytes)
+      file.close
+      handler = BlueHydra::BtmonHandler.allocate
+      queue   = Queue.new
+      handler.instance_variable_set(:@command, "cat #{file.path}")
+      handler.instance_variable_set(:@parse_queue, queue)
+      handler.instance_variable_set(:@strip_colors, strip_colors)
+      expect { handler.spawn }.to raise_error(BtmonExitedError) # end of input
+      messages = []
+      messages << queue.pop until queue.empty?
+      messages
+    ensure
+      file&.unlink
+    end
+
+    [true, false].each do |strip_colors|
+      it "replaces the invalid bytes with U+FFFD and reads on (color strip #{strip_colors ? 'on' : 'off, --color=never'})" do
+        # 0xC3 is a two-byte lead with no continuation byte after it
+        messages = messages_enqueued_by_spawn(
+          advertising_report("02:00:00:00:00:01", "SYNTH-CAF\xC3") +
+            advertising_report("02:00:00:00:00:02", "SYNTH-CLEAN"),
+          strip_colors: strip_colors
+        )
+
+        expect(messages.size).to eq(2)
+        expect(messages.flatten).to all(be_valid_encoding)
+        name = messages[0].find { |l| l.include?("Name (complete):") }
+        expect(name.chomp).to eq("        Name (complete): SYNTH-CAF\uFFFD")
+        expect(messages[1].join).to include("Address: 02:00:00:00:00:02")
+        expect(messages[1].join).to include("Name (complete): SYNTH-CLEAN")
+      end
+    end
+  end
+
   describe "truncated/wrapped btmon output detection" do
     before { BlueHydra::CliUserInterfaceTracker.truncation_detected_count = 0 }
 
