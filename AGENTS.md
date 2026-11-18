@@ -36,7 +36,7 @@ across.
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added count and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
-| Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight` and `oldest_walk_age` |
+| Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight`, `oldest_walk_age` and `walk_cost` |
 | CUI and file-API threads | nothing | write `cui_status`; they read a whole-Hash, whole-row `dup` (`CliUserInterface#cui_status`) |
 
 Cross-thread state that is not a queue follows the `ConnectTracker` / `GattTracker`
@@ -149,8 +149,8 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   and `name-unknown` sit outside that invariant.
 
 With the Stream Builder add-on installed, `GattMetrics` publishes the GATT
-counters and both LE Link counts at each of its timed flushes, as the change
-since the previous flush.
+counters, both LE Link counts and `conn-limit` at each of its timed flushes, as
+the change since the previous flush.
 
 Counters start at 0 and are never reset while the process runs. When a fix cannot
 be validated without hardware, add a counter or a debug line rather than guess;

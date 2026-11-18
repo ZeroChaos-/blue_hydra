@@ -560,11 +560,16 @@ module BlueHydra
     #                         while the hash matches (refreshable?), ascending
     #                         value_handle, one per characteristics entry; []
     #                         for every other outcome
+    #   refresh_fell_through  whether a re-read got no value and handed the
+    #                         Walk over to a full Walk (run_refresh), whatever
+    #                         that full Walk's outcome
     WalkReport = Data.define(:address, :outcome, :resumed, :started_at, :ended_at, :mtu, :requests_sent,
                              :services, :characteristics, :identity, :database_hash, :hash_changed, :state,
-                             :outstanding, :handoff_lag, :refreshed_values, :refresh_targets) do
-      def initialize(refreshed_values: [], refresh_targets: [], **fields)
-        super(refreshed_values: refreshed_values, refresh_targets: refresh_targets, **fields)
+                             :outstanding, :handoff_lag, :refreshed_values, :refresh_targets,
+                             :refresh_fell_through) do
+      def initialize(refreshed_values: [], refresh_targets: [], refresh_fell_through: false, **fields)
+        super(refreshed_values: refreshed_values, refresh_targets: refresh_targets,
+              refresh_fell_through: refresh_fell_through, **fields)
       end
     end
 
@@ -889,6 +894,7 @@ module BlueHydra
       # True while @state is the refresh WalkState: from a matching hash to
       # the last re-read, or to the re-read that hands over to discovery.
       @refreshing            = false
+      @refresh_fell_through  = false
     end
 
     # Perform the Walk and return its WalkReport. Every return goes through
@@ -1178,6 +1184,7 @@ module BlueHydra
           format("gatt: %s re-read at 0x%04x ended %s: full Walk", @address, task.handle, char.read_status)
         )
         @refreshing = false
+        @refresh_fell_through = true
         @state = WalkState.fresh.tap { |state| record_database_hash(state, @plan.expected_hash) }
         return nil
       end
@@ -1225,7 +1232,8 @@ module BlueHydra
         outstanding:     outstanding_work(kept_state),
         handoff_lag:     @handoff_lag,
         refreshed_values: refreshed_values,
-        refresh_targets: outcome == :complete ? refresh_targets : []
+        refresh_targets: outcome == :complete ? refresh_targets : [],
+        refresh_fell_through: @refresh_fell_through
       )
     end
 

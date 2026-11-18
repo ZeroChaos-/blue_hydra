@@ -200,9 +200,10 @@ Open items
     service UUID union (ordered, de-duplicated, capped at 1,000), the
     262,144-byte / 1,000-entry caps (raw_hex removed largest-first, then
     entries dropped from the top handle down, each trim logged once).
-  * GattMetrics (gatt_metrics.rb): the counters, the LE Link counts and the
-    stored list sizes as datapoints for the Stream Builder add-on's timed
-    flush, registered by Runner#start; the open source stub publishes none.
+  * GattMetrics (gatt_metrics.rb): the counters, the LE Link counts, the
+    stored list sizes and the Walk cost as datapoints for the Stream Builder
+    add-on's timed flush, registered by Runner#start; the open source stub
+    publishes none.
 - Integration: Mgmt tracks link_up on its reader thread and fires the
   on_device_connected callback there; the Runner's Auto_Connect_Mirror
   (address -> mgmt LE address type, written by add_to_auto_connect) answers

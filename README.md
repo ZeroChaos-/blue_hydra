@@ -138,9 +138,10 @@ no writes, no subscriptions.
   `gatt_walk_parallel` and `gatt_read_all` tune it (see Configuring Options).
 * With `--stream-builder` and the full Stream Builder support installed, the GATT counters
   are published once a minute as metrics: Walk outcomes, handoffs, LE Links raised, Walks in
-  flight and the oldest one's age, and the bytes of characteristic lists stored. Every series
-  is sent every minute, zeros included, also with `gatt_scan: false`. The open source build
-  publishes none of them.
+  flight and the oldest one's age, the bytes of characteristic lists stored, the time and
+  requests Walks took, and connects the controller refused for lack of a free link. Every
+  series is sent every minute, zeros included, also with `gatt_scan: false`. The open source
+  build publishes none of them.
 
 How the scan works internally is described in `AGENTS.md`.
 

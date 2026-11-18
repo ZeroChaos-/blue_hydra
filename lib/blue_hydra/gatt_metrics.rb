@@ -18,9 +18,9 @@ module BlueHydra
   # gatt_scan_enabled, gatt_walks_in_flight and gatt_walk_oldest_age_seconds
   # are gauges, the value at the call.
   #
-  # It reads the scanner only through counters, in_flight and
-  # oldest_walk_age, each a snapshot under the scanner's mutex, and touches
-  # no socket, radio or database.
+  # It reads the scanner only through counters, in_flight, oldest_walk_age
+  # and walk_cost, each a snapshot under the scanner's mutex, and touches no
+  # socket, radio or database.
   class GattMetrics
     HANDOFF_RESULTS = %i[attempted skipped deferred].freeze
 
@@ -68,7 +68,9 @@ module BlueHydra
         counters  = scanner ? scanner.counters : GattScanner::ZERO_COUNTERS
         in_flight = scanner ? scanner.in_flight : 0
         oldest    = scanner ? scanner.oldest_walk_age : 0
+        cost      = scanner ? scanner.walk_cost : GattScanner::ZERO_WALK_COST
         links_up  = @links.auto_connect_connected_count + @links.le_direct_connected_count
+        refused   = @links.le_direct_conn_limit_count
         lists     = self.class.list_counts
 
         walks = GattScanner::OUTCOMES.map do |outcome|
@@ -87,7 +89,11 @@ module BlueHydra
             datapoint("gatt_list_bytes_synced", delta(:list_bytes_walk, lists[:list_bytes_walk]), "cause" => :walk),
             datapoint("gatt_list_bytes_synced", delta(:list_bytes_refresh, lists[:list_bytes_refresh]),
                       "cause" => :refresh),
-            datapoint("gatt_lists_capped", delta(:lists_capped, lists[:lists_capped]))
+            datapoint("gatt_lists_capped", delta(:lists_capped, lists[:lists_capped])),
+            datapoint("gatt_walk_ms", delta(:walk_ms, cost[:duration_ms])),
+            datapoint("gatt_requests", delta(:requests, cost[:requests])),
+            datapoint("gatt_refresh_fallthrough", delta(:refresh_fallthrough, cost[:refresh_fallthrough])),
+            datapoint("le_direct_conn_limit", delta(:conn_limit, refused))
           ]
       end
     end

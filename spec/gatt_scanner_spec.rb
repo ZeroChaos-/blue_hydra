@@ -1406,6 +1406,23 @@ describe BlueHydra::GattScanner do
     end
   end
 
+  describe "#walk_cost" do
+    it "adds each finished Walk's duration on the scanner clock, its requests and a re-read hand-over, " \
+       "until reset!" do
+      expect(scanner.walk_cost).to eq(duration_ms: 0, requests: 0, refresh_fallthrough: 0)
+      first  = start_walk(mac)
+      second = start_walk(other)
+      clock.advance(1.5)
+      finish(first, report(:complete, requests_sent: 12, refresh_fell_through: true))
+      clock.advance(0.25)
+      finish(second) { raise "walker blew up" } # no report: counted error, 0 requests, ended at the clock
+      expect(scanner.walk_cost).to eq(duration_ms: 1_500 + 1_750, requests: 12, refresh_fallthrough: 1)
+
+      scanner.reset!
+      expect(scanner.walk_cost).to eq(duration_ms: 0, requests: 0, refresh_fallthrough: 0)
+    end
+  end
+
   describe "#wait_for_idle (the Reset_Deferral)" do
     it "returns [0, 0.0] at once when nothing is in flight, moving no counter and logging nothing (3.12)" do
       before = mono

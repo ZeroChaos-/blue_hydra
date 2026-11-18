@@ -2,7 +2,7 @@ require 'spec_helper'
 
 module GattMetricsHarness
   # What the scanner and the Link counters offer GattMetrics, set by hand.
-  Scanner    = Struct.new(:counters, :in_flight, :oldest_walk_age)
+  Scanner    = Struct.new(:counters, :in_flight, :oldest_walk_age, :walk_cost)
   LinkCounts = Struct.new(:auto_connect_connected_count, :le_direct_connected_count, :le_direct_conn_limit_count)
 
   # Every series, with its dimensions, as the alarms and dashboards name them.
@@ -13,14 +13,16 @@ module GattMetricsHarness
     ["le_links_up", {}], ["gatt_scan_enabled", {}], ["gatt_walks_in_flight", {}],
     ["gatt_walk_oldest_age_seconds", {}],
     ["gatt_list_bytes_synced", { "cause" => "walk" }], ["gatt_list_bytes_synced", { "cause" => "refresh" }],
-    ["gatt_lists_capped", {}]
+    ["gatt_lists_capped", {}],
+    ["gatt_walk_ms", {}], ["gatt_requests", {}], ["gatt_refresh_fallthrough", {}], ["le_direct_conn_limit", {}]
   ].freeze
 end
 
 describe BlueHydra::GattMetrics do
   let(:series)  { GattMetricsHarness::SERIES }
   let(:zero)    { BlueHydra::GattScanner::ZERO_COUNTERS }
-  let(:scanner) { GattMetricsHarness::Scanner.new(zero.dup, 0, 0.0) }
+  let(:no_cost) { { duration_ms: 0, requests: 0, refresh_fallthrough: 0 } }
+  let(:scanner) { GattMetricsHarness::Scanner.new(zero.dup, 0, 0.0, no_cost) }
   let(:links)   { GattMetricsHarness::LinkCounts.new(0, 0, 0) }
   let(:metrics) { described_class.new(scanner: -> { scanner }, gatt_scan_enabled: -> { true }, links: links) }
 
@@ -40,7 +42,7 @@ describe BlueHydra::GattMetrics do
   end
 
   it "publishes every GATT series with its dimensions on every call" do
-    expect(series.size).to eq(20)
+    expect(series.size).to eq(24)
     2.times do
       datapoints = metrics.call
       published = datapoints.map do |point|
@@ -159,5 +161,20 @@ describe BlueHydra::GattMetrics do
     expect(value(datapoints, "gatt_list_bytes_synced", "cause" => "refresh")).to eq(300)
     expect(value(datapoints, "gatt_lists_capped")).to eq(1)
     expect(value(metrics.call, "gatt_list_bytes_synced", "cause" => "walk")).to eq(0)
+  end
+
+  it "reports Walk cost and controller connection-limit refusals as changes" do
+    metrics = described_class.new(scanner: -> { scanner })
+    scanner.walk_cost = { duration_ms: 2_500, requests: 40, refresh_fallthrough: 1 }
+    first = metrics.call
+    scanner.walk_cost = { duration_ms: 9_000, requests: 47, refresh_fallthrough: 1 }
+    2.times { BlueHydra::CliUserInterfaceTracker.increment_le_direct_conn_limit_count }
+    datapoints = metrics.call
+
+    expect(value(datapoints, "gatt_walk_ms")).to eq(6_500)
+    expect(value(datapoints, "gatt_requests")).to eq(7)
+    expect(value(first, "gatt_refresh_fallthrough")).to eq(1)
+    expect(value(datapoints, "gatt_refresh_fallthrough")).to eq(0)
+    expect(value(datapoints, "le_direct_conn_limit")).to eq(2)
   end
 end

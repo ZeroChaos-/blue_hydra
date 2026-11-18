@@ -1590,7 +1590,7 @@ describe BlueHydra::GattWalker do
       expect(request_summaries).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], *reread_handles.map { |h| [:read, h] }])
       expect(report.requests_sent).to eq(7)
       expect(report).to have_attributes(database_hash: recorded, hash_changed: false, state: nil, services: [],
-                                        characteristics: [], refresh_targets: [],
+                                        characteristics: [], refresh_targets: [], refresh_fell_through: false,
                                         outstanding: { procedures: [], reads: [] })
       expect(report.identity).to eq(complete.identity.except(:database_hash))
       expect(report.identity).to include(device_name: "Sensor A", firmware_revision: "1.0")
@@ -1642,7 +1642,8 @@ describe BlueHydra::GattWalker do
                                                   [:read, handle_of(0x2A01)], [:primary, 0x0001, 0xFFFF]])
         expect(peer.requests.map(&:pdu).grep(codec::ExchangeMtuRequest).size).to eq(1)
         expect(peer.open_count).to eq(1)
-        expect(report).to have_attributes(hash_changed: false, database_hash: recorded, refreshed_values: [])
+        expect(report).to have_attributes(hash_changed: false, database_hash: recorded, refreshed_values: [],
+                                          refresh_fell_through: true)
         state = walked_state(walker)
         expect(state.database_hash).to eq(recorded)
         expect(discovered(state)).to eq(db.expected_discovery)
@@ -1677,7 +1678,8 @@ describe BlueHydra::GattWalker do
       targets = complete_walk.refresh_targets
       changed = refresh_plan(targets, expected_hash: "ffeeddccbbaa99887766554433221100")
       expect(peer.build_walker(plan: changed).run).to have_attributes(outcome: :complete, hash_changed: true,
-                                                                      refreshed_values: [])
+                                                                      refreshed_values: [],
+                                                                      refresh_fell_through: false)
       expect(request_summaries.first(3)).to eq([[:mtu, 517], [:hash, 0x0001, 0xFFFF], [:primary, 0x0001, 0xFFFF]])
 
       unreadable = FakeAttPeer.new(db, clock: clock).answer_with_error(1, 0x0E)

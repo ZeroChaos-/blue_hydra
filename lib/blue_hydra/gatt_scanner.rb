@@ -114,6 +114,11 @@ module BlueHydra
     # What the CUI renders when gatt_scan is false and no scanner exists.
     ZERO_COUNTERS = COUNTERS.to_h { |counter| [counter, 0] }.freeze
 
+    # walk_cost before any Walk has finished: the summed durations in ms (the
+    # Walk end line's duration_ms), the summed requests_sent, and the Walks
+    # whose re-read handed over to a full Walk.
+    ZERO_WALK_COST = { duration_ms: 0, requests: 0, refresh_fallthrough: 0 }.freeze
+
     # Every Walk_Outcome, each also the name of its counter (Requirement 13.9).
     OUTCOMES = %i[complete partial protected unchanged refreshed hash-retry busy timeout disconnected error].freeze
 
@@ -208,6 +213,7 @@ module BlueHydra
       # the Reset_Deferral's wait_for_idle waits on it.
       @idle     = ConditionVariable.new
       @counters = ZERO_COUNTERS.dup
+      @walk_cost = ZERO_WALK_COST.dup
       # address => { thread:, walker:, started_at:, source:, plan: }. walker is
       # nil until the Walk thread has built it.
       @walks    = {}
@@ -308,6 +314,11 @@ module BlueHydra
     # age well past it is a Walk that is not ending.
     def oldest_walk_age(now = @clock.now)
       @mutex.synchronize { @walks.values.map { |entry| now - entry[:started_at] }.max || 0.0 }
+    end
+
+    # Cumulative cost of every Walk counted so far, a copy (ZERO_WALK_COST).
+    def walk_cost
+      @mutex.synchronize { @walk_cost.dup }
     end
 
     # The Reset_Deferral (Requirements 3.9, 3.11 to 3.13): block until no Walk
@@ -457,6 +468,7 @@ module BlueHydra
     def reset!
       @mutex.synchronize do
         @counters = ZERO_COUNTERS.dup
+        @walk_cost = ZERO_WALK_COST.dup
         @walks    = {}
         @stopping = false
       end
@@ -570,6 +582,11 @@ module BlueHydra
             push_result(address, result)
             push_cui_name(address, result)
           end
+          # Last, so nothing here can keep the Walk from being counted. The
+          # duration is the Walk end line's duration_ms.
+          @walk_cost[:duration_ms]         += ((walk_ended_at(report) - walk.started_at) * 1000).round
+          @walk_cost[:requests]            += report ? report.requests_sent : 0
+          @walk_cost[:refresh_fallthrough] += 1 if report&.refresh_fell_through
         end
       end
     end
