@@ -1059,6 +1059,60 @@ describe BlueHydra::Device, "Gatt_Columns" do
     end
   end
 
+  # The cumulative counts GattMetrics publishes as gatt_list_bytes_synced and
+  # gatt_lists_capped, read before and after each result.
+  describe "list size counts" do
+    before { gatt_device(mac) }
+
+    def counts_change
+      before = BlueHydra::GattMetrics.list_counts
+      yield
+      BlueHydra::GattMetrics.list_counts.to_h { |key, total| [key, total - before[key]] }
+    end
+
+    it "adds the stored list bytes under walk for a complete Walk that changed the list" do
+      change = counts_change { apply(walk_result(mac, :complete, characteristics: [gatt_entry(3), gatt_entry(5)])) }
+
+      expect(change).to eq(list_bytes_walk: reload(mac).gatt_characteristics.bytesize, list_bytes_refresh: 0,
+                           lists_capped: 0)
+      expect(change[:list_bytes_walk]).to be > 0
+    end
+
+    it "adds them under refresh for a refreshed Walk that patched a value" do
+      apply(walk_result(mac, :complete, database_hash: hash_a, characteristics: [gatt_entry(3)]))
+      change = counts_change do
+        apply(walk_result(mac, :refreshed, database_hash: hash_a,
+                                           refreshed_values: [{ value_handle: 3, value: "Hall Sensor",
+                                                                value_encoding: "identity" }]))
+      end
+
+      expect(change).to eq(list_bytes_walk: 0, list_bytes_refresh: reload(mac).gatt_characteristics.bytesize,
+                           lists_capped: 0)
+      expect(stored_chars(reload(mac))).to eq([gatt_entry(3, value: "Hall Sensor")])
+    end
+
+    it "adds nothing when the stored list did not change, or was cleared to the empty list Sync leaves out" do
+      apply(walk_result(mac, :complete, characteristics: [gatt_entry(3)]))
+      change = counts_change do
+        apply(walk_result(mac, :complete, characteristics: [gatt_entry(3)]))
+        apply(walk_result(mac, :protected, hash_changed: true))
+      end
+
+      expect(reload(mac).gatt_characteristics).to eq("[]")
+      expect(change).to eq(list_bytes_walk: 0, list_bytes_refresh: 0, lists_capped: 0)
+    end
+
+    it "counts a store the byte cap trimmed and a service UUID drop" do
+      uuids = (0..max_entries).map { |index| svc(format("ffff%04x-1111-2222-3333-444444444444", index)) }
+      list  = [gatt_entry(3), entry_of_size(5, max_bytes)]
+      change = counts_change { apply(walk_result(mac, :complete, service_uuids: uuids, characteristics: list)) }
+
+      expect(change).to eq(list_bytes_walk: reload(mac).gatt_characteristics.bytesize, list_bytes_refresh: 0,
+                           lists_capped: 2)
+      expect(stored_chars(reload(mac)).map { |entry| entry[:value_handle] }).to eq([3])
+    end
+  end
+
   # The payload is change-gated by prepare_the_filth (before save) on
   # DataMapper's dirty tracking, so what Sync ships is decided by which columns
   # the save actually changed. stream_builder_data without sync_all is that

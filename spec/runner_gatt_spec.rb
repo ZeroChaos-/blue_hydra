@@ -962,6 +962,53 @@ describe "BlueHydra::Runner GATT integration" do
   end
 
   #############################################################################
+  # register_gatt_metrics: the GATT counters in Stream Builder's timed flush
+  #############################################################################
+  describe "#register_gatt_metrics" do
+    let(:stream_builder) { BlueHydra::StreamBuilder }
+
+    it "registers one GATT metrics source with Stream Builder" do
+      expect(stream_builder).to receive(:register_timed_metrics).with("gatt", instance_of(BlueHydra::GattMetrics)).once
+
+      runner.register_gatt_metrics
+    end
+
+    it "reads the scanner the discovery thread builds after registration" do
+      source = nil
+      allow(stream_builder).to receive(:register_timed_metrics) { |_name, registered| source = registered }
+      runner.register_gatt_metrics
+      in_flight = -> { source.call.find { |point| point[:name] == "gatt_walks_in_flight" }[:value] }
+      expect(in_flight.call).to eq(0)
+
+      runner.gatt_scanner = real_scanner
+      start_walk(runner.gatt_scanner, "AA:BB:CC:DD:EE:B1")
+      expect(in_flight.call).to eq(1)
+      end_walks(runner.gatt_scanner)
+    end
+
+    it "skips registration on a Stream Builder without register_timed_metrics" do
+      allow(stream_builder).to receive(:respond_to?).and_call_original
+      allow(stream_builder).to receive(:respond_to?).with(:register_timed_metrics).and_return(false)
+      expect(stream_builder).not_to receive(:register_timed_metrics)
+
+      expect { runner.register_gatt_metrics }.not_to raise_error
+    end
+
+    it "registers during start" do
+      BlueHydra.config["file"] = "/dev/null" # replay mode: no discovery or ubertooth; restored after
+      allow(BlueHydra::Device).to receive(:first).and_return(nil)
+      allow(BlueHydra::Pulse).to receive(:reset)
+      %i[start_result_thread start_parser_thread start_chunker_thread start_btmon_thread start_api_thread]
+        .each { |starter| allow(runner).to receive(starter) }
+      expect(runner).to receive(:register_gatt_metrics)
+
+      runner.start("true")
+
+      expect(logs(:error)).to be_empty
+    end
+  end
+
+  #############################################################################
   # record_le_direct_results: conn_limit (Requirement 18.2)
   #############################################################################
   describe "#record_le_direct_results" do

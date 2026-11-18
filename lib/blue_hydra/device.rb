@@ -525,6 +525,7 @@ class BlueHydra::Device
     if dropped > 0
       BlueHydra.logger.warn("gatt: #{address} gatt_service_uuids over " \
                             "#{BlueHydra::GattCharacteristics::MAX_ENTRIES} entries: #{dropped} dropped")
+      BlueHydra::GattMetrics.record_list_capped
     end
     record.gatt_service_uuids = uuids
 
@@ -565,7 +566,13 @@ class BlueHydra::Device
     record.gatt_database_hash = new_hash if new_hash && outcome != :refreshed
 
     if record.valid?
-      record.save
+      # Counted only when the save ships the list: it changed, and it is not
+      # the empty list Sync leaves out.
+      list_changed = record.attribute_dirty?(:gatt_characteristics)
+      if record.save && list_changed && !record.empty_for_sync?(record.gatt_characteristics)
+        BlueHydra::GattMetrics.record_list_stored(cause: outcome == :refreshed ? :refresh : :walk,
+                                                  bytes: record.gatt_characteristics.bytesize)
+      end
     else
       BlueHydra.logger.warn("#{address} can not save.")
       record.errors.keys.each do |key|
@@ -601,6 +608,7 @@ class BlueHydra::Device
       BlueHydra.logger.warn("gatt: #{record.address} gatt_characteristics over cap: " \
                             "#{stats[:bytes_before]} -> #{stats[:bytes_after]} bytes, " \
                             "#{stats[:raw_hex_removed]} raw_hex removed, #{stats[:entries_dropped]} entries dropped")
+      BlueHydra::GattMetrics.record_list_capped
     end
     record.gatt_characteristics = entries
   end

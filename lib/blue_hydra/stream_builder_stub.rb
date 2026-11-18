@@ -43,6 +43,9 @@ module BlueHydra
     # nothing is batched in this build
     def flush_device_sync_counts!; end
 
+    # nothing is published on a timer in this build, so the source is never called
+    def register_timed_metrics(_name, _source); end
+
     # append device data json to the device debug log
     def do_debug(json)
       File.open(DEVICE_DEBUG_LOG, 'a') { |file| file.puts(json) }
@@ -54,7 +57,7 @@ module BlueHydra
     end
 
     module_function :available?, :sync_device, :sync_aggressive_rssi,
-                    :send_event, :flush_device_sync_counts!,
+                    :send_event, :flush_device_sync_counts!, :register_timed_metrics,
                     :do_debug, :do_metrics_debug
   end
 end

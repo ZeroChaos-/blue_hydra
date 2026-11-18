@@ -1390,6 +1390,22 @@ describe BlueHydra::GattScanner do
     end
   end
 
+  describe "#oldest_walk_age" do
+    it "is 0 with nothing in flight, the oldest in-flight Walk's age on the scanner clock, and 0 once all end" do
+      expect(scanner.oldest_walk_age).to eq(0.0)
+      first = start_walk(mac)
+      clock.advance(30)
+      second = start_walk(other)
+      clock.advance(5)
+      expect(scanner.oldest_walk_age).to eq(35.0)
+
+      finish(first, report(:complete))
+      expect(scanner.oldest_walk_age).to eq(5.0)
+      finish(second, report(:complete, address: other))
+      expect(scanner.oldest_walk_age).to eq(0.0)
+    end
+  end
+
   describe "#wait_for_idle (the Reset_Deferral)" do
     it "returns [0, 0.0] at once when nothing is in flight, moving no counter and logging nothing (3.12)" do
       before = mono

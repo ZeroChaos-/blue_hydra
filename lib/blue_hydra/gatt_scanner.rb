@@ -303,6 +303,13 @@ module BlueHydra
       @mutex.synchronize { @walks.size }
     end
 
+    # Seconds on @clock since the oldest in-flight Walk was counted attempted,
+    # 0.0 with none in flight. Walk_Bound caps a Walk at walk_timeout, so an
+    # age well past it is a Walk that is not ending.
+    def oldest_walk_age(now = @clock.now)
+      @mutex.synchronize { @walks.values.map { |entry| now - entry[:started_at] }.max || 0.0 }
+    end
+
     # The Reset_Deferral (Requirements 3.9, 3.11 to 3.13): block until no Walk
     # is in flight or +timeout+ seconds have passed, whichever comes first.
     #

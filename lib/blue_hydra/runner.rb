@@ -150,6 +150,8 @@ module BlueHydra
         self.le_info_scan_queue = Queue.new # result thread  -> discovery thread (LE, serviced during discovery)
         self.l2ping_queue       = Queue.new # result thread  -> discovery thread
 
+        register_gatt_metrics
+
         # start the result processing thread
         start_result_thread
 
@@ -2139,6 +2141,18 @@ module BlueHydra
         end
       end
 
+    end
+
+    # Add the GATT counters to the Stream Builder add-on's timed metrics
+    # flush. The add-on ships separately, and one that predates
+    # register_timed_metrics gets nothing registered. The source reads
+    # gatt_scanner through the accessor at every flush because the discovery
+    # thread builds the scanner after start has registered it, and never
+    # builds it with gatt_scan off.
+    def register_gatt_metrics
+      return unless BlueHydra::StreamBuilder.respond_to?(:register_timed_metrics)
+
+      BlueHydra::StreamBuilder.register_timed_metrics("gatt", BlueHydra::GattMetrics.new(scanner: -> { gatt_scanner }))
     end
 
     private

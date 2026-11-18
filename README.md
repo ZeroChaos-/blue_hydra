@@ -136,6 +136,11 @@ no writes, no subscriptions.
   otherwise the GATT Device Name, otherwise the shortened advertised name.
 * `gatt_scan: false` in `blue_hydra.yml` turns GATT scanning off; `gatt_walk_timeout`,
   `gatt_walk_parallel` and `gatt_read_all` tune it (see Configuring Options).
+* With `--stream-builder` and the full Stream Builder support installed, the GATT counters
+  are published once a minute as metrics: Walk outcomes, handoffs, LE Links raised, Walks in
+  flight and the oldest one's age, and the bytes of characteristic lists stored. Every series
+  is sent every minute, zeros included, also with `gatt_scan: false`. The open source build
+  publishes none of them.
 
 How the scan works internally is described in `AGENTS.md`.
 
