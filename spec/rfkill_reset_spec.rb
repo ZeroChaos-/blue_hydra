@@ -58,7 +58,11 @@ describe "bin/rfkill-reset" do
       printf '%s\n' "$*" >> "$RFKILL_FAKE_LOG"
       case "$1" in
         list)
-          printf '%s' "$RFKILL_FAKE_LIST"
+          if [ -n "$2" ]; then
+            printf '%s' "$RFKILL_FAKE_LIST" | awk -v i="$2" '/^[0-9]+:/ { on = ($1 == i ":") } on'
+          else
+            printf '%s' "$RFKILL_FAKE_LIST"
+          fi
           ;;
         block|unblock)
           if [ -z "$2" ]; then
@@ -93,7 +97,7 @@ describe "bin/rfkill-reset" do
   # scoped with let so the spec does not define a top-level constant
   let(:run_class) { Struct.new(:stdout, :stderr, :status, :calls) }
 
-  def run_script(path, list:)
+  def run_script(path, list:, device: self.device)
     env = {
       "PATH"             => "#{fake_bin}:#{ENV['PATH']}",
       "RFKILL_FAKE_LOG"  => argv_log,
@@ -154,6 +158,29 @@ describe "bin/rfkill-reset" do
 
       expect(run.stdout).to include("Unable to automagically fix")
       expect(run.calls).to eq(["list", "list 0"])
+    end
+
+    it "matches the device name exactly: hci1 does not act on hci10", :aggregate_failures do
+      list = rfkill_list(index: 3, name: "hci10", soft: "yes") +
+             rfkill_list(index: 7, name: "hci1", soft: "no")
+      run = run_script(stub, list: list, device: "hci1")
+
+      expect(run.calls).to eq(["list", "list 7", "block 7", "unblock 7"])
+    end
+
+    it "matches the device name exactly: hci10 does not act on hci1", :aggregate_failures do
+      list = rfkill_list(index: 7, name: "hci1", soft: "no") +
+             rfkill_list(index: 3, name: "hci10", soft: "yes")
+      run = run_script(stub, list: list, device: "hci10")
+
+      expect(run.calls).to eq(["list", "list 3", "unblock 3"])
+    end
+
+    it "exits 187 for hci1 when only hci10 is listed", :aggregate_failures do
+      run = run_script(stub, list: rfkill_list(index: 3, name: "hci10"), device: "hci1")
+
+      expect(run.status).to eq(187)
+      expect(run.calls).to eq(["list"])
     end
 
     it "exits 187 without output when the device is not in `rfkill list`", :aggregate_failures do

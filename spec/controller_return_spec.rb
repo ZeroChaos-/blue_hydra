@@ -182,7 +182,7 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
 
   def seed_link_up(address)
     params = BlueHydra::Mgmt.pack_address(address) + "\x01".b + ("\x00" * 8).b
-    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, params)
+    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, params, 0)
   end
 
   # Every wait for Index Added times out at once: the stubbed clock moves on
@@ -737,7 +737,7 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         # The watchdog first, because the Discovering event resets
         # @discovering_since.
         run_watchdog
-        mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, [0x07, 0x00].pack("CC"))
+        mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, [0x07, 0x00].pack("CC"), 0)
       end
       run_kernel_then_answer_absent
 

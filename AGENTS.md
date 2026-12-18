@@ -66,6 +66,18 @@ detail.
   request. `stop_discovery` must reuse the type discovery started with.
 - `enable_powered_down`: `Set LE` works on a powered controller, `Set BR/EDR` needs
   the radio down.
+- `Mgmt#dispatch_event`: mgmt events are broadcast to every control socket for
+  every controller index (`mgmt_send_event_skb` -> `hci_send_to_channel`), so a
+  second adapter's Discovering, Device Connected and pairing events reach us
+  and `Mgmt` drops any event whose header index is not its own. Command
+  Complete and Status are queued to the issuing socket only (`mgmt_cmd_status`,
+  `mgmt_cmd_complete` -> `sock_queue_rcv_skb`), so replies need no index check.
+- `L2Ping` and `LeConnect` connect unbound, so `l2cap_chan_connect` lets
+  `hci_get_route` pick the source controller, which on a two-adapter host may
+  not be `bt_device`. Binding them to `LOCAL_ADAPTER_ADDRESS` first (PSM 0) is
+  not the fix: against emulated controllers the bound LeConnect's link came up
+  but the socket reported unreachable, and the bound L2Ping's connect failed
+  with EINVAL, where the same unbound probes connected (TODO item 24).
 - `Mgmt.discovery_on?`: Start Discovery answers `0x0a` BUSY when discovery is
   already running, so BUSY is success and must be neither retried nor treated as
   failure. Doing so once killed a healthy process.

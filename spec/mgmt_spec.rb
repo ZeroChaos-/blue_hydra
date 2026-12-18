@@ -110,7 +110,7 @@ describe BlueHydra::Mgmt do
       # (6 byte LE address + address_type + flags) through dispatch_event.
       def link_up(mac)
         params = BlueHydra::Mgmt.pack_address(mac) + "\x01".b + ("\x00" * 8).b
-        mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, params)
+        mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, params, 0)
       end
 
       it "set_powered(false) clears every link-up entry" do
@@ -329,7 +329,7 @@ describe BlueHydra::Mgmt do
     end
 
     def dispatch(code, params)
-      mgmt.send(:dispatch_event, code, params)
+      mgmt.send(:dispatch_event, code, params, 0)
     end
 
     it "forwards Device Connected as {type: :connected, address:}" do
@@ -640,7 +640,7 @@ describe BlueHydra::Mgmt do
 
     it "a Discovering event drives the transition through dispatch_event" do
       # discovering = on
-      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, [BlueHydra::Mgmt::ADDR_TYPE_ALL, 1].pack("CC"))
+      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, [BlueHydra::Mgmt::ADDR_TYPE_ALL, 1].pack("CC"), 0)
       expect(mgmt.instance_variable_get(:@discovering)).to eq(true)
     end
   end
@@ -708,7 +708,7 @@ describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
   end
 
   def deliver_stopped
-    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, discovering_event(false))
+    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, discovering_event(false), 0)
   end
 
   it "re-arms on the first kernel stop" do
@@ -1289,7 +1289,7 @@ describe "BlueHydra::Mgmt transport enablement" do
     it "the reader thread re-arms with the derived type too" do
       allow(mgmt).to receive(:send_command)
       mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING,
-                [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"))
+                [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"), 0)
 
       expect(mgmt).to have_received(:send_command).with(
         BlueHydra::Mgmt::CMD_START_DISCOVERY,
@@ -1311,7 +1311,7 @@ describe "BlueHydra::Mgmt transport enablement" do
       allow(mgmt).to receive(:send_command)
       mgmt.stopping!
       mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING,
-                [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"))
+                [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"), 0)
 
       expect(mgmt).not_to have_received(:send_command)
     end
@@ -1323,7 +1323,7 @@ describe "BlueHydra::Mgmt transport enablement" do
       mgmt.instance_variable_set(:@discovering, true)
       mgmt.stopping!
       mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING,
-                [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"))
+                [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"), 0)
 
       expect(mgmt.instance_variable_get(:@discovering)).to eq(false)
     end
@@ -1438,7 +1438,7 @@ describe "BlueHydra::Mgmt discovery re-arm watchdog" do
     # kernel says discovery stopped; the event-driven re-arm goes out and is lost
     mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
     mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING,
-              [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"))
+              [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"), 0)
     expect(mgmt.rearm_count).to eq(1)
 
     # no further Discovering event ever arrives, so without the watchdog nothing
@@ -1541,5 +1541,101 @@ describe "BlueHydra::Mgmt re-arm completion reporting" do
       BlueHydra::Mgmt.pack_address("AA:BB:CC:DD:EE:FF") + ("\x00" * 9).b
     ))
     expect(mgmt.connection_events.pop).to eq(type: :connected, address: "AA:BB:CC:DD:EE:FF")
+  end
+end
+
+# The control socket receives events for every controller. A multi-controller
+# host (internal adapter plus a dongle) must not act on the other one's events.
+describe BlueHydra::Mgmt, "events from another controller" do
+  let(:mgmt) { BlueHydra::Mgmt.new(0, socket: instance_double("Socket")) }
+  let(:addr) { "AA:BB:CC:DD:EE:FF" }
+  let(:conn) { BlueHydra::Mgmt.pack_address(addr) + "\x00".b }
+  let(:calls) { [] }
+
+  before do
+    allow(mgmt).to receive(:send_command)
+    mgmt.on_device_connected = ->(address) { calls << address }
+  end
+
+  def event(code, index, params)
+    mgmt.send(:handle_packet, BlueHydra::Mgmt.encode_packet(code, index, params))
+  end
+
+  it "ignores Discovering: no re-arm" do
+    event(BlueHydra::Mgmt::EV_DISCOVERING, 1, [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"))
+
+    expect(mgmt).not_to have_received(:send_command)
+    expect(mgmt.rearm_count).to eq(0)
+  end
+
+  it "acts on Discovering for its own index" do
+    event(BlueHydra::Mgmt::EV_DISCOVERING, 0, [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"))
+
+    expect(mgmt).to have_received(:send_command).with(BlueHydra::Mgmt::CMD_START_DISCOVERY, anything)
+  end
+
+  it "ignores Device Connected: no link_up, no connection event, no callback" do
+    event(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, 1, conn)
+
+    expect(mgmt.link_up?(addr)).to be_nil
+    expect(mgmt.connection_events).to be_empty
+    expect(calls).to be_empty
+  end
+
+  it "handles Device Connected for its own index" do
+    event(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, 0, conn)
+
+    expect(mgmt.link_up?(addr)).not_to be_nil
+    expect(mgmt.connection_events.pop).to eq(type: :connected, address: addr)
+    expect(calls).to eq([addr])
+  end
+
+  it "ignores Device Disconnected: the link stays up, nothing queued" do
+    event(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, 0, conn)
+    mgmt.connection_events.pop
+    event(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, 1, conn)
+
+    expect(mgmt.link_up?(addr)).not_to be_nil
+    expect(mgmt.connection_events).to be_empty
+  end
+
+  it "handles Device Disconnected for its own index" do
+    event(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, 0, conn)
+    mgmt.connection_events.pop
+    event(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, 0, conn)
+
+    expect(mgmt.link_up?(addr)).to be_nil
+    expect(mgmt.connection_events.pop).to eq(type: :disconnected, address: addr)
+  end
+
+  it "ignores Connect Failed: nothing queued" do
+    event(BlueHydra::Mgmt::EV_CONNECT_FAILED, 1, conn + "\x00".b)
+
+    expect(mgmt.connection_events).to be_empty
+    expect(calls).to be_empty
+  end
+
+  it "handles Connect Failed for its own index" do
+    event(BlueHydra::Mgmt::EV_CONNECT_FAILED, 0, conn + "\x00".b)
+
+    expect(mgmt.connection_events.pop).to eq(type: :failed, address: addr)
+  end
+
+  {
+    "PIN Code Request"        => [:EV_PIN_CODE_REQUEST,     :CMD_PIN_CODE_NEG_REPLY],
+    "User Confirm Request"    => [:EV_USER_CONFIRM_REQUEST, :CMD_USER_CONFIRM_NEG_REPLY],
+    "User Passkey Request"    => [:EV_USER_PASSKEY_REQUEST, :CMD_USER_PASSKEY_NEG_REPLY]
+  }.each do |label, (ev, cmd)|
+    it "ignores #{label}: no negative reply" do
+      event(BlueHydra::Mgmt.const_get(ev), 1, conn)
+
+      expect(mgmt).not_to have_received(:send_command)
+    end
+
+    it "rejects #{label} for its own index" do
+      event(BlueHydra::Mgmt.const_get(ev), 0, conn)
+
+      expect(mgmt).to have_received(:send_command).with(BlueHydra::Mgmt.const_get(cmd), conn)
+    end
   end
 end

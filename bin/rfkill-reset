@@ -9,7 +9,7 @@ if [ ! -x "$(command -v rfkill 2>&1)" ]; then
   exit 3
 fi
 
-index="$(rfkill list | grep "${1}" | awk -F: '{print $1}')"
+index="$(rfkill list | grep -E "^[0-9]+: ${1}:" | awk -F: '{print $1}' | head -n 1)"
 if [ -z "$index" ]; then
   exit 187
 fi

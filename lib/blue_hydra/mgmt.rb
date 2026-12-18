@@ -1332,7 +1332,14 @@ module BlueHydra
     # +index+, the packet header's controller index. This
     # must never raise (it runs on the reader thread) and must not touch the
     # runner's auto-connect state.
-    def dispatch_event(event, params, index = nil)
+    #
+    # Events reach every control socket for every controller
+    # (mgmt_send_event_skb -> hci_send_to_channel), so another controller's are
+    # dropped here. Command replies go only to the issuing socket
+    # (mgmt_cmd_complete), so handle_packet needs no index check for them.
+    def dispatch_event(event, params, index)
+      return unless index == @index
+
       case event
       when EV_DISCOVERING
         _addr_type, discovering = params.b.unpack("CC")

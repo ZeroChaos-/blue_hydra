@@ -341,7 +341,7 @@ describe "BlueHydra::Runner GATT integration" do
     end
 
     def connection_event(address, address_type, event = BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
-      mgmt.send(:dispatch_event, event, event_params(address, address_type))
+      mgmt.send(:dispatch_event, event, event_params(address, address_type), 0)
     end
 
     # Run the block as the Mgmt reader thread runs dispatch_event: on a thread
@@ -744,7 +744,7 @@ describe "BlueHydra::Runner GATT integration" do
       # marks it connected with nothing for the result thread.
       runner.auto_connect_list = {}
       runner.add_to_auto_connect(tracked, "Public")
-      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, device_connected(tracked, le_public))
+      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, device_connected(tracked, le_public), 0)
       expect(mgmt.link_up?(tracked)).to be_a(Float)
       expect(mgmt.connection_events.size).to eq(1)
 
