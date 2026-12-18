@@ -709,6 +709,9 @@ module BlueHydra
     #
     # One-way on purpose. There is no resume, and a flag that could be cleared
     # would eventually be cleared by start_discovery.
+    #
+    # It also ends not-ready recovery: from here on a command is neither held
+    # for an absent controller nor followed by rfkill-reset (exec_untracked).
     def stopping!
       @stopping = true
     end
@@ -852,6 +855,14 @@ module BlueHydra
     # A command on a Mgmt without presence tracking (the load-time address
     # read), or sent once stopping! has been called.
     #
+    # Once stopping, a not-ready status is handed back unretried, for the
+    # caller to log like any other failed status. The one caller is the
+    # shutdown reset, which only clears the kernel's auto-connect list: a
+    # controller that is not ready has no list worth clearing, and the next
+    # start runs its own reset and recovery. Running rfkill-reset here used to
+    # log an error against an hci0 that was not there, just after the FATAL
+    # for it.
+    #
     # Without tracking, INVALID_INDEX is handed back at once: there is nothing
     # to wait with, and rfkill-reset cannot bring back a controller that is not
     # there (see exec_command). Other not-ready answers get an rfkill-reset and
@@ -861,8 +872,9 @@ module BlueHydra
       response = send_and_wait(opcode, params)
       status   = status_of(response)
       return response unless NOT_READY_STATUSES.include?(status)
+      return response if @stopping
 
-      if status == STATUS_INVALID_INDEX && !@stopping
+      if status == STATUS_INVALID_INDEX
         BlueHydra.logger.warn("mgmt: #{device} is absent (status #{self.class.status_label(status)})")
         return response
       end

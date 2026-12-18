@@ -64,6 +64,10 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   the controller took with it are dropped without Remove Device and counted
   `lost`. The load-time address read no longer runs rfkill-reset on
   INVALID_INDEX. Hardware follow-ups are item 20.
+- No rfkill-reset during shutdown (was item 18): once stopping! has been
+  called, Mgmt hands a not-ready status back unretried and the shutdown reset
+  logs it like any other failed status, so a FATAL for an absent controller is
+  no longer followed by an rfkill-reset run against it.
 
 
 ================================================================================
@@ -732,21 +736,6 @@ Open items
   (and restore a name-sig / SIG-fallback counter); decode Appearance to category and
   subcategory; and map 0x2904 Unit UUIDs to names. Nordic stays the preferred source;
   SIG is the fallback.
---------------------------------------------------------------------------------
-18. Don't run rfkill-reset during shutdown
---------------------------------------------------------------------------------
-- Runner#stop ends with a final hci_reset, which clears the kernel's auto-connect
-  list before the control socket closes. By then stopping! has been called, so a
-  not-ready answer to its Set Powered takes the old path: bin/rfkill-reset runs
-  once and the command is retried at once.
-- After the FATAL for a controller that did not come back, that is an
-  rfkill-reset run against an hci0 that is not there, followed by an error in the
-  log just after the FATAL. It adds no delay, but it says nothing new and can
-  mislead whoever reads the log.
-- Proposal: once stopping! has been called, Mgmt hands a not-ready status back
-  to the caller without running rfkill-reset, and the shutdown reset logs it like
-  any other failed status. With no controller there is no auto-connect list to
-  clear, and the next start runs its own reset and recovery.
 --------------------------------------------------------------------------------
 20. Validate the controller presence watcher on hardware
 --------------------------------------------------------------------------------

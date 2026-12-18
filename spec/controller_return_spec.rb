@@ -916,17 +916,45 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       expect(BlueHydra::Command).to have_received(:execute3).once
     end
 
-    it "does not wait once shutdown has started" do
+  end
+
+  # The shutdown reset in Runner#stop runs after stopping!. A not-ready
+  # controller then has no auto-connect list worth clearing, so the status is
+  # handed back for the caller to log, with no wait, no retry and no
+  # rfkill-reset.
+  describe "once shutdown has started" do
+    before do
       allow(mgmt).to receive(:wait_for_index_added).and_raise(RuntimeError, "unexpected wait for Index Added")
-      allow(mgmt).to receive(:rfkill_recover).and_return(true)
       mgmt.stopping!
+    end
+
+    [BlueHydra::Mgmt::STATUS_NOT_POWERED, BlueHydra::Mgmt::STATUS_INVALID_INDEX,
+     BlueHydra::Mgmt::STATUS_RFKILLED].each do |status|
+      it "hands #{BlueHydra::Mgmt.status_label(status)} back once, with no rfkill-reset" do
+        run_kernel(answer(status))
+
+        expect(within_three_seconds { mgmt.set_powered(false) }).to eq(status)
+        expect(opcodes).to eq([BlueHydra::Mgmt::CMD_SET_POWERED])
+        expect(BlueHydra::Command).not_to have_received(:execute3)
+        expect(mgmt.controller_drop_count).to eq(0)
+      end
+    end
+
+    it "sends the shutdown reset after a wait has timed out, and the Runner logs its statuses " \
+       "with no rfkill-reset" do
+      runner = BlueHydra::Runner.new
+      runner.mgmt = mgmt
+      allow(runner).to receive(:sleep)
+      mgmt.instance_variable_set(:@presence, :gone)
+      mgmt.instance_variable_set(:@absent_since, 0.0)
       run_kernel(answer_absent, answer_absent)
 
-      expect { within_three_seconds { mgmt.start_discovery } }.to raise_error(BluezNotReadyError) { |error|
-        expect(error).not_to be_a(ControllerAbsentError)
-      }
-      expect(mgmt).to have_received(:rfkill_recover).once
-      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_START_DISCOVERY])
+      within_three_seconds { runner.hci_reset(defer_for_walks: false) }
+
+      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_SET_POWERED, BlueHydra::Mgmt::CMD_SET_POWERED])
+      expect(BlueHydra.logger).to have_received(:error).with("mgmt power off failed (status 0x11 (INVALID_INDEX))")
+      expect(BlueHydra.logger).to have_received(:error).with("mgmt power on failed (status 0x11 (INVALID_INDEX))")
+      expect(BlueHydra::Command).not_to have_received(:execute3)
     end
   end
 end

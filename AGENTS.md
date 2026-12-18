@@ -116,6 +116,8 @@ detail.
   read) INVALID_INDEX is handed back at once. rfkill-reset cannot bring back a
   controller that is not there, and blocking one still in setup makes the
   kernel close it when setup ends.
+  Once `stopping!` has been called every not-ready status is handed back
+  unretried, with no wait and no rfkill-reset; the shutdown reset logs it.
 
 ## Chunking is where most bugs have come from
 
