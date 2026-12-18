@@ -19,7 +19,9 @@ for d in "$@"; do
   fi
   tag="blue-hydra-ci-$d"
   echo "=== $d: build"
-  if ! nice docker build -f "$f" -t "$tag" .; then
+  # Host networking, because the bridge's 1500-byte MTU is larger than a VPN
+  # or cellular path's, and package downloads in the build then hang in TLS.
+  if ! nice docker build --network host -f "$f" -t "$tag" .; then
     summary="$summary$d: FAIL (build)\n"
     failed=1
     continue
