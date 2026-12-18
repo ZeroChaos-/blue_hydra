@@ -159,9 +159,10 @@ describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
       expect(report["runner_reached"]).to eq(false)
       expect(report["exit"]["class"]).to eq("SystemExit")
       expect(report["exit"]["status"]).to eq(1)
-      # lib's own top level called exit, inside bin's `require 'blue_hydra'`
+      # lib's own top level called exit, inside bin's `require 'blue_hydra'`.
+      # Ruby 3.4 labels that frame Kernel#exit, 3.3 plain exit.
       frames = report["exit"]["frames"]
-      expect(frames.first).to match([a_string_ending_with("lib/blue_hydra.rb"), "Kernel#exit"])
+      expect(frames.first).to match([a_string_ending_with("lib/blue_hydra.rb"), /\A(Kernel#)?exit\z/])
       # Under `bundle exec` Bundler wraps Kernel#require (bundled_gems.rb
       # replace_require), so the require frames are in bundled_gems.rb and bin's
       # only frame is <main>. So match on order: a bin frame outside (after)
@@ -174,7 +175,9 @@ describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
 
       sends = report["events"].select { |e| e["event"] == "BlueHydra.send_event" }
       expect(sends.size).to eq(1)
-      expect(sends.first["caller"]).to match([a_string_ending_with("lib/blue_hydra.rb"), "<top (required)>"])
+      # Ruby 3.3 names the rescue clause's frame "rescue in <top (required)>".
+      expect(sends.first["caller"])
+        .to match([a_string_ending_with("lib/blue_hydra.rb"), /\A(rescue in )?<top \(required\)>\z/])
       expect(sends.first["hash"]).to include(
         "key"      => mac_read_error,
         "severity" => "FATAL",

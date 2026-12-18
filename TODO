@@ -759,3 +759,91 @@ Open items
   counted and struck like any other; if the counters show that after real
   drops, compare the controller generation before and after the operation and
   record such outcomes in their own bucket.
+--------------------------------------------------------------------------------
+21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
+--------------------------------------------------------------------------------
+- The CI matrix (.github/workflows/specs.yml, ci/docker/) leaves 24.04 out: it
+  ships Ruby 3.2, and the suite needs 3.3 or newer (Data.define in lib/, and
+  the test group pins rantly 3.0.0, which requires 3.3). Downstream images run
+  `bundle install --without development` and then this suite at build time, so
+  the test group has to resolve on the deployment Ruby.
+- ci/run-specs.sh already fails with a clear message on Ruby older than 3.3.
+  Add a 24.04 image once the property tests can run on a rantly that supports
+  3.2, or decide to build Ruby 3.3 there (ruby-build) and accept that it is not
+  the deployment Ruby. Until then a smoke test is possible: bundle install
+  without the test group, `ruby -wc` over lib/, and load the library with a
+  stub btmon.
+--------------------------------------------------------------------------------
+22. Run the full suite in CI against virtual HCI controllers
+--------------------------------------------------------------------------------
+- CI stubs btmon, excludes spec/runner_spec.rb and never opens a Bluetooth
+  socket, so Mgmt, HciCommand, L2Ping, LeConnect, GattWalker, the presence
+  watcher and the btmon -> DB pipeline only meet doubles.
+- runner_spec needs no controller: the discovery thread is off under
+  BLUE_HYDRA=test. It fails because its 2015 fixture prints handle-only
+  events (`Handle: 256`, no address), which are now chunk starts and are
+  dropped as zero-address. That is item 3(b).
+- A spike (2026-11-19) ran bin/blue_hydra end to end against BlueZ 5.88 btvirt
+  controllers. It booted a 7.3.5 kernel under QEMU/KVM with BlueZ's
+  tools/test-runner, inside the CI image, passing only /dev/kvm.
+- Working:
+  - peers configured with btmgmt (names, iBeacon, manufacturer data);
+  - LE auto-connect and Read Remote Version (5.2, subversion 0,
+    manufacturer 1521);
+  - a complete GATT walk of btgatt-server;
+  - L2Ping reachable and unreachable;
+  - the presence watcher across a btvirt kill and restart. The controller
+    came back as hci0 with HciCommand's socket open.
+- Found:
+  - mgmt events from every index reach our Mgmt;
+  - unbound L2Ping and LeConnect pick their own route;
+  - a missing hcitool crashes the discovery loop;
+  - btvirt cannot connect to RPA peers;
+  - BlueZ 5.88 btvirt's default Core 6.2 controllers fail setup on kernel
+    7.3 (LE Read Connection Interval reply length), so btvirt has to run
+    with -C 5.2.
+- Constraints:
+  - Bluetooth sockets only work in the initial network namespace, and mgmt
+    writes need CAP_NET_ADMIN. A host-vhci container therefore needs
+    --network host --cap-add NET_ADMIN --device /dev/vhci and sees the
+    host's real controllers.
+  - GitHub's amd64 runner kernel has CONFIG_BT=n; arm64 runners have
+    hci_vhci.
+  - btvirt is not installed by Gentoo or Alpine.
+- Plan:
+  - fix the multi-controller bugs and implement 3(b);
+  - build BlueZ test tools from the latest release in each image;
+  - add a vhci spec tier (tagged, real sockets) and an end-to-end run whose
+    btmon capture becomes a replay fixture;
+  - run it in a VM with our own kernel on amd64 (all three distros) and in
+    host-vhci containers on arm64 runners (ubuntu-26.04, alpine);
+  - list what BlueZ tools cannot emulate, as the case for a programmable
+    peer.
+--------------------------------------------------------------------------------
+23. A missing hcitool crashes the discovery loop (must fix)
+--------------------------------------------------------------------------------
+- The classic info scan shells out to `hcitool -i hciN info ADDR` through
+  BlueHydra::Command.execute3. When hcitool is not installed, execute3 raises
+  Errno::ENOENT, and nothing between the info scan and the discovery loop's
+  generic `rescue => e` catches it.
+- Observed in the virtual-controller spike (item 22): "Discovery loop crashed:
+  No such file or directory - hcitool", a blue_hydra_discovery_loop_error
+  event, then a 20 s sleep before the loop starts over. The classic device is
+  re-queued by its next sighting, so this repeats for as long as classic
+  devices keep needing an info scan.
+- hcitool is deprecated in BlueZ. Gentoo builds it only with USE=deprecated,
+  Alpine ships it in a separate package, and newer distros may drop it, so
+  real installs can hit this.
+- Fix:
+  - check for hcitool once at startup and log it;
+  - treat a missing one as a logged, counted skip of the classic info scan
+    (its own counter on the debug line), never a loop crash;
+  - keep l2ping and the rest of the cycle running;
+  - spec it with execute3 raising ENOENT.
+- The same exposure exists for every other execute3 shell-out:
+  - bin/rfkill-reset (see the TODO in Mgmt#rfkill_reset_outcome);
+  - lsusb and the ubertooth tools at startup.
+
+  Check each, and give the ones on a loop path the same treatment.
+- The long-term fix is item 4: replace hcitool info with our own
+  implementation.

@@ -1,0 +1,10 @@
+.git
+.bundle
+vendor/bundle
+coverage
+Gemfile.lock
+blue_hydra.yml
+blue_hydra.json
+*.log
+*.db
+spec/fixtures/btmon_raw_*.log

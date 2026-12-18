@@ -345,7 +345,7 @@ module BlueHydra
 
              #hack because datamapper doesn't respect varchar255 setting
              company_tmp = vals.shift.split(': ')[1]
-             company_hex = company_tmp.scan(/\(([^)]+)\)/).flatten[0].to_i.to_s(16)
+             _company_hex = company_tmp.scan(/\(([^)]+)\)/).flatten[0].to_i.to_s(16)
              if company_tmp.length > 49
                # Handle double paren companies
                if company_tmp.scan(/\(/).count == 2
@@ -385,7 +385,7 @@ module BlueHydra
                case
                when company_line =~ /^Type:/
                  company_type = company_line.split(': ')[1]
-                 company_type_hex = company_type.scan(/\(([^)]+)\)/).flatten[0].to_i.to_s(16)
+                 _company_type_hex = company_type.scan(/\(([^)]+)\)/).flatten[0].to_i.to_s(16)
                  company_type_last_set = timestamp.split(': ')[1].to_f
                  set_attr(:company_type, company_type)
                  flipped_prox_uuid = nil

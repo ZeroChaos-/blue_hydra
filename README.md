@@ -193,6 +193,16 @@ sudo tools/controller-drop -d 70 hci0 rebind     # longer than the 60 s wait: on
 The `Controller:` line on the debug CUI shows drops and restores; they match
 once the controller is back.
 
+## Running the specs in containers
+
+`tools/ci-docker [distro...]` builds and runs the CI images locally (pentoo,
+ubuntu-26.04 and alpine, all three by default) under `nice`. It prints PASS or
+FAIL per distro and exits non-zero if any failed, the same thing
+`.github/workflows/specs.yml` runs. The repository is copied into each image, so
+the checkout is untouched. Each run checks `ruby -wc` over `lib/` for warnings,
+then runs the spec suite except `spec/runner_spec.rb`, which needs a controller.
+The Dockerfiles are in `ci/docker/`.
+
 ## Troubleshooting
 
 ### `Parser thread "\xC3" on US-ASCII` 

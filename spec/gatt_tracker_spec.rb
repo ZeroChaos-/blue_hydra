@@ -215,7 +215,9 @@ describe BlueHydra::GattTracker do
     end
 
     it "keeps a frozen copy of the hash, so the caller's buffer cannot change it" do
-      buffer = +hash_a
+      # dup, not +: on Ruby 3.3 the let's literal is not frozen, so + would
+      # hand back hash_a itself and the replace below would change it too.
+      buffer = hash_a.dup
       record(mac, buffer)
       buffer.replace(hash_b)
 

@@ -1,0 +1,19 @@
+name: specs
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  specs:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [pentoo, ubuntu-26.04, alpine]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f ci/docker/${{ matrix.distro }}.Dockerfile -t blue-hydra-ci-${{ matrix.distro }} .
+      - name: Run specs
+        run: docker run --rm blue-hydra-ci-${{ matrix.distro }}

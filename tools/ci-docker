@@ -1,0 +1,39 @@
+#!/bin/sh
+# Build and run the CI spec images locally, the same ones .github/workflows/specs.yml uses.
+# Usage: tools/ci-docker [distro...]    distro: pentoo ubuntu-26.04 alpine (default: all)
+# Builds and runs under nice, prints PASS/FAIL per distro, exits non-zero if any failed.
+# The repo is COPYed into each image; the checkout is not mounted.
+
+cd "$(dirname "$0")/.." || exit 1
+[ $# -gt 0 ] || set -- pentoo ubuntu-26.04 alpine
+
+failed=0
+summary=""
+for d in "$@"; do
+  f="ci/docker/$d.Dockerfile"
+  if [ ! -f "$f" ]; then
+    echo "unknown distro: $d" >&2
+    summary="$summary$d: FAIL (no Dockerfile)\n"
+    failed=1
+    continue
+  fi
+  tag="blue-hydra-ci-$d"
+  echo "=== $d: build"
+  if ! nice docker build -f "$f" -t "$tag" .; then
+    summary="$summary$d: FAIL (build)\n"
+    failed=1
+    continue
+  fi
+  echo "=== $d: run"
+  if nice docker run --rm "$tag"; then
+    summary="$summary$d: PASS\n"
+  else
+    summary="$summary$d: FAIL (specs)\n"
+    failed=1
+  fi
+done
+
+echo
+echo "=== summary"
+printf '%b' "$summary"
+exit "$failed"
