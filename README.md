@@ -209,6 +209,28 @@ the checkout is untouched. Each run checks `ruby -wc` over `lib/` for warnings,
 then runs the whole spec suite; none of it needs a controller.
 The Dockerfiles are in `ci/docker/`.
 
+## Smoke check against virtual controllers
+
+`ci/vhci/` runs blue_hydra's own Bluetooth code against emulated controllers
+(BlueZ `btvirt`), in a QEMU VM with its own kernel, so the host's adapters and
+`bluetoothd` are never touched. Only `/dev/kvm` is passed into the container.
+It checks that LeConnect and L2Ping reach emulated peers, and that Mgmt ignores
+another controller's events. It is manual for now. Building the kernel and the
+BlueZ tools needs a toolchain image (any image with gcc, make, flex, bison, bc,
+libelf, libssl, glib, dbus, readline and libical headers). Run the builds with
+`--network host`, so a VPN or cellular link's smaller MTU does not stall the
+downloads.
+
+```sh
+# pinned versions: ci/vm-kernel/version and BlueZ 5.88
+ci/vm-kernel/build.sh linux-$(cat ci/vm-kernel/version).tar.xz out/kernel
+ci/vhci/build-bluez-tools.sh bluez-5.88.tar.xz out/bluez
+# image: a CI image (tools/ci-docker) with qemu-system-x86_64 added
+ci/vhci/run-vm.sh <image> out/kernel/bzImage out/bluez/bluez-5.88 "$PWD" /src/ci/vhci/smoke.sh
+```
+
+It prints PASS or FAIL per check and `SMOKE PASS` at the end.
+
 ## Troubleshooting
 
 ### `Parser thread "\xC3" on US-ASCII` 
