@@ -33,7 +33,8 @@ across.
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets | |
-| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added count and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone` | read the control socket; touch Runner state (it tells the Runner through the generation and `on_controller_gone` only) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight`, `oldest_walk_age` and `walk_cost` |
@@ -93,16 +94,28 @@ detail.
 - `Runner#hci_reset`: the cycle-start controller reset is load-bearing (removing
   it regressed version reads), so it is deferred while GATT walks are in flight,
   never removed.
-- `Mgmt#recover_not_ready`: a mgmt command for a removed controller, or one
-  still in setup, answers `0x11` INVALID_INDEX, and Index Added arrives once
-  setup ends. A controller that comes back is a new kernel device. It powers
-  itself off 2 s after setup unless Set Powered arrives, and a dual-mode one
-  starts with LE disabled, so power, transports and pairing settings are applied
-  again before the retry. The wait counts from Index Removed when the kernel
-  sent one. A wait that times out is the only one and ends the process: the
-  best-effort callers let `ControllerAbsentError` through, and later commands
-  on that Mgmt fail at once. No discovery re-arm is sent while the controller
-  is removed, or while the wait and the restore run.
+- `Mgmt#presence_loop`: a controller drop is handled on the presence watcher
+  thread, from the kernel's Index Removed or from a command's INVALID_INDEX
+  (the kernel sends Index Removed only for a controller that finished setup),
+  whether or not a command is in flight. A mgmt command for a removed
+  controller, or one still in setup, answers `0x11` INVALID_INDEX, and Index
+  Added arrives once setup ends. A controller that comes back is a new kernel
+  device (`hci_release_dev` frees the old one's lists, auto-connect included).
+  It powers itself off 2 s after setup unless Set Powered arrives, and a
+  dual-mode one starts with LE disabled, so power, transports and pairing
+  settings are applied again before held commands are released and the
+  generation moves. The wait counts from Index Removed when the kernel sent
+  one. A wait that times out is the only one: it goes to `on_controller_gone`
+  (the Runner's FATAL, which exits), and every later command raises
+  `ControllerAbsentError` without being sent. No discovery re-arm is sent from
+  Index Removed until the restore has run. The index can change on return
+  (`ida_alloc_max` picks the lowest free id, and the old one is freed only when
+  the last reference drops); a controller that comes back under another index
+  is never seen, so the wait times out.
+- `Mgmt#exec_untracked`: without presence tracking (the load-time address
+  read) INVALID_INDEX is handed back at once. rfkill-reset cannot bring back a
+  controller that is not there, and blocking one still in setup makes the
+  kernel close it when setup ends.
 
 ## Chunking is where most bugs have come from
 
@@ -134,7 +147,10 @@ non-device data on the result hash (how `le_connectable` reaches `ConnectTracker
 Health counters live on `CliUserInterfaceTracker` and `GattScanner` and render on
 the CUI's `log_level: debug` lines. They are built to reconcile:
 
-- auto-connect: `added` = `connected + failed + timeout` once a phase settles.
+- auto-connect: `added` = `connected + failed + timeout + lost` once a phase
+  settles. `lost` counts entries the controller took with it when it dropped.
+- controller: `drops` and `restored` (the generation) on the debug line; drops
+  one ahead means the controller is absent and commands are held.
 - direct LE: `unreachable` (asked, no answer), `error` (never got to ask),
   `abandoned` (our budget ran out) and `conn-limit` (controller out of LE slots,
   EMLINK) are kept apart on purpose. Collapsing them hid a socket bug for a whole
@@ -230,9 +246,11 @@ strongest verification short of hardware.
 - Best-effort paths degrade rather than raise. Transport setup, pairing
   suppression, scan resumption and GATT walks all log and carry on, because
   scanning imperfectly beats not scanning. Reserve fatal for "this process cannot
-  do its job at all", and say what was enabled at the time. The exception is
-  `ControllerAbsentError`: an absent controller that did not come back ends the
-  process, so those paths let it through.
+  do its job at all", and say what was enabled at the time.
+  `ControllerAbsentError` is not a StandardError, so those paths let it through
+  by construction: an absent controller that did not come back has already
+  ended the process through `Mgmt#on_controller_gone`. Do not rescue it outside
+  the discovery thread's outermost block.
 - Tests land with the code they cover, and a spec that pins a device-observed
   behaviour cites the observation.
 - Nothing that tracks one device is committed in specs, fixtures, `TODO` or

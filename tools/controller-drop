@@ -1,0 +1,71 @@
+#!/bin/sh
+# Take a USB Bluetooth controller off the bus and bring it back, to test how
+# blue_hydra handles a controller drop (TODO item 20). Needs root, and touches
+# only the USB device behind the given hciN.
+#
+#   tools/controller-drop [-d SECONDS] hciN reenumerate
+#       De-authorize the USB device and authorize it again after SECONDS
+#       (default 3): a full USB re-enumeration, like an unplug and replug.
+#   tools/controller-drop [-d SECONDS] hciN rebind
+#       Unbind the USB interfaces from their driver (btusb) and bind them again
+#       after SECONDS (default 3): the controller is unregistered and probed
+#       again without the USB device going away, close to what a controller
+#       reset looks like to the kernel.
+#
+# Use a SECONDS above Mgmt::CONTROLLER_RETURN_TIMEOUT (60) to test the FATAL.
+# Watch blue_hydra with log_level debug: the "Controller:" CUI line and the
+# "is absent" / "came back after" log lines. The kernel log (dmesg) shows
+# which index the controller came back as.
+
+set -eu
+
+down=3
+if [ "${1:-}" = "-d" ]; then
+	down=$2
+	shift 2
+fi
+
+if [ $# -ne 2 ]; then
+	sed -n '2,18s/^# \{0,1\}//p' "$0" >&2
+	exit 2
+fi
+hci=$1
+mode=$2
+
+[ "$(id -u)" -eq 0 ] || { echo "controller-drop: needs root" >&2; exit 1; }
+
+dev=/sys/class/bluetooth/$hci/device
+[ -e "$dev" ] || { echo "controller-drop: no $dev" >&2; exit 1; }
+
+# hciN/device is the USB interface (e.g. 1-2:1.0); its parent is the device.
+intf=$(readlink -f "$dev")
+usbdev=$(dirname "$intf")
+[ -f "$usbdev/authorized" ] || { echo "controller-drop: $hci is not a USB controller ($intf)" >&2; exit 1; }
+
+case $mode in
+reenumerate)
+	echo "controller-drop: de-authorizing $(basename "$usbdev") for ${down}s"
+	echo 0 > "$usbdev/authorized"
+	sleep "$down"
+	echo 1 > "$usbdev/authorized"
+	;;
+rebind)
+	driver=$(readlink -f "$intf/driver")
+	[ -d "$driver" ] || { echo "controller-drop: $hci has no driver bound" >&2; exit 1; }
+	# btusb claims more than one interface (ACL/event and SCO); unbind every
+	# interface of the device that this driver holds, then bind them back.
+	intfs=""
+	for i in "$usbdev"/"$(basename "$usbdev")":*; do
+		[ "$(readlink -f "$i/driver" 2>/dev/null)" = "$driver" ] && intfs="$intfs $(basename "$i")"
+	done
+	echo "controller-drop: unbinding$intfs from $(basename "$driver") for ${down}s"
+	for i in $intfs; do echo "$i" > "$driver/unbind"; done
+	sleep "$down"
+	for i in $intfs; do echo "$i" > "$driver/bind"; done
+	;;
+*)
+	echo "controller-drop: unknown mode $mode (reenumerate or rebind)" >&2
+	exit 2
+	;;
+esac
+echo "controller-drop: done; check dmesg for the index it came back as"

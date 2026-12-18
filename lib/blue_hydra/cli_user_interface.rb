@@ -485,14 +485,15 @@ HELP
                    "truncation-detected: #{BlueHydra::CliUserInterfaceTracker.truncation_detected_count}\n"
           lines += 1
           # Every add should end up in exactly one of connected / failed /
-          # timeout, so added == connected + failed + timeout is the invariant to
-          # watch. connected counts EVENTS though, and the kernel re-connects a
+          # timeout / lost, so added == connected + failed + timeout + lost is
+          # the invariant to watch. connected counts EVENTS though, and the kernel re-connects a
           # device on every advertisement until it is removed, so a handful of
           # chatty devices can push it above added on its own.
           pbuff << "Auto-connect: added: #{BlueHydra::CliUserInterfaceTracker.auto_connect_added_count}, " \
                    "connected: #{BlueHydra::CliUserInterfaceTracker.auto_connect_connected_count}, " \
                    "failed: #{BlueHydra::CliUserInterfaceTracker.auto_connect_failed_count}, " \
                    "timeout: #{BlueHydra::CliUserInterfaceTracker.auto_connect_timeout_count}, " \
+                   "lost: #{BlueHydra::CliUserInterfaceTracker.auto_connect_lost_count}, " \
                    "add-err: #{BlueHydra::CliUserInterfaceTracker.auto_connect_add_failed_count}\n"
           lines += 1
           # Private-address devices, which the kernel auto-connect list refuses -
@@ -510,6 +511,11 @@ HELP
                      "watchdog: #{runner.mgmt.rearm_watchdog_count}, " \
                      "refused: #{runner.mgmt.rearm_failed_count}, " \
                      "off-for: #{'%.1f' % runner.mgmt.discovery_off_for}s\n"
+            lines += 1
+            # drops one ahead of restored means the controller is absent right
+            # now and its commands are being held.
+            pbuff << "Controller: drops: #{runner.mgmt.controller_drop_count}, " \
+                     "restored: #{runner.mgmt.controller_generation}\n"
             lines += 1
           end
           # conn-limit sits here and not on the GATT line: EMLINK is the local

@@ -43,6 +43,11 @@ module BlueHydra
     #   CONNECT phase ended (neither Connected nor Connect Failed). Without this
     #   those devices were missing from the arithmetic and added never reconciled
     #   with connected + failed.
+    # auto_connect_lost_count:       devices added that never connected because
+    #   the controller dropped and came back as a new kernel device before the
+    #   CONNECT phase ended, taking the kernel's auto-connect list with it. Kept
+    #   apart from timeout, and never a strike: the device was not given its
+    #   chance. added == connected + failed + timeout + lost.
     #
     # Direct-connect counters, for the private-address devices mgmt Add Device
     # cannot accept (see BlueHydra::LeConnect):
@@ -63,6 +68,7 @@ module BlueHydra
     @auto_connect_failed_count        = 0
     @auto_connect_add_failed_count    = 0
     @auto_connect_timeout_count       = 0
+    @auto_connect_lost_count          = 0
     @le_direct_connected_count        = 0
     @le_direct_failed_count           = 0
     @le_direct_dropped_count          = 0
@@ -80,6 +86,7 @@ module BlueHydra
                     :auto_connect_failed_count,
                     :auto_connect_add_failed_count,
                     :auto_connect_timeout_count,
+                    :auto_connect_lost_count,
                     :le_direct_connected_count,
                     :le_direct_failed_count,
                     :le_direct_dropped_count,
@@ -125,6 +132,10 @@ module BlueHydra
 
     def self.increment_auto_connect_timeout_count
       @auto_connect_timeout_count += 1
+    end
+
+    def self.increment_auto_connect_lost_count
+      @auto_connect_lost_count += 1
     end
 
     def self.increment_le_direct_connected_count

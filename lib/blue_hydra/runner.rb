@@ -521,8 +521,9 @@ module BlueHydra
     # bluetoothd at the kernel level instead of fighting it at the raw hci
     # layer. Starts discovery, lets it run for +discovery_time+ seconds, then
     # stops it. If the controller is not ready, BlueHydra::Mgmt recovers
-    # internally (rfkill, or waiting for an absent controller to come back) and,
-    # failing that, raises BluezNotReadyError for us to escalate.
+    # internally (rfkill, or holding the command while an absent controller
+    # comes back and is restored) and, failing that, raises BluezNotReadyError
+    # for us to escalate.
     def run_mgmt_discovery(discovery_time)
       # Reset before enabling discovery (the SCAN-on transition). SAFE here: the
       # previous CONNECT phase cleared auto_connect_list, so the kernel auto-
@@ -814,7 +815,10 @@ module BlueHydra
         return
       end
       if status == BlueHydra::Mgmt::STATUS_SUCCESS
-        self.auto_connect_list[address] = { address_type: addr_type, added_at: Time.now, connected: false }
+        self.auto_connect_list[address] = {
+          address_type: addr_type, added_at: Time.now, connected: false,
+          generation: mgmt.controller_generation
+        }
         # Mirror written after the mgmt reply, under the mutex for the store
         # only, so the reader thread's lookup never waits on add_device.
         @auto_connect_mirror_mutex.synchronize { @auto_connect_mirror[address] = addr_type }
@@ -848,10 +852,17 @@ module BlueHydra
     #
     # The mirror entry goes with the list entry, before the mgmt Remove Device,
     # so the two never disagree while this thread is blocked on the reply.
+    #
+    # An entry added before the controller dropped and came back is not
+    # removed from the kernel: that list went with the old kernel device
+    # (hci_release_dev -> hci_conn_params_clear_all in net/bluetooth/
+    # hci_core.c) and the new one starts empty, so Remove Device would only
+    # be refused and logged as a leak.
     def remove_from_auto_connect(address)
       entry = self.auto_connect_list.delete(address)
       @auto_connect_mirror_mutex.synchronize { @auto_connect_mirror.delete(address) }
       return unless entry
+      return if lost_with_controller?(entry)
 
       status = mgmt.remove_device(address, entry[:address_type])
       return if status == BlueHydra::Mgmt::STATUS_SUCCESS
@@ -869,6 +880,13 @@ module BlueHydra
         "(status #{BlueHydra::Mgmt.status_label(status)}); dropping it anyway - " \
         "the kernel auto-connect entry for this address may persist"
       )
+    end
+
+    # Was this auto-connect entry added to a controller that has since dropped
+    # and been restored as a new kernel device? An entry that records no
+    # generation is taken as current.
+    def lost_with_controller?(entry)
+      entry.key?(:generation) && entry[:generation] != mgmt.controller_generation
     end
 
     # Map the parsed le_address_type ("Public"/"Random") to the mgmt Add Device
@@ -945,7 +963,14 @@ module BlueHydra
         #
         # Also a strike: we asked the kernel to connect it and nothing came back,
         # which is the same "no answer" the direct path counts as unreachable.
-        unless entry[:connected]
+        #
+        # Unless the controller dropped since the add: the kernel's list went
+        # with it, so the device was never given its chance. That is counted
+        # apart as lost, and is no evidence about the device.
+        next if entry[:connected]
+        if lost_with_controller?(entry)
+          BlueHydra::CliUserInterfaceTracker.increment_auto_connect_lost_count
+        else
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_timeout_count
           BlueHydra::ConnectTracker.strike(address)
         end
@@ -1010,16 +1035,12 @@ module BlueHydra
 
     # Put discovery back on unconditionally. Best effort: this runs in an ensure,
     # so a failure here must not mask whatever the phase was already raising.
-    # The exception is an absent controller that did not come back, which ends
-    # the process: that error replaces whatever the phase was raising, which is
-    # right because the process exits on it.
+    # ControllerAbsentError is no StandardError and passes through, replacing
+    # whatever the phase was raising, which is right because the process is
+    # exiting on it.
     def resume_discovery_after_connects
       return unless mgmt
       warn_resume_failed("after connect phase", mgmt.start_discovery)
-    rescue ControllerAbsentError
-      # An absent controller that did not come back ends the process; logging
-      # it here would hand the FATAL to whichever command came next.
-      raise
     rescue => e
       BlueHydra.logger.error("failed to resume discovery after connect phase: #{e.message}")
     end
@@ -1126,8 +1147,10 @@ module BlueHydra
     # BlueHydra::Mgmt has already tried to recover and could not: an absent
     # controller did not come back, or rfkill failed on a present one. Either
     # way this process cannot do its job, so log fatal, notify and exit 1.
-    # exit 1 from this thread raises SystemExit in the main thread, whose
-    # ensure in bin/blue_hydra runs Runner#stop.
+    # exit 1 from a thread other than the main one (the discovery thread, or
+    # for an absent controller the Mgmt presence watcher through
+    # on_controller_gone) raises SystemExit in the main thread, whose ensure
+    # in bin/blue_hydra runs Runner#stop.
     def bluez_not_ready_fatal(error)
       device = BlueHydra.config["bt_device"]
       if error.is_a?(ControllerAbsentError)
@@ -1220,8 +1243,8 @@ module BlueHydra
     # full rationale (in short: hcitool's LE Create Connection is rejected with
     # "Command Disallowed" while the controller is still scanning). Best effort:
     # any failure is logged and swallowed so a flaky mgmt socket never blocks
-    # the info scan, except an absent controller that did not come back, which
-    # ends the process.
+    # the info scan. ControllerAbsentError is no StandardError and passes
+    # through.
     #
     # TODO: remove this in a future release to improve speed. Once the info-scan
     # connection is itself driven through the mgmt API (cooperatively with
@@ -1229,10 +1252,6 @@ module BlueHydra
     # socket round-trip is pure added latency in the scan/info-scan cycle.
     def disable_scan_before_connect
       mgmt.stop_discovery
-    rescue ControllerAbsentError
-      # An absent controller that did not come back ends the process; logging
-      # it here would hand the FATAL to whichever command came next.
-      raise
     rescue => e
       BlueHydra.logger.error("mgmt stop discovery before connect failed: #{e.message}")
     end
@@ -1244,9 +1263,10 @@ module BlueHydra
     # controller off clears its state (open connections, scanning) and powering
     # it back on readies it - the cooperative, kernel-level equivalent of the
     # old reset that no longer needs bluetoothd on the dbus. If the controller
-    # is not ready, BlueHydra::Mgmt recovers internally (rfkill, or waiting for
-    # an absent controller to come back) and, if that fails, raises
-    # BluezNotReadyError for start_discovery_thread to escalate.
+    # is not ready, BlueHydra::Mgmt recovers internally (rfkill, or holding the
+    # command while an absent controller comes back and is restored) and, if
+    # that fails, raises BluezNotReadyError for start_discovery_thread to
+    # escalate.
     #
     # Powering off drops every Link, and with it every GATT Walk in flight, so
     # with defer_for_walks (the default) the reset first waits for the walks to
@@ -1289,8 +1309,11 @@ module BlueHydra
           # reopens if the socket is ever closed unexpectedly, so we just hold
           # the instance here and close it in #stop. A controller that resets
           # and drops off the bus is waited for (Mgmt::CONTROLLER_RETURN_TIMEOUT)
-          # rather than ending the process at once.
+          # and restored by Mgmt's presence watcher, while this thread's
+          # commands are held. A wait that times out comes back here as the one
+          # FATAL, from the watcher thread, wherever this thread is.
           self.mgmt = BlueHydra::Mgmt.new(mgmt_index, wait_for_controller: true)
+          self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
 
           # Dedicated raw-HCI reader that issues Read Remote Version Information
           # for each LE connection the kernel opens (the kernel auto-reads LE
@@ -1349,15 +1372,13 @@ module BlueHydra
           # a controller with LE supported-but-disabled answers REJECTED to the
           # interleaved request and no discovery runs at all. Logs the
           # controller's supported/current settings, which is the first thing to
-          # look at when a device scans nothing. Best effort, except for
-          # ControllerAbsentError.
+          # look at when a device scans nothing. Best effort.
           mgmt.ensure_transports_enabled
 
           # We only read device info, never bond. Configure the controller
           # non-bondable + NoInputNoOutput once so info/reachability connects
           # don't create bonds or trigger PIN/passkey prompts (the mgmt reader
-          # also auto-rejects any pairing-request events). Best effort, except
-          # for ControllerAbsentError.
+          # also auto-rejects any pairing-request events). Best effort.
           mgmt.configure_no_pairing
 
           if BlueHydra.info_scan
@@ -1494,10 +1515,15 @@ module BlueHydra
             end
           end
 
+        rescue ControllerAbsentError => e
+          # The presence watcher has already handed this to
+          # bluez_not_ready_fatal through on_controller_gone, and the process
+          # is exiting. Ending here keeps it to one FATAL.
+          BlueHydra.logger.debug("Discovery thread ending: #{e.message}")
         rescue BluezNotReadyError => e
           # Transport and pairing setup run before the loop and outside its
-          # rescue. Without this, an absent controller there would end the
-          # thread with blue_hydra_discovery_thread_error and no exit.
+          # rescue. Without this, rfkill failing there would end the thread
+          # with blue_hydra_discovery_thread_error and no exit.
           bluez_not_ready_fatal(e)
         rescue => e
           BlueHydra.logger.error("Discovery thread #{e.message}")

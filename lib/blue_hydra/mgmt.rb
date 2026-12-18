@@ -57,7 +57,7 @@ module BlueHydra
     EV_CMD_STATUS   = 0x0002
     EV_DISCOVERING  = 0x0013
     # The kernel sends this to every control socket once a controller finishes
-    # setup; it is what wait_for_controller_return waits for.
+    # setup; it is what the presence watcher waits for.
     EV_INDEX_ADDED  = 0x0004
     # The kernel sends this to every control socket when it unregisters a
     # controller that had finished setup (hci_unregister_dev ->
@@ -192,7 +192,7 @@ module BlueHydra
 
     # statuses that mean the controller isn't ready to accept commands, which
     # exec_command recovers from with an rfkill unblock/reset or, for an absent
-    # controller, by waiting for it to come back.
+    # controller, by waiting for the presence watcher to bring it back.
     NOT_READY_STATUSES = [
       STATUS_NOT_POWERED,
       STATUS_INVALID_INDEX,
@@ -243,9 +243,16 @@ module BlueHydra
     # from the reset to firmware loaded.
     #
     # Counted from the kernel's Index Removed when it sent one. It is the whole
-    # of one absence: once a wait has timed out the process exits
-    # (Runner#bluez_not_ready_fatal), and later commands fail at once.
+    # of one absence: once a wait has timed out the presence watcher hands the
+    # error to on_controller_gone (Runner#bluez_not_ready_fatal, which exits),
+    # and later commands fail at once.
     CONTROLLER_RETURN_TIMEOUT = 60
+
+    # Times exec_command retries one command after the controller came back
+    # and answered INVALID_INDEX again. Each return is a full wait and
+    # restore, so this only bounds a controller that keeps dropping, or one
+    # that answers Read Controller Information but refuses other commands.
+    MAX_RETURNS_PER_COMMAND = 3
 
     # What bin/rfkill-reset exits with, printing nothing, when the device is not
     # in `rfkill list`.
@@ -271,9 +278,11 @@ module BlueHydra
     # == Parameters
     #   hci_index :: controller index (the N in hciN), e.g. 0 for hci0
     #   socket    :: optional pre-opened socket, primarily for testing
-    #   wait_for_controller :: when a command finds the controller absent, wait
-    #                (up to CONTROLLER_RETURN_TIMEOUT) for it to come back
-    #                rather than failing at once; see recover_not_ready
+    #   wait_for_controller :: track the controller's presence on a watcher
+    #                thread: restore it when it comes back, and hold commands
+    #                while it is absent (up to CONTROLLER_RETURN_TIMEOUT)
+    #                rather than failing at once; see presence_loop. Without
+    #                it an absent controller answers INVALID_INDEX at once.
     #
     # The control socket is opened lazily on first use (and transparently
     # reopened if it is ever found closed); the reader thread is started at the
@@ -342,35 +351,69 @@ module BlueHydra
       # discarded unread - see record_unawaited_completion
       @rearm_ok_count     = 0
       @rearm_failed_count = 0
-      # Only the Runner's discovery Mgmt waits; the load-time address read
-      # fails at once.
+      # Only the Runner's discovery Mgmt tracks presence; the load-time
+      # address read fails at once.
       @wait_for_controller = wait_for_controller
-      # Set while recover_not_ready runs, so a not-ready answer to one of its
-      # own commands is reported to it rather than starting another recovery.
-      @recovering          = false
-      # Set while recover_not_ready waits for an absent controller and restores
-      # it, so the reader thread sends no discovery re-arm (see
-      # rearm_discovery?). Written by the discovery thread and only read by the
-      # reader thread, like @stopping.
-      @recovering_absent_controller = false
-      # Index Added events for this index. The reader thread is the sole writer
-      # of the count, under @index_mutex; wait_for_controller_return waits on
-      # @index_cv for it to move.
+      # Everything below is under @index_mutex, and @index_cv is broadcast on
+      # every change to it.
       @index_mutex         = Mutex.new
       @index_cv            = ConditionVariable.new
+      # Index Added and Index Removed events for this index, and the monotonic
+      # time of the first Index Removed since the last Index Added. The reader
+      # thread is their only writer.
       @index_added_count   = 0
-      # Monotonic time of the last Index Removed for this index, with no Index
-      # Added since. The reader thread is its only writer, under @index_mutex.
+      @index_removed_count = 0
       @index_removed_at    = nil
-      # Start of the wait that timed out. Set once and never cleared, because
-      # the process exits after it, so commands sent while that error unwinds
-      # (a connect phase's closing Start Discovery) fail at once instead of
-      # waiting again.
-      @controller_return_timed_out_at = nil
+      # Absences a command found for itself (INVALID_INDEX, or rfkill-reset
+      # exiting 187) as [controller_generation, monotonic time]: the kernel
+      # sends no Index Removed for a controller that never finished setup, or
+      # one removed before our socket was open. Command threads push, the
+      # presence watcher pops.
+      @absence_reports     = Queue.new
+      # The presence watcher thread is the only writer of these four.
+      # @presence is :present, :absent (waiting for the controller, or
+      # restoring it) or :gone (the wait timed out; never left). Removals up to
+      # @handled_removal_count have been dealt with. The generation counts
+      # completed restores, so state tied to the old kernel device can be told
+      # apart from the new one's.
+      @presence              = :present
+      @absent_since          = nil
+      @handled_removal_count = 0
+      @controller_generation = 0
+      @controller_drop_count = 0
+      @presence_thread       = nil
+      # Called once, on the presence watcher thread, with the
+      # ControllerAbsentError of a wait that timed out; see on_controller_gone.
+      @on_controller_gone    = nil
     end
 
     attr_reader :rearm_count, :rearm_skipped_count, :rearm_watchdog_count,
                 :rearm_ok_count, :rearm_failed_count
+
+    # Absences the presence watcher has handled, and restores it has
+    # completed. Each restore starts a new generation: the controller that
+    # comes back is a new kernel device, and every Link and auto-connect entry
+    # went with the old one.
+    def controller_drop_count
+      @index_mutex.synchronize { @controller_drop_count }
+    end
+
+    def controller_generation
+      @index_mutex.synchronize { @controller_generation }
+    end
+
+    # A callable taking the ControllerAbsentError of a wait for the controller
+    # that timed out. It runs once, on the presence watcher thread, before
+    # waiting commands are released with the same error. The Runner installs
+    # its FATAL here, which exits, so the process ends through this one path
+    # wherever the discovery thread happens to be.
+    attr_accessor :on_controller_gone
+
+    # Is the controller present, restored after any absence, and has no
+    # command reported an absence the presence watcher has yet to look at?
+    def controller_ready?
+      @index_mutex.synchronize { ready_locked? }
+    end
 
     # A callable taking one argument, the uppercase address string, that
     # dispatch_event invokes on every Device Connected event, after the Link is
@@ -537,14 +580,9 @@ module BlueHydra
       report_transport(:bredr, SETTING_BREDR, supported, current, attempted[:bredr])
 
       @enabled_discovery_type
-    rescue ControllerAbsentError
-      # An absent controller that did not come back ends the process; logging
-      # it here would hand the FATAL to whichever command came next.
-      raise
     rescue => e
       # Best effort, like configure_no_pairing: fall back to the previous
-      # behaviour of asking for everything rather than refusing to scan. The
-      # one exception is ControllerAbsentError, above.
+      # behaviour of asking for everything rather than refusing to scan.
       BlueHydra.logger.error("mgmt: transport setup failed on #{device}: #{e.message}")
       @enabled_discovery_type = nil
     end
@@ -645,9 +683,9 @@ module BlueHydra
     # Configure the controller so info/reachability connects never bond or
     # prompt for a PIN/passkey: non-bondable + NoInputNoOutput IO capability.
     # These are stored controller settings that persist across power cycles, so
-    # this only needs to run once at startup. Best effort - a failure degrades
-    # pairing suppression but must never block discovery - except
-    # ControllerAbsentError, which it lets through. Combined with the reader
+    # this only needs to run at startup and after the controller comes back
+    # as a new kernel device. Best effort - a failure degrades pairing
+    # suppression but must never block discovery. Combined with the reader
     # thread auto-rejecting pairing-request events (dispatch_event), no bond is
     # ever formed and nothing blocks on a prompt.
     def configure_no_pairing
@@ -655,10 +693,6 @@ module BlueHydra
       BlueHydra.logger.warn("mgmt: set_bondable(off) status #{self.class.status_label(status)}") unless status == STATUS_SUCCESS
       status = set_io_capability(IO_CAP_NO_INPUT_NO_OUTPUT)
       BlueHydra.logger.warn("mgmt: set_io_capability(NoInputNoOutput) status #{self.class.status_label(status)}") unless status == STATUS_SUCCESS
-    rescue ControllerAbsentError
-      # An absent controller that did not come back ends the process; logging
-      # it here would hand the FATAL to whichever command came next.
-      raise
     rescue => e
       BlueHydra.logger.error("mgmt: configure_no_pairing failed: #{e.message}")
     end
@@ -679,12 +713,16 @@ module BlueHydra
       @stopping = true
     end
 
-    # Stop the reader thread and close the control socket.
+    # Stop the reader and presence watcher threads and close the control
+    # socket.
     def close
       @running = false
-      thread = @reader_thread
-      thread.join(READER_POLL * 4) if thread && thread != Thread.current
-      @reader_thread = nil
+      @index_mutex.synchronize { @index_cv.broadcast }
+      [@reader_thread, @presence_thread].each do |thread|
+        thread.join(READER_POLL * 4) if thread && thread != Thread.current
+      end
+      @reader_thread   = nil
+      @presence_thread = nil
       @io_mutex.synchronize do
         @sock.close if @sock && !@sock.closed?
       end
@@ -753,92 +791,254 @@ module BlueHydra
     private
 
     # Issue a command and return the raw Command Complete/Status parameters
-    # (command opcode + status + any response data). On a not-ready status it
-    # recovers once and retries once: rfkill, or, when this Mgmt was built to
-    # wait and is not stopping, recover_not_ready, which also waits for an
-    # absent controller to come back. Once such a wait has timed out, every
-    # later not-ready answer raises ControllerAbsentError at once. One
-    # socket-reopen retry on I/O error.
+    # (command opcode + status + any response data).
+    #
+    # On a Mgmt that tracks presence and is not stopping, the command is first
+    # held while the controller is absent (await_controller), and a not-ready
+    # answer is recovered from before it is sent again:
+    #   INVALID_INDEX, or rfkill-reset finding no such device: reported to the
+    #     presence watcher, and sent again once the controller is back and
+    #     restored, up to MAX_RETURNS_PER_COMMAND times.
+    #   NOT_POWERED / RFKILLED on a present controller: rfkill-reset, then one
+    #     retry.
+    # Once a wait has timed out, ControllerAbsentError is raised at once and
+    # nothing is sent.
+    #
+    # Commands the presence watcher sends itself (its probes and the restore)
+    # go straight to the socket. Everything else goes to exec_untracked.
+    #
+    # One socket-reopen retry on I/O error, in send_and_wait.
     def exec_command(opcode, params = "")
+      return send_and_wait(opcode, params) if on_presence_thread?
+      return exec_untracked(opcode, params) unless @wait_for_controller && !@stopping
+
+      returns      = 0
+      rfkill_tried = false
+      loop do
+        generation = await_controller
+        response   = send_and_wait(opcode, params)
+        status     = status_of(response)
+        return response unless NOT_READY_STATUSES.include?(status)
+
+        # INVALID_INDEX means there is no usable controller at this index:
+        # it was removed (a controller reset re-enumerates it) or it is still
+        # in setup. rfkill cannot help either way, and blocking one that is in
+        # setup makes the kernel close it when setup ends (hci_power_on_sync
+        # in net/bluetooth/hci_sync.c), so it goes straight to the watcher.
+        absent = status == STATUS_INVALID_INDEX
+        unless absent
+          raise BluezNotReadyError if rfkill_tried
+          rfkill_tried = true
+          BlueHydra.logger.warn(
+            format("mgmt: %s not ready (status %s), attempting rfkill recovery", device, self.class.status_label(status))
+          )
+          outcome = rfkill_reset_outcome
+          raise BluezNotReadyError if outcome == :failed
+          absent = outcome == :controller_absent
+        end
+        next unless absent
+
+        if (returns += 1) > MAX_RETURNS_PER_COMMAND
+          BlueHydra.logger.error(
+            format("mgmt: %s still answers opcode 0x%04x with %s after coming back %d times",
+                   device, opcode, self.class.status_label(status), MAX_RETURNS_PER_COMMAND)
+          )
+          raise BluezNotReadyError
+        end
+        report_absence(generation)
+      end
+    end
+
+    # A command on a Mgmt without presence tracking (the load-time address
+    # read), or sent once stopping! has been called.
+    #
+    # Without tracking, INVALID_INDEX is handed back at once: there is nothing
+    # to wait with, and rfkill-reset cannot bring back a controller that is not
+    # there (see exec_command). Other not-ready answers get an rfkill-reset and
+    # one retry; an absent controller counts as recovered there, so the retry
+    # happens at once.
+    def exec_untracked(opcode, params)
       response = send_and_wait(opcode, params)
       status   = status_of(response)
       return response unless NOT_READY_STATUSES.include?(status)
-      return response if @recovering
 
-      if @wait_for_controller && !@stopping
-        recover_not_ready(status)
-      else
-        BlueHydra.logger.warn(
-          format("mgmt: %s not ready (status %s), attempting rfkill recovery", device, self.class.status_label(status))
-        )
-        raise BluezNotReadyError unless rfkill_recover
+      if status == STATUS_INVALID_INDEX && !@stopping
+        BlueHydra.logger.warn("mgmt: #{device} is absent (status #{self.class.status_label(status)})")
+        return response
       end
+
+      BlueHydra.logger.warn(
+        format("mgmt: %s not ready (status %s), attempting rfkill recovery", device, self.class.status_label(status))
+      )
+      raise BluezNotReadyError unless rfkill_recover
 
       response = send_and_wait(opcode, params)
       raise BluezNotReadyError if NOT_READY_STATUSES.include?(status_of(response))
       response
     end
 
-    # Bring a not-ready controller back before exec_command retries.
+    # Hold a command while the controller is absent or being restored, so
+    # nothing goes to a controller that is not there and nothing reaches a
+    # returned one before its restore has run. Returns the controller
+    # generation the command is sent in, for report_absence. Raises
+    # ControllerAbsentError once a wait has timed out.
     #
-    # INVALID_INDEX means there is no usable controller at this index: either
-    # it was removed (a controller reset re-enumerates it) or it is still in
-    # setup. rfkill cannot help either way, and blocking one that is in setup
-    # makes the kernel close it when setup ends (hci_power_on_sync in
-    # net/bluetooth/hci_sync.c), so INVALID_INDEX goes straight to the wait.
-    def recover_not_ready(status)
-      # The process is already on its way to the FATAL; a second wait would
-      # only delay it and make the absent time it reports wrong.
-      if @controller_return_timed_out_at
-        raise ControllerAbsentError.new(monotonic_now - @controller_return_timed_out_at)
+    # Taken before @cmd_lock, so a held command blocks nobody, the presence
+    # watcher's restore included. A closed Mgmt holds nothing.
+    def await_controller
+      @index_mutex.synchronize do
+        loop do
+          raise ControllerAbsentError.new(monotonic_now - @absent_since) if @presence == :gone
+          return @controller_generation if ready_locked? || !@running
+          @index_cv.wait(@index_mutex, READER_POLL)
+        end
       end
-      @recovering = true
-      absent = status == STATUS_INVALID_INDEX
-      unless absent
-        BlueHydra.logger.warn(
-          format("mgmt: %s not ready (status %s), attempting rfkill recovery", device, self.class.status_label(status))
-        )
-        outcome = rfkill_reset_outcome
-        raise BluezNotReadyError if outcome == :failed
-        absent = outcome == :controller_absent
-      end
-      return unless absent
+    end
 
-      @recovering_absent_controller = true
-      wait_for_controller_return
+    # Tell the presence watcher that a command sent in +generation+ found the
+    # controller absent.
+    def report_absence(generation)
+      @absence_reports << [generation, monotonic_now]
+      @index_mutex.synchronize { @index_cv.broadcast }
+    end
+
+    # controller_ready?, with @index_mutex held.
+    def ready_locked?
+      @presence == :present &&
+        @index_removed_count == @handled_removal_count &&
+        @absence_reports.empty?
+    end
+
+    def on_presence_thread?
+      Thread.current[:blue_hydra_mgmt_presence].equal?(self)
+    end
+
+    def start_presence_watcher
+      return if @presence_thread && @presence_thread.alive?
+      # A wait that timed out is the only one; see presence_loop.
+      return if @index_mutex.synchronize { @presence == :gone }
+      @presence_thread = Thread.new do
+        Thread.current[:blue_hydra_mgmt_presence] = self
+        presence_loop
+      end
+    end
+
+    # The presence watcher thread: the one place a controller drop is handled.
+    #
+    # It waits for an absence (the reader thread's Index Removed for this
+    # index, or a command's report), waits up to CONTROLLER_RETURN_TIMEOUT for
+    # the controller to answer again, restores it, and releases the commands
+    # await_controller is holding. That happens whether or not a command is
+    # waiting: a controller that comes back on its own powers itself off 2 s
+    # after setup and, on a dual-mode part, has LE disabled, and with no
+    # command in flight nothing else would notice before the next cycle's
+    # Start Discovery was refused.
+    #
+    # It cannot be the reader thread: its probes and restore are ordinary
+    # commands, and the reader is what delivers their replies.
+    #
+    # A wait that times out goes to on_controller_gone and ends the thread,
+    # leaving the state :gone. Only StandardError is rescued, so an exit from
+    # that callback ends the process. A failure while absent resumes the same
+    # absence rather than dropping it, since held commands are waiting on it.
+    def presence_loop
+      while @running
+        begin
+          absence = resume_absence || next_absence
+          break unless absence
+          break unless handle_absence(*absence)
+        rescue => e
+          BlueHydra.logger.error("mgmt presence watcher: #{e.class}: #{e.message}")
+          sleep READER_POLL
+        end
+      end
+    end
+
+    def resume_absence
+      @index_mutex.synchronize { @presence == :absent ? [@absent_since, false] : nil }
+    end
+
+    # Block until there is an absence to handle, mark the controller absent
+    # and return [when the absence began, whether the kernel announced it with
+    # Index Removed]; nil once the Mgmt is closed.
+    #
+    # Removals are counted rather than read from @index_removed_at, so an
+    # Index Removed and Index Added that both arrive before this wakes still
+    # mean a new kernel device that needs restoring. A report from a command
+    # sent before the last restore describes the old device, which that
+    # restore already covered, so it is dropped.
+    def next_absence
+      @index_mutex.synchronize do
+        loop do
+          return nil unless @running
+          reported = nil
+          dropped  = false
+          until @absence_reports.empty?
+            generation, at = @absence_reports.pop(true)
+            if generation == @controller_generation
+              reported ||= at
+            else
+              dropped = true
+            end
+          end
+          removed = @index_removed_count != @handled_removal_count
+          if removed || reported
+            @handled_removal_count  = @index_removed_count
+            removed_at              = removed ? @index_removed_at : nil
+            @absent_since           = [removed_at, reported].compact.min || monotonic_now
+            @presence               = :absent
+            @controller_drop_count += 1
+            @index_cv.broadcast
+            return [@absent_since, !removed_at.nil?]
+          end
+          @index_cv.broadcast if dropped
+          @index_cv.wait(@index_mutex, READER_POLL)
+        end
+      end
+    end
+
+    # Wait for the controller, restore it and release held commands. Returns
+    # true when it was restored, false when the wait timed out or the Mgmt
+    # was closed.
+    def handle_absence(since, announced)
+      return false unless wait_for_controller_return(since, announced)
       restore_controller_after_return
-    ensure
-      @recovering_absent_controller = false
-      @recovering = false
+      @index_mutex.synchronize do
+        @controller_generation += 1
+        @presence = :present
+        @index_cv.broadcast
+      end
+      true
+    rescue ControllerAbsentError => e
+      controller_gone(e)
+      false
     end
 
     # Block until the controller at this index answers again, or raise
-    # ControllerAbsentError once CONTROLLER_RETURN_TIMEOUT has passed. Returns
-    # the seconds the controller was absent.
+    # ControllerAbsentError once CONTROLLER_RETURN_TIMEOUT has passed since
+    # +started+. Returns the seconds the controller was absent, or nil when
+    # the Mgmt was closed while waiting.
     #
-    # The deadline counts from the kernel's Index Removed for this index when
-    # the reader thread recorded one, otherwise from now, when a command first
-    # found the controller absent. A removal seen more than
-    # CONTROLLER_RETURN_TIMEOUT ago therefore ends after one confirming read.
+    # A removal announced more than CONTROLLER_RETURN_TIMEOUT ago therefore
+    # ends after one confirming read.
     #
     # The Index Added count is read before the confirming read, so an Index
     # Added that lands while that read is in flight still ends the next wait.
     # The read is needed because an Index Added sent before the wait began is
     # gone.
-    def wait_for_controller_return
+    def wait_for_controller_return(started, announced)
       entered  = monotonic_now
-      removed  = @index_mutex.synchronize { @index_removed_at }
-      started  = removed || entered
       deadline = started + CONTROLLER_RETURN_TIMEOUT
-      if removed
+      if announced
         BlueHydra.logger.warn(
           format("mgmt: %s is absent (removed %.1fs ago), waiting up to %ds more for it to come back",
-                 device, entered - removed, [deadline - entered, 0].max.round)
+                 device, entered - started, [deadline - entered, 0].max.round)
         )
       else
         BlueHydra.logger.warn("mgmt: #{device} is absent, waiting up to #{CONTROLLER_RETURN_TIMEOUT}s for it to come back")
       end
       loop do
+        return nil unless @running
         seen    = @index_mutex.synchronize { @index_added_count }
         present = controller_present?
         now     = monotonic_now
@@ -848,26 +1048,46 @@ module BlueHydra
           return waited
         end
         remaining = deadline - now
-        if remaining <= 0
-          @controller_return_timed_out_at = started
-          raise ControllerAbsentError.new(now - started)
-        end
+        raise ControllerAbsentError.new(now - started) if remaining <= 0
         wait_for_index_added(seen, remaining)
       end
     end
 
     # Wait up to +remaining+ seconds for the Index Added count to move past
-    # +seen+. Returns at once if it already has.
+    # +seen+, or for the Mgmt to close. Returns at once if it already has.
     def wait_for_index_added(seen, remaining)
       @index_mutex.synchronize do
-        @index_cv.wait(@index_mutex, remaining) if @index_added_count == seen
+        @index_cv.wait(@index_mutex, remaining) if @index_added_count == seen && @running
       end
     end
 
     # Does the controller answer at this index? Sent directly rather than
-    # through exec_command, which would treat INVALID_INDEX as not-ready.
+    # through exec_command, which would treat INVALID_INDEX as not-ready. A
+    # read that fails some other way counts as no answer; the next Index Added
+    # or the deadline ends the wait.
     def controller_present?
       status_of(send_and_wait(CMD_READ_CONTROLLER_INFO, "")) != STATUS_INVALID_INDEX
+    rescue => e
+      BlueHydra.logger.debug("mgmt: presence read on #{device} failed: #{e.class}: #{e.message}")
+      false
+    end
+
+    # The wait timed out: hand the error to on_controller_gone, then release
+    # held commands, which raise the same error.
+    def controller_gone(error)
+      callback = @on_controller_gone
+      if callback
+        callback.call(error)
+      else
+        BlueHydra.logger.error("mgmt: #{device} did not come back (#{error.message})")
+      end
+    rescue => e
+      BlueHydra.logger.error("mgmt: on_controller_gone callback raised #{e.class}: #{e.message}")
+    ensure
+      @index_mutex.synchronize do
+        @presence = :gone
+        @index_cv.broadcast
+      end
     end
 
     def monotonic_now
@@ -877,10 +1097,9 @@ module BlueHydra
     # A controller that comes back is a new kernel device. It powers itself
     # off 2 s after setup unless Set Powered arrives, a dual-mode one starts
     # with LE disabled, and every Link went with the old device, which no
-    # Device Disconnected is relied on to report. ensure_transports_enabled and
-    # configure_no_pairing are best effort and rescue their own errors. The
-    # ControllerAbsentError they let through cannot come from here: while
-    # recovering, exec_command hands a not-ready answer back unretried.
+    # Device Disconnected is relied on to report. Best effort like the two
+    # setup calls it ends with: whatever fails is logged, and the controller
+    # is released to the held commands anyway, which see their own statuses.
     def restore_controller_after_return
       @link_mutex.synchronize { @link_up.clear }
       status = set_powered(true)
@@ -891,6 +1110,8 @@ module BlueHydra
       end
       ensure_transports_enabled
       configure_no_pairing
+    rescue => e
+      BlueHydra.logger.error("mgmt: restoring #{device} after it came back failed: #{e.class}: #{e.message}")
     end
 
     # Ensure the socket/reader are up, send the command, and block until the
@@ -962,6 +1183,7 @@ module BlueHydra
           @running       = true
           @reader_thread = Thread.new { reader_loop }
         end
+        start_presence_watcher if @wait_for_controller
       end
     end
 
@@ -1094,8 +1316,8 @@ module BlueHydra
 
     # React to unsolicited kernel events: keep discovery alive (unless
     # suppressed), forward connection lifecycle events to the discovery
-    # thread via @connection_events, count Index Added and record the time of
-    # Index Removed for +index+, the packet header's controller index. This
+    # thread via @connection_events, record Index Added and Index Removed for
+    # +index+, the packet header's controller index. This
     # must never raise (it runs on the reader thread) and must not touch the
     # runner's auto-connect state.
     def dispatch_event(event, params, index = nil)
@@ -1171,7 +1393,7 @@ module BlueHydra
     end
 
     # Count an Index Added for this controller, clear the Index Removed time
-    # and wake wait_for_controller_return. Runs on the reader thread: the mutex
+    # and wake the presence watcher. Runs on the reader thread: the mutex
     # guards the stores only.
     def record_index_added(index)
       return unless index == @index
@@ -1183,20 +1405,28 @@ module BlueHydra
       end
     end
 
-    # Record when the kernel removed this controller, for
-    # wait_for_controller_return to count from. The first removal since the
-    # last Index Added is kept. Runs on the reader thread: the mutex guards
-    # the store only.
+    # Count a removal of this controller for the presence watcher, keeping the
+    # time of the first since the last Index Added for its wait to count from.
+    # Runs on the reader thread: the mutexes guard the stores only.
+    #
+    # Every Link went with the controller, and no Device Disconnected is
+    # relied on to report them. Discovery went too: the kernel's close sends
+    # Discovering=0 before Index Removed (hci_dev_close_sync ->
+    # hci_discovery_set_state in net/bluetooth/hci_sync.c), except when the
+    # close finds the device already down, so it is recorded here as well.
+    # Without that the watchdog would take discovery for running and not
+    # re-arm it after the restore.
     def record_index_removed(index)
       return unless index == @index
       BlueHydra.logger.debug("mgmt: #{device} index removed")
       now = monotonic_now
-      @index_mutex.synchronize { @index_removed_at ||= now }
-    end
-
-    # Has the kernel removed this controller with no Index Added since?
-    def controller_removed?
-      @index_mutex.synchronize { !@index_removed_at.nil? }
+      @link_mutex.synchronize { @link_up.clear }
+      record_discovering_transition(false) if @discovering
+      @index_mutex.synchronize do
+        @index_removed_count += 1
+        @index_removed_at ||= now
+        @index_cv.broadcast
+      end
     end
 
     # Map a connection-lifecycle event code to its symbol.
@@ -1385,15 +1615,15 @@ module BlueHydra
     # Asked BEFORE the callers log or count anything, so the debug line and the
     # watchdog tally describe re-arms that were actually attempted.
     #
-    # No re-arm while the controller is gone: every one sent to an absent
-    # controller is answered INVALID_INDEX (about 30 a minute from the
-    # watchdog alone), and one that lands after the controller is back but
-    # before LE is enabled again is answered REJECTED.
+    # No re-arm from the moment the controller goes until its restore has
+    # run: every one sent to an absent controller is answered INVALID_INDEX
+    # (about 30 a minute from the watchdog alone), and one that lands after
+    # the controller is back but before LE is enabled again is answered
+    # REJECTED. After the restore the watchdog puts discovery back.
     def rearm_discovery?
       return false if @stopping               # shutting down; leave the radio alone
       return false if @discovery_suppressed   # a deliberate connect window
-      return false if @recovering_absent_controller # waiting for, or restoring, an absent controller
-      return false if controller_removed?     # Index Removed seen, no Index Added since
+      return false unless controller_ready?   # absent, or not yet restored
       true
     end
 

@@ -178,6 +178,21 @@ An example for a script wrapping blue_hydra and creating a csv output after run 
 https://github.com/pwnieexpress/pwn_pad_sources/blob/develop/scripts/blue_hydra.sh
 This script will simply take a timestamp before blue_hydra starts, and then again after it exits, then grab a few interesting values from the db and output in csv format.
 
+## Testing on hardware
+
+`tools/controller-drop` takes a USB Bluetooth controller off the bus and brings
+it back, to check that blue_hydra waits for it and restores it. Run it as root
+while blue_hydra runs with `log_level: debug`:
+
+```
+sudo tools/controller-drop hci0 rebind           # driver unbind/bind, like a controller reset
+sudo tools/controller-drop -d 5 hci0 reenumerate # USB re-enumeration, like a replug
+sudo tools/controller-drop -d 70 hci0 rebind     # longer than the 60 s wait: one FATAL
+```
+
+The `Controller:` line on the debug CUI shows drops and restores; they match
+once the controller is back.
+
 ## Troubleshooting
 
 ### `Parser thread "\xC3" on US-ASCII` 

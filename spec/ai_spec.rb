@@ -1097,6 +1097,7 @@ describe "BlueHydra::Runner helpers" do
     runner.le_info_scan_queue = Queue.new
     fake_mgmt = double("mgmt")
     allow(fake_mgmt).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
+    allow(fake_mgmt).to receive(:controller_generation).and_return(0)
     runner.mgmt = fake_mgmt
 
     runner.le_info_scan_queue.push({ command: :leinfo, address: "AA:BB:CC:DD:EE:50", le_address_type: "Public" })
@@ -1114,6 +1115,7 @@ describe "BlueHydra::Runner helpers" do
     runner.le_direct_pending = {}
     fake_mgmt = double("mgmt")
     allow(fake_mgmt).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
+    allow(fake_mgmt).to receive(:controller_generation).and_return(0)
     runner.mgmt = fake_mgmt
 
     # CA: is a random STATIC address (top two bits of the first octet set), which
@@ -1131,6 +1133,7 @@ describe "BlueHydra::Runner helpers" do
     let(:fake_mgmt) do
       m = double("mgmt")
       allow(m).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
+      allow(m).to receive(:controller_generation).and_return(0)
       # the phase reads the real off-time for its deadline and puts discovery back
       # on when it exits
       allow(m).to receive(:discovery_off_for).and_return(0.0)
@@ -1449,6 +1452,7 @@ describe "BlueHydra::Runner helpers" do
     runner.le_pending = {}
     fake_mgmt = double("mgmt")
     allow(fake_mgmt).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
+    allow(fake_mgmt).to receive(:controller_generation).and_return(0)
     allow(fake_mgmt).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     runner.mgmt = fake_mgmt
     # fill all 32 slots with fresh (non-expired) entries
@@ -1482,6 +1486,7 @@ describe "BlueHydra::Runner helpers" do
     m = double("mgmt")
     allow(m).to receive(:connection_events).and_return(events)
     allow(m).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
+    allow(m).to receive(:controller_generation).and_return(0)
     allow(m).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(m).to receive(:stop_discovery).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     # connect_phase now puts discovery back on when it exits, and reads the real
