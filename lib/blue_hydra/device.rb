@@ -940,10 +940,13 @@ class BlueHydra::Device
   # == Parameters
   #   new_features ::
   #     new features
+  # Each Read Remote Supported Features and each Extended Features page is its
+  # own chunk, so the union is sorted: otherwise its order is whichever page
+  # arrived last.
   def classic_features=(new_features)
-    new = new_features.map{|x| x.split(", ").reject{|x| x =~ /^0x/}}.flatten.sort.uniq
+    new = new_features.map{|x| x.split(", ").reject{|x| x =~ /^0x/}}.flatten
     current = JSON.parse(self.classic_features || '[]')
-    self[:classic_features] = JSON.generate((new + current).uniq)
+    self[:classic_features] = JSON.generate((new + current).uniq.sort)
   end
 
   # set the :le_features attribute by merging with previously seen values
@@ -952,9 +955,9 @@ class BlueHydra::Device
   #   new_features ::
   #     new features
   def le_features=(new_features)
-    new = new_features.map{|x| x.split(", ").reject{|x| x =~ /^0x/}}.flatten.sort.uniq
+    new = new_features.map{|x| x.split(", ").reject{|x| x =~ /^0x/}}.flatten
     current = JSON.parse(self.le_features || '[]')
-    self[:le_features] = JSON.generate((new + current).uniq)
+    self[:le_features] = JSON.generate((new + current).uniq.sort)
   end
 
   # set the :le_flags attribute by merging with previously seen values

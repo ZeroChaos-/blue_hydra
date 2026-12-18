@@ -27,4 +27,4 @@ fi
 rm -f "$warn_out"
 
 echo "== rspec"
-exec bundle exec rspec --exclude-pattern 'spec/runner_spec.rb'
+exec bundle exec rspec

@@ -212,6 +212,25 @@ describe BlueHydra::CliUserInterface do
       end
     end
 
+    describe "the Chunker line" do
+      it "renders handle-mapped and handle-unmapped after truncation-detected" do
+        3.times { tracker.increment_handle_mapped_count }
+        tracker.increment_handle_unmapped_count
+        runner = CuiCountersFakeRunner.new
+
+        lines = with_log_level("debug") { render_lines(runner) }
+
+        expect(lines.grep(/\AChunker: /)).to eq([
+          "Chunker: multi-address-line: #{tracker.multi_address_chunk_count}, " \
+          "multiple-unique-address: #{tracker.multi_unique_address_chunk_count}, " \
+          "zero-address: #{tracker.zero_address_chunk_count}, " \
+          "truncation-detected: #{tracker.truncation_detected_count}, " \
+          "handle-mapped: #{tracker.handle_mapped_count}, " \
+          "handle-unmapped: #{tracker.handle_unmapped_count}"
+        ])
+      end
+    end
+
     describe "at log_level info" do
       it "renders neither the Direct LE line nor the GATT line" do
         runner = CuiCountersFakeRunner.new

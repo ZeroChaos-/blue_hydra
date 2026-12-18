@@ -482,7 +482,9 @@ HELP
           pbuff << "Chunker: multi-address-line: #{BlueHydra::CliUserInterfaceTracker.multi_address_chunk_count}, " \
                    "multiple-unique-address: #{BlueHydra::CliUserInterfaceTracker.multi_unique_address_chunk_count}, " \
                    "zero-address: #{BlueHydra::CliUserInterfaceTracker.zero_address_chunk_count}, " \
-                   "truncation-detected: #{BlueHydra::CliUserInterfaceTracker.truncation_detected_count}\n"
+                   "truncation-detected: #{BlueHydra::CliUserInterfaceTracker.truncation_detected_count}, " \
+                   "handle-mapped: #{BlueHydra::CliUserInterfaceTracker.handle_mapped_count}, " \
+                   "handle-unmapped: #{BlueHydra::CliUserInterfaceTracker.handle_unmapped_count}\n"
           lines += 1
           # Every add should end up in exactly one of connected / failed /
           # timeout / lost, so added == connected + failed + timeout + lost is

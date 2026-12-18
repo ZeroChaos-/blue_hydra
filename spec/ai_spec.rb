@@ -212,6 +212,26 @@ describe BlueHydra::Device do
     expect(JSON.parse(d.le_features)).to include("LE Encryption")
   end
 
+  # spec/fixtures/btmon.stdout reads page 0, then extended page 1, from one
+  # device; each is its own chunk and so its own setter call
+  it "keeps merged classic_features and le_features sorted whatever order the pages arrive in" do
+    page0 = ["0xbf, 3 slot packets, 5 slot packets, Encryption"]
+    page1 = ["0x07, Secure Simple Pairing (Host Support), LE Supported (Host)"]
+    expected = ["3 slot packets", "5 slot packets", "Encryption", "LE Supported (Host)",
+                "Secure Simple Pairing (Host Support)"]
+
+    [[page0, page1], [page1, page0], [page0, page1, page0]].each do |order|
+      d = BlueHydra::Device.new
+      order.each { |page| d.classic_features = page }
+      expect(JSON.parse(d.classic_features)).to eq(expected), "order #{order.inspect}"
+    end
+
+    d = BlueHydra::Device.new
+    d.le_features = ["0x01, LE Encryption"]
+    d.le_features = ["0x40, Channel selection algorithm #2, LE Encryption"]
+    expect(JSON.parse(d.le_features)).to eq(["Channel selection algorithm #2", "LE Encryption"])
+  end
+
   it "merges le_flags uniquely" do
     d = BlueHydra::Device.new
     d.le_flags = ["0x06, LE General Discoverable Mode, BR/EDR Not Supported"]

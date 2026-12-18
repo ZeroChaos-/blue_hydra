@@ -21,10 +21,18 @@ module BlueHydra
     # truncation_detected_count: btmon output lines detected as truncated/wrapped
     #   because btmon's column width is too small (which silently breaks
     #   parsing). Written by the btmon thread rather than the chunker thread.
+    # handle_mapped_count: chunk starts that carried a bare "Handle: N" and no
+    #   address, attributed from the chunker's handle map (older btmon).
+    # handle_unmapped_count: the same with no mapping for the handle, left to be
+    #   discarded as zero-address. Near 0 on current btmon, which resolves the
+    #   handle itself; it prints a bare handle only for a connection that was
+    #   up before btmon started.
     @multi_address_chunk_count        = 0
     @zero_address_chunk_count         = 0
     @multi_unique_address_chunk_count = 0
     @truncation_detected_count        = 0
+    @handle_mapped_count              = 0
+    @handle_unmapped_count            = 0
 
     # Auto-connect health counters (written only by the discovery thread, single
     # writer, so plain increments are safe). Surfaced on the debug CUI line so a
@@ -81,6 +89,8 @@ module BlueHydra
                     :zero_address_chunk_count,
                     :multi_unique_address_chunk_count,
                     :truncation_detected_count,
+                    :handle_mapped_count,
+                    :handle_unmapped_count,
                     :auto_connect_added_count,
                     :auto_connect_connected_count,
                     :auto_connect_failed_count,
@@ -112,6 +122,14 @@ module BlueHydra
 
     def self.increment_truncation_detected_count
       @truncation_detected_count += 1
+    end
+
+    def self.increment_handle_mapped_count
+      @handle_mapped_count += 1
+    end
+
+    def self.increment_handle_unmapped_count
+      @handle_unmapped_count += 1
     end
 
     def self.increment_auto_connect_added_count

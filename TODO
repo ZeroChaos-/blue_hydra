@@ -129,17 +129,32 @@ Open items
   RPA is counted as a separate device (-> multi-unique -> discarded) and a real
   Direct address is dropped. Decide, per field, whether it identifies the same
   device (ignore for grouping) or a different one, and whether to record it.
-  Needs a capture with non-zero RPA / directed adv to design against.
-- (b) Handle map. Some events carry only "Handle: N" (older btmon, or events
-  with no inline Address). Address-bearing events are chunk starts on the
-  assumption the new format puts "Handle: N Address: MAC" on the line; where an
-  event has a handle but NO inline address it becomes a zero-address chunk and
-  is dropped. Maintain a handle -> address map (populated from Connect Complete /
-  (Enhanced) LE Connection Complete, cleared on Disconnect Complete) so
-  handle-only events attribute to the right device. Note: BlueHydra::HciCommand
-  already parses the handle out of LE Connection Complete; that parse could feed
-  a shared map (also useful for item 4 and item 12).
-- Both are correctness/robustness items, most impactful under concurrent
+  Needs a capture with non-zero RPA / directed adv to design against. The
+  planned source is the btvirt RPA peer of item 22's vhci tier; item 22 found
+  btvirt cannot yet connect to RPA peers, so the connection-side fields (LE
+  Enhanced Connection Complete's resolvable private addresses) may need that
+  fixed or a programmable peer.
+- (b) DONE: handle map. btmon prints a bare "Handle: N" for a connection it has
+  no record of: every handle-carrying event in older releases, and in BlueZ
+  5.88 a link that predates btmon. As chunk starts those were zero-address
+  chunks and dropped, LMP version and features with them. The Chunker now keeps
+  a handle -> address map on its own thread: filled from Connect Complete and
+  LE (Enhanced) Connection Complete, refreshed from any inline
+  "Handle: N (...) Address: X" line, cleared on Disconnect Complete after that
+  event is attributed, each only on Status Success (as btmon's own
+  assign_handle / release_handle). A chunk start with a bare handle and no
+  address has the line rewritten to "Handle: N Address: X"; non-starts are left
+  alone. Counters handle-mapped / handle-unmapped on the debug Chunker: line.
+  Replaying spec/fixtures/btmon.stdout (BlueZ 5.35): zero-address 28 -> 0,
+  handle-mapped 29, handle-unmapped 0; the GATT walk capture (btmon 5.85) reads
+  0 / 0. spec/runner_spec.rb passes and CI runs it. Device#classic_features= and
+  le_features= now store a sorted union, because each features page is its own
+  chunk and the stored order otherwise followed whichever page came last.
+  Not done: HciCommand still parses LE Connection Complete handles separately
+  (a shared map would cross threads; item 4 and item 12 may want one), and Sync
+  Connection Complete (0x2c), which btmon also maps, is neither a chunk start
+  nor a map source.
+- (a) is a correctness/robustness item, most impactful under concurrent
   multi-device processing. Validate on-device with the relevant captures.
 
 --------------------------------------------------------------------------------
@@ -789,13 +804,13 @@ Open items
 --------------------------------------------------------------------------------
 22. Run the full suite in CI against virtual HCI controllers
 --------------------------------------------------------------------------------
-- CI stubs btmon, excludes spec/runner_spec.rb and never opens a Bluetooth
-  socket, so Mgmt, HciCommand, L2Ping, LeConnect, GattWalker, the presence
-  watcher and the btmon -> DB pipeline only meet doubles.
+- CI stubs btmon and never opens a Bluetooth socket, so Mgmt, HciCommand,
+  L2Ping, LeConnect, GattWalker and the presence watcher only meet doubles.
+  The btmon -> DB pipeline meets only captures.
 - runner_spec needs no controller: the discovery thread is off under
-  BLUE_HYDRA=test. It fails because its 2015 fixture prints handle-only
-  events (`Handle: 256`, no address), which are now chunk starts and are
-  dropped as zero-address. That is item 3(b).
+  BLUE_HYDRA=test. It failed because its 2015 fixture prints handle-only
+  events (`Handle: 256`, no address), which were dropped as zero-address.
+  Item 3(b)'s handle map fixed that, and CI now runs it.
 - A spike (2026-11-19) ran bin/blue_hydra end to end against BlueZ 5.88 btvirt
   controllers. It booted a 7.3.5 kernel under QEMU/KVM with BlueZ's
   tools/test-runner, inside the CI image, passing only /dev/kvm.
@@ -824,7 +839,7 @@ Open items
     hci_vhci.
   - btvirt is not installed by Gentoo or Alpine.
 - Plan:
-  - fix the multi-controller bugs and implement 3(b);
+  - fix the multi-controller bugs (3(b) is done);
   - build BlueZ test tools from the latest release in each image;
   - add a vhci spec tier (tagged, real sockets) and an end-to-end run whose
     btmon capture becomes a replay fixture;

@@ -65,7 +65,7 @@ describe BlueHydra::Chunker do
     queue2 = Queue.new
 
     begin
-      handler = BlueHydra::BtmonHandler.new(command, queue1)
+      BlueHydra::BtmonHandler.new(command, queue1)
     rescue BtmonExitedError
       # will be raised in file mode
     end
@@ -76,7 +76,11 @@ describe BlueHydra::Chunker do
       chunker.chunk_it_up
     end
 
-    expect(chunker.starting_chunk?(queue2.pop.first)).to eq(true)
+    begin
+      expect(chunker.starting_chunk?(queue2.pop.first)).to eq(true)
+    ensure
+      t.kill
+    end
   end
 
   it "injects a last_seen timestamp parsed from the btmon header" do
@@ -467,6 +471,361 @@ describe BlueHydra::Chunker do
         expect(unique_counter - before_unique).to eq(0)
         expect(BlueHydra).not_to have_received(:send_event).with('blue_hydra', hash_including(key: 'blue_hydra_chunk_2_address'))
       end
+    end
+  end
+
+  # TODO item 3(b). btmon prints "Handle: N" with no address for a connection
+  # it has no record of: always before it tracked connections (the 2015
+  # spec/fixtures/btmon.stdout), and in BlueZ 5.88 for a link that predates
+  # btmon. Connect Complete and LE (Enhanced) Connection Complete print the
+  # handle bare and the address on its own line in every release.
+  describe "handle -> address map" do
+    let(:chunk_log) { double("chunk_logger", info: nil) }
+    let(:tracker)   { BlueHydra::CliUserInterfaceTracker }
+    let(:counters) do
+      %i[handle_mapped_count handle_unmapped_count zero_address_chunk_count
+         multi_address_chunk_count multi_unique_address_chunk_count]
+    end
+
+    before do
+      @orig_debug  = BlueHydra.config["chunker_debug"]
+      @orig_ignore = BlueHydra.config["ignore_mac"]
+      BlueHydra.config["chunker_debug"] = false
+      BlueHydra.config["ignore_mac"]    = []
+      allow(BlueHydra).to receive(:chunk_logger).and_return(chunk_log)
+      allow(BlueHydra).to receive(:send_event)
+      allow(BlueHydra.logger).to receive(:warn)
+    end
+
+    after do
+      BlueHydra.config["chunker_debug"] = @orig_debug
+      BlueHydra.config["ignore_mac"]    = @orig_ignore
+    end
+
+    # Runs the real Chunker over messages plus a trailing start, so every
+    # message given is flushed. Returns the chunks pushed and how far each
+    # counter moved.
+    def run_chunker(messages)
+      before = counters.to_h { |c| [c, tracker.send(c)] }
+      incoming = Queue.new
+      outgoing = Queue.new
+      messages.each { |m| incoming.push(m) }
+      incoming.push(["> HCI Event: Inquiry Result with RSSI (0x22) plen 1   #99999 2015-12-10 11:59:59.999999\r\n",
+                     "        Address: 02:00:00:00:00:99 (OUI 02-00-00)\r\n"])
+      incoming.close
+      BlueHydra::Chunker.new(incoming, outgoing).chunk_it_up
+      chunks = []
+      chunks << outgoing.pop until outgoing.empty?
+      [chunks, counters.to_h { |c| [c, tracker.send(c) - before[c]] }]
+    end
+
+    def header(code_and_name, seq)
+      name, code = code_and_name
+      "> HCI Event: #{name} (0x#{code}) plen 8   ##{seq} 2015-12-10 11:31:08.#{format('%06d', seq)}\r\n"
+    end
+
+    def le_header(subevent, code, seq)
+      [header(["LE Meta Event", "3e"], seq), "      #{subevent} (0x#{code})\r\n"]
+    end
+
+    def status(ok)
+      ok ? "        Status: Success (0x00)\r\n" : "        Status: Page Timeout (0x04)\r\n"
+    end
+
+    def connect_complete(handle, mac, seq: 1, ok: true)
+      [header(["Connect Complete", "03"], seq), status(ok),
+       "        Handle: #{handle}\r\n",
+       "        Address: #{mac} (OUI 02-00-00)\r\n",
+       "        Link type: ACL (0x01)\r\n",
+       "        Encryption: Disabled (0x00)\r\n"]
+    end
+
+    def le_connection_complete(handle, mac, seq: 1, ok: true)
+      le_header("LE Connection Complete", "01", seq) +
+        [status(ok),
+         "        Handle: #{handle}\r\n",
+         "        Role: Master (0x00)\r\n",
+         "        Peer address type: Public (0x00)\r\n",
+         "        Peer address: #{mac} (OUI 02-00-00)\r\n",
+         "        Connection interval: 18.75 msec (0x000f)\r\n"]
+    end
+
+    def le_enhanced_connection_complete(handle, mac, seq: 1, ok: true)
+      le_header("LE Enhanced Connection Complete", "0a", seq) +
+        [status(ok),
+         "        Handle: #{handle}\r\n",
+         "        Role: Central (0x00)\r\n",
+         "        Peer address type: Public (0x00)\r\n",
+         "        Peer address: #{mac} (OUI 02-00-00)\r\n",
+         "        Local resolvable private address: 00:00:00:00:00:00 (Non-Resolvable)\r\n",
+         "        Peer resolvable private address: 00:00:00:00:00:00 (Non-Resolvable)\r\n"]
+    end
+
+    def bare_version(handle, seq: 2)
+      [header(["Read Remote Version Complete", "0c"], seq), status(true),
+       "        Handle: #{handle}\r\n",
+       "        LMP version: Bluetooth 4.1 (0x07) - Subversion 16653 (0x410d)\r\n",
+       "        Manufacturer: Broadcom Corporation (15)\r\n"]
+    end
+
+    def bare_features(handle, seq: 2)
+      [header(["Read Remote Supported Features", "0b"], seq), status(true),
+       "        Handle: #{handle}\r\n",
+       "        Features: 0x07 0x00 0x00 0x00 0x00 0x00 0x00 0x00\r\n",
+       "          3 slot packets\r\n"]
+    end
+
+    def bare_max_slots(handle, seq: 2)
+      [header(["Max Slots Change", "1b"], seq), "        Handle: #{handle}\r\n", "        Max slots: 5\r\n"]
+    end
+
+    def bare_le_used_features(handle, seq: 2)
+      le_header("LE Read Remote Used Features", "04", seq) +
+        [status(true), "        Handle: #{handle}\r\n", "        Features: 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00\r\n",
+         "          LE Encryption\r\n"]
+    end
+
+    def bare_le_data_length_change(handle, seq: 2)
+      le_header("LE Data Length Change", "07", seq) +
+        ["        Handle: #{handle}\r\n", "        Max TX octets: 251\r\n"]
+    end
+
+    def bare_disconnect(handle, seq: 3, ok: true)
+      [header(["Disconnect Complete", "05"], seq),
+       ok ? "        Status: Success (0x00)\r\n" : "        Status: Command Disallowed (0x0c)\r\n",
+       "        Handle: #{handle}\r\n",
+       "        Reason: Connection Terminated By Local Host (0x16)\r\n"]
+    end
+
+    # BlueZ 5.88 print_handle_native for a connection btmon knows
+    def modern_version(handle, mac, seq: 2)
+      [header(["Read Remote Version Complete", "0c"], seq), status(true),
+       "        Handle: #{handle} (BR-ACL) Address: #{mac} (OUI 02-00-00)\r\n",
+       "        LMP version: Bluetooth 5.3 (0x0c) - Subversion 1 (0x0001)\r\n"]
+    end
+
+    def modern_le_connection_update(handle, mac, seq: 2)
+      le_header("LE Connection Update Complete", "03", seq) +
+        [status(true), "        Handle: #{handle} (LE-ACL) Address: #{mac} (OUI 02-00-00)\r\n",
+         "        Connection interval: 30.00 msec (0x0018)\r\n"]
+    end
+
+    def modern_disconnect(handle, mac, seq: 3)
+      [header(["Disconnect Complete", "05"], seq), status(true),
+       "        Handle: #{handle} (BR-ACL) Address: #{mac} (OUI 02-00-00)\r\n",
+       "        Reason: Remote User Terminated Connection (0x13)\r\n"]
+    end
+
+    def chunk_with_seq(chunks, seq)
+      chunks.find { |c| c.first.first.include?(" ##{seq} ") }
+    end
+
+    def addresses(chunk)
+      BlueHydra::Chunker.addresses(chunk.flatten).uniq
+    end
+
+    let(:dev_a) { "02:00:00:00:00:01" }
+    let(:dev_b) { "02:00:00:00:00:02" }
+
+    it "attributes an old-format handle-only Read Remote Version Complete after an old-format Connect Complete" do
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1), bare_version(256, seq: 2)])
+
+      version = chunk_with_seq(chunks, 2)
+      expect(version.size).to eq(1)
+      expect(version.first[2]).to eq("        Handle: 256 Address: #{dev_a}\r\n")
+      expect(addresses(version)).to eq([dev_a])
+      expect(delta).to eq(handle_mapped_count: 1, handle_unmapped_count: 0, zero_address_chunk_count: 0,
+                          multi_address_chunk_count: 0, multi_unique_address_chunk_count: 0)
+
+      parser = BlueHydra::Parser.new(version.dup)
+      parser.parse
+      expect(parser.attributes[:address]).to eq([dev_a])
+      expect(parser.attributes[:lmp_version]).to eq(["Bluetooth 4.1 (0x07) - Subversion 16653 (0x410d)"])
+      expect(parser.attributes[:classic_handle]).to eq(["256"])
+    end
+
+    it "maps from LE Connection Complete and LE Enhanced Connection Complete (Peer address, not the RPA fields)" do
+      chunks, delta = run_chunker([le_connection_complete(3585, dev_a, seq: 1),
+                                   le_enhanced_connection_complete(3586, dev_b, seq: 2),
+                                   bare_le_used_features(3585, seq: 3),
+                                   bare_le_data_length_change(3586, seq: 4)])
+
+      expect(addresses(chunk_with_seq(chunks, 3))).to eq([dev_a])
+      expect(addresses(chunk_with_seq(chunks, 4))).to eq([dev_b])
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count, :multi_address_chunk_count,
+                             :multi_unique_address_chunk_count)).to eq([2, 0, 0, 0])
+    end
+
+    it "does not map a connect that failed" do
+      chunks, delta = run_chunker([le_connection_complete(3585, dev_a, seq: 1, ok: false),
+                                   bare_version(3585, seq: 2)])
+
+      expect(chunk_with_seq(chunks, 2)).to be_nil
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count, :zero_address_chunk_count)).to eq([0, 1, 1])
+    end
+
+    it "leaves an unmapped handle-only event as it was, counted and dropped as zero-address" do
+      message = bare_version(256, seq: 2)
+      original = message.dup
+      chunks, delta = run_chunker([message])
+
+      expect(chunks.size).to eq(0)
+      expect(message.first(original.size)).to eq(original)
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count, :zero_address_chunk_count)).to eq([0, 1, 1])
+    end
+
+    it "refreshes the map from modern-format events that print the address beside the handle" do
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1),
+                                   modern_version(256, dev_b, seq: 2),
+                                   bare_features(256, seq: 3),
+                                   modern_le_connection_update(2048, dev_a, seq: 4),
+                                   bare_max_slots(2048, seq: 5)])
+
+      expect(addresses(chunk_with_seq(chunks, 3))).to eq([dev_b])
+      expect(addresses(chunk_with_seq(chunks, 5))).to eq([dev_a])
+      expect(chunk_with_seq(chunks, 2).first[2]).to eq("        Handle: 256 (BR-ACL) Address: #{dev_b} (OUI 02-00-00)\r\n")
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count, :multi_address_chunk_count)).to eq([2, 0, 0])
+    end
+
+    it "attributes the Disconnect Complete itself, then removes the mapping" do
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1),
+                                   bare_disconnect(256, seq: 2),
+                                   bare_version(256, seq: 3)])
+
+      expect(addresses(chunk_with_seq(chunks, 2))).to eq([dev_a])
+      expect(chunk_with_seq(chunks, 3)).to be_nil
+      expect(delta).to eq(handle_mapped_count: 1, handle_unmapped_count: 1, zero_address_chunk_count: 1,
+                          multi_address_chunk_count: 0, multi_unique_address_chunk_count: 0)
+    end
+
+    it "removes the mapping on a modern-format Disconnect Complete too" do
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1),
+                                   modern_disconnect(256, dev_a, seq: 2),
+                                   bare_version(256, seq: 3)])
+
+      expect(addresses(chunk_with_seq(chunks, 2))).to eq([dev_a])
+      expect(chunk_with_seq(chunks, 3)).to be_nil
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count)).to eq([0, 1])
+    end
+
+    it "keeps the mapping when the Disconnect Complete failed" do
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1),
+                                   bare_disconnect(256, seq: 2, ok: false),
+                                   bare_version(256, seq: 3)])
+
+      expect(addresses(chunk_with_seq(chunks, 3))).to eq([dev_a])
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count)).to eq([2, 0])
+    end
+
+    # the kernel hands a freed handle to the next connection
+    it "attributes a reused handle to the device that connected on it last" do
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1),
+                                   bare_version(256, seq: 2),
+                                   bare_disconnect(256, seq: 3),
+                                   connect_complete(256, dev_b, seq: 4),
+                                   bare_version(256, seq: 5)])
+
+      expect(addresses(chunk_with_seq(chunks, 2))).to eq([dev_a])
+      expect(addresses(chunk_with_seq(chunks, 3))).to eq([dev_a])
+      expect(addresses(chunk_with_seq(chunks, 5))).to eq([dev_b])
+      expect(delta).to eq(handle_mapped_count: 3, handle_unmapped_count: 0, zero_address_chunk_count: 0,
+                          multi_address_chunk_count: 0, multi_unique_address_chunk_count: 0)
+    end
+
+    it "overwrites on a new Connect Complete even without a Disconnect Complete in between" do
+      chunks, _delta = run_chunker([le_connection_complete(2048, dev_a, seq: 1),
+                                    le_connection_complete(2048, dev_b, seq: 2),
+                                    bare_le_used_features(2048, seq: 3)])
+
+      expect(addresses(chunk_with_seq(chunks, 3))).to eq([dev_b])
+    end
+
+    # A non-start merges into the open chunk; an address added to it would
+    # merge a second device there.
+    it "does not rewrite a handle-only message that is not a chunk start" do
+      encryption_change = [header(["Encryption Change", "08"], 2), status(true),
+                           "        Handle: 256\r\n", "        Encryption: Enabled with E0 (0x01)\r\n"]
+      chunks, delta = run_chunker([connect_complete(256, dev_a, seq: 1), encryption_change,
+                                   connect_complete(257, dev_b, seq: 3)])
+
+      expect(encryption_change[2]).to eq("        Handle: 256\r\n")
+      expect(chunk_with_seq(chunks, 1).size).to eq(2)
+      expect(delta.values_at(:handle_mapped_count, :handle_unmapped_count, :multi_address_chunk_count)).to eq([0, 0, 0])
+    end
+
+    # Feature: chunker-handle-map, Property 1: a bare-handle chunk start is
+    # attributed to the address that holds the handle at that moment
+    #
+    # For any interleaving of Connect Complete, LE Connection Complete and LE
+    # Enhanced Connection Complete (each succeeding or failing), modern events
+    # printing "Handle: N (...) Address: X", bare-handle events and
+    # Disconnect Completes (succeeding or failing) over three handles and four
+    # addresses, every bare-handle chunk start (Disconnect Complete included)
+    # reaches the parser as a one-message chunk carrying exactly the address
+    # that held its handle at that moment, or is discarded as zero-address when
+    # no address held it. A handle is held from a successful connect or a
+    # modern event until a successful Disconnect Complete or the next holder.
+    # handle-mapped and handle-unmapped count those two outcomes, and no chunk
+    # carries more than one address line.
+    #
+    # The input is the list of operations. A plain Array is not shrinkable in
+    # rantly, so a failing case is printed as generated.
+    it "Property 1: attributes every bare-handle start to its handle's holder at that moment, or leaves it unmapped" do
+      handles   = [1, 256, 3585]
+      addrs     = %w[02:00:00:00:00:01 02:00:00:00:00:02 02:00:00:00:00:03 02:00:00:00:00:04]
+      connects  = %i[connect_complete le_connection_complete le_enhanced_connection_complete]
+      bares     = %i[bare_version bare_features bare_max_slots bare_le_used_features bare_le_data_length_change]
+      moderns   = %i[modern_version modern_le_connection_update]
+
+      property_of {
+        array(range(1, 40)) {
+          [freq([3, :literal, :connect], [2, :literal, :modern], [5, :literal, :bare], [2, :literal, :disconnect]),
+           range(0, handles.size - 1), range(0, addrs.size - 1), freq([4, :literal, true], [1, :literal, false]),
+           range(0, 4)]
+        }
+      }.check(300) { |ops|
+        holder   = {}
+        expected = {}
+        messages = ops.each_with_index.map do |(op, h, a, ok, kind), i|
+          handle = handles[h]
+          seq    = i + 1
+          case op
+          when :connect
+            holder[handle] = addrs[a] if ok
+            send(connects[kind % connects.size], handle, addrs[a], seq: seq, ok: ok)
+          when :modern
+            holder[handle] = addrs[a]
+            send(moderns[kind % moderns.size], handle, addrs[a], seq: seq)
+          when :bare
+            expected[seq] = holder[handle]
+            send(bares[kind], handle, seq: seq)
+          when :disconnect
+            expected[seq] = holder[handle]
+            holder.delete(handle) if ok
+            bare_disconnect(handle, seq: seq, ok: ok)
+          end
+        end
+
+        chunks, delta = run_chunker(messages)
+        context = "in #{ops.inspect}"
+
+        expect(chunks.map(&:size).uniq - [1]).to eq([]), "a chunk held more than one message #{context}"
+        expected.each do |seq, address|
+          chunk = chunk_with_seq(chunks, seq)
+          if address
+            expect(chunk).not_to be_nil, "message #{seq} was dropped, expected #{address} #{context}"
+            expect(addresses(chunk)).to eq([address]), "message #{seq} #{context}"
+          else
+            expect(chunk).to be_nil, "message #{seq} was attributed, expected unmapped #{context}"
+          end
+        end
+        mapped = expected.values.compact.size
+        expect(delta).to eq({ handle_mapped_count: mapped,
+                              handle_unmapped_count: expected.size - mapped,
+                              zero_address_chunk_count: expected.size - mapped,
+                              multi_address_chunk_count: 0,
+                              multi_unique_address_chunk_count: 0 }), context
+      }
     end
   end
 end

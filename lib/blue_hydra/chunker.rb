@@ -81,10 +81,40 @@ module BlueHydra
     # resolvable/direct address handling.)
     NULL_ADDRESS = "00:00:00:00:00:00".freeze
 
+    # Handle -> address map. btmon prints "Handle: N" bare whenever it has no
+    # connection on record for N: always in older releases (the 2015 capture in
+    # spec/fixtures/btmon.stdout), and in current ones for a connection that
+    # predates btmon. Such an event carries no address, so as a chunk start it
+    # would be discarded as zero-address, LMP version or features included.
+    # BlueZ 5.88 monitor/packet.c keeps the same map itself: Connect Complete
+    # and LE (Enhanced) Connection Complete print the handle bare and the
+    # address on a separate line in every release, and assign_handle /
+    # release_handle act only on Status Success.
+    CONNECT_COMPLETE_CODE        = "03".freeze
+    DISCONNECT_COMPLETE_CODE     = "05".freeze
+    LE_CONNECT_COMPLETE_SUBEVENT = /\(0x(?:01|0a)\)/.freeze
+    MAC_PATTERN = "(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}".freeze
+    HANDLE_RE           = /^\s*Handle: (\d+)/.freeze
+    BARE_HANDLE_RE      = /^(\s*Handle: (\d+))\s*$/.freeze
+    INLINE_HANDLE_RE    = /^\s*Handle: (\d+)\b.*ddress: (#{MAC_PATTERN})/.freeze
+    CONNECT_ADDRESS_RE  = /^\s*(?:Address|Peer address): (#{MAC_PATTERN})/.freeze
+    STATUS_RE           = /^\s*Status: /.freeze
+    STATUS_SUCCESS_RE   = /^\s*Status: Success \(0x00\)/.freeze
+
     # initialize with incoming (from btmon) and outgoing (to parser) queues
     def initialize(incoming_q, outgoing_q)
       @incoming_q = incoming_q
       @outgoing_q = outgoing_q
+      # Written and read only on the chunker thread. One btmon stream is one
+      # controller, and the 12-bit handle space bounds the map even if a
+      # Disconnect Complete is never seen.
+      @handles    = {}
+    end
+
+    # non-placeholder, non-Direct addresses in a list of lines, one entry per
+    # address line
+    def self.addresses(lines)
+      lines.reject { |x| x =~ /Direct address/ }.join("").scan(ADDRESS_RE).flatten.reject { |a| a == NULL_ADDRESS }
     end
 
     # Worker method which takes in  batches of data from the incoming queue,
@@ -101,14 +131,16 @@ module BlueHydra
       while current_msg = @incoming_q.pop
 
         # test if the message indicates the start of a new message
-        #
+        starting = starting_chunk?(current_msg)
+        attribute_handle(current_msg, starting)
+
         # also bypass if our working set is empty as this indicates we are
         # receiving our first device of the run
-        if starting_chunk?(current_msg) && !working_set.empty?
+        if starting && !working_set.empty?
 
           # if we just got a new message shovel the working set into the
           # outgoing queue and reset it
-          address_lines = working_set.flatten.reject{|x| x =~ /Direct address/}.join("").scan(ADDRESS_RE).flatten.reject{|a| a == NULL_ADDRESS}
+          address_lines = Chunker.addresses(working_set.flatten)
           address_list  = address_lines.uniq
           address_count = address_list.count
 
@@ -186,6 +218,68 @@ module BlueHydra
         # add the current message to the working set
         working_set << current_msg
       end
+    end
+
+    # Rewrites a chunk start's bare "Handle: N" line to "Handle: N Address:
+    # MAC" from the map, so the address counting below and the parser's
+    # Handle branch see what current btmon prints for a known connection. Only
+    # starts are rewritten: a non-start merges into the open chunk, and an
+    # address added to it would merge a second device there. Then keeps the
+    # map in step with the message, the Disconnect Complete removal last so
+    # that event is attributed first.
+    def attribute_handle(msg, starting)
+      if starting && Chunker.addresses(msg).empty?
+        index = msg.index { |l| l.match?(BARE_HANDLE_RE) }
+        if index
+          bare = BARE_HANDLE_RE.match(msg[index])
+          if (address = @handles[bare[2].to_i])
+            msg[index] = "#{bare[1]} Address: #{address}#{msg[index][/\r?\n\z/]}"
+            BlueHydra::CliUserInterfaceTracker.increment_handle_mapped_count
+          else
+            BlueHydra::CliUserInterfaceTracker.increment_handle_unmapped_count
+          end
+        end
+      end
+
+      msg.each do |line|
+        inline = INLINE_HANDLE_RE.match(line)
+        @handles[inline[1].to_i] = inline[2] if inline && inline[2] != NULL_ADDRESS
+      end
+
+      case handle_event(msg)
+      when :connect
+        handle  = first_capture(msg, BARE_HANDLE_RE, 2)
+        address = first_capture(msg, CONNECT_ADDRESS_RE, 1)
+        @handles[handle.to_i] = address if handle && address && succeeded?(msg)
+      when :disconnect
+        handle = first_capture(msg, HANDLE_RE, 1)
+        @handles.delete(handle.to_i) if handle && succeeded?(msg)
+      end
+    end
+
+    def first_capture(msg, re, group)
+      msg.each do |line|
+        m = re.match(line)
+        return m[group] if m
+      end
+      nil
+    end
+
+    # :connect, :disconnect or nil for a message, from its event code
+    def handle_event(msg)
+      line = msg[0]
+      return nil unless line && line.start_with?("> HCI Event:")
+      code = (m = EVENT_CODE_RE.match(line)) && m[1]
+      case code
+      when CONNECT_COMPLETE_CODE    then :connect
+      when DISCONNECT_COMPLETE_CODE then :disconnect
+      when LE_META_EVENT_CODE       then :connect if msg[1] =~ LE_CONNECT_COMPLETE_SUBEVENT
+      end
+    end
+
+    def succeeded?(msg)
+      status = msg.find { |l| l.match?(STATUS_RE) }
+      !status.nil? && status.match?(STATUS_SUCCESS_RE)
     end
 
     # test if the message indicates the start of a new message

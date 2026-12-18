@@ -1,4 +1,5 @@
 require 'spec_helper'
+require_relative 'support/btmon_replay_harness'
 
 # Replays spec/fixtures/btmon_gatt_walk.log through the shipped BtmonHandler,
 # Chunker and Parser, twice: verbatim, and with every message whose first line
@@ -14,16 +15,6 @@ require 'spec_helper'
 # in 708 lines) are the ones recorded there under "Replay result" and "Line
 # prefixes".
 module GattReplayHarness
-  # btmon's own ANSI colour codes (the fixture carries them on 20 "Data status:
-  # Complete" lines). BtmonHandler#spawn strips a fixed list of them from each
-  # line before anything else looks at it; this matches the same codes.
-  COLOR_CODE_RE = /\e\[[0-9;]*m/
-
-  # BtmonHandler#spawn's new-message rule: a line whose first character is not
-  # whitespace starts a message. That covers the bare "> ", "< ", "@ " markers
-  # and the "toolname[pid]: " / "[pid]: " prefixed forms alike.
-  NEW_MESSAGE_RE = /^\S/
-
   # one replay: the messages the handler let through to raw_queue (pristine,
   # before the chunker and parser mutate their copies), the parser's attribute
   # hashes in chunk order, and how far each tracker counter moved
@@ -31,6 +22,8 @@ module GattReplayHarness
 end
 
 describe "GATT walk capture replay (BtmonHandler -> Chunker -> Parser)" do
+  include BtmonReplayHarness
+
   let(:fixture_path) { File.expand_path('../fixtures/btmon_gatt_walk.log', __FILE__) }
   let(:fixture_lines) { File.readlines(fixture_path) }
 
@@ -42,7 +35,9 @@ describe "GATT walk capture replay (BtmonHandler -> Chunker -> Parser)" do
     %i[truncation_detected_count
        multi_address_chunk_count
        multi_unique_address_chunk_count
-       zero_address_chunk_count]
+       zero_address_chunk_count
+       handle_mapped_count
+       handle_unmapped_count]
   end
 
   let(:chunk_log) { double("chunk_logger", info: nil) }
@@ -78,7 +73,7 @@ describe "GATT walk capture replay (BtmonHandler -> Chunker -> Parser)" do
 
   # group lines into messages the way the handler's read loop does
   def messages(lines)
-    lines.slice_before { |line| line =~ GattReplayHarness::NEW_MESSAGE_RE }.to_a
+    lines.slice_before { |line| line =~ BtmonReplayHarness::NEW_MESSAGE_RE }.to_a
   end
 
   # true when a message is one ACL_DATA_RE claims, prefix stripped first as
@@ -86,57 +81,6 @@ describe "GATT walk capture replay (BtmonHandler -> Chunker -> Parser)" do
   # threads carry an empty-tool-name "[672192]: " prefix)
   def acl_message?(message)
     !!(message.first.sub(BlueHydra::BtmonHandler::TOOL_PREFIX_RE, "") =~ BlueHydra::BtmonHandler::ACL_DATA_RE)
-  end
-
-  # Feed lines through the shipped handler as BtmonHandler#spawn's PTY read
-  # loop does: strip colour codes, run check_for_truncation on each header
-  # line, hand each completed message to enqueue, and enqueue the last one at
-  # end of input (spawn's Errno::EIO path). The handler is built with allocate
-  # so initialize never spawns a PTY, and the queue it pushes to is injected
-  # the way Runner hands it raw_queue. Returns the messages that got through.
-  def handler_replay(lines)
-    handler   = BlueHydra::BtmonHandler.allocate
-    raw_queue = Queue.new
-    handler.instance_variable_set(:@parse_queue, raw_queue)
-
-    buffer = []
-    lines.each do |line|
-      line = line.gsub(GattReplayHarness::COLOR_CODE_RE, "")
-      if line =~ GattReplayHarness::NEW_MESSAGE_RE
-        handler.check_for_truncation(line)
-        handler.enqueue(buffer) unless buffer.empty?
-        buffer = []
-      end
-      buffer << line
-    end
-    handler.enqueue(buffer) unless buffer.empty?
-
-    raw_queue.close
-    enqueued = []
-    enqueued << raw_queue.pop until raw_queue.empty?
-    enqueued
-  end
-
-  # the real Chunker over a closed queue, as spec/chunker_spec.rb drives it;
-  # chunk_it_up returns when the queue is drained
-  def chunk(raw_messages)
-    incoming = Queue.new
-    outgoing = Queue.new
-    raw_messages.each { |m| incoming.push(m) }
-    incoming.close
-    BlueHydra::Chunker.new(incoming, outgoing).chunk_it_up
-    chunks = []
-    chunks << outgoing.pop until outgoing.empty?
-    chunks
-  end
-
-  # the real Parser over each chunk, as Runner#start_parser_thread runs it
-  def parse(chunks)
-    chunks.map do |c|
-      parser = BlueHydra::Parser.new(c.dup)
-      parser.parse
-      parser.attributes
-    end
   end
 
   # The chunker appends a last_seen line to each message and the parser then
@@ -191,12 +135,15 @@ describe "GATT walk capture replay (BtmonHandler -> Chunker -> Parser)" do
     expect(verbatim.results.map { |r| (r[:address] || []).uniq.size }).to all(eq(1))
 
     # full-width capture, no address-bearing event missing from the start
-    # lists: the steering file's "should all read 0"
+    # lists: the steering file's "should all read 0". Its btmon (5.85) printed
+    # every handle with its address, so the handle map had nothing to attribute.
     expect(verbatim.counter_deltas).to eq(
       truncation_detected_count:        0,
       multi_address_chunk_count:        0,
       multi_unique_address_chunk_count: 0,
-      zero_address_chunk_count:         0
+      zero_address_chunk_count:         0,
+      handle_mapped_count:              0,
+      handle_unmapped_count:            0
     )
   end
 

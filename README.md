@@ -206,7 +206,7 @@ ubuntu-26.04 and alpine, all three by default) under `nice`. It prints PASS or
 FAIL per distro and exits non-zero if any failed, the same thing
 `.github/workflows/specs.yml` runs. The repository is copied into each image, so
 the checkout is untouched. Each run checks `ruby -wc` over `lib/` for warnings,
-then runs the spec suite except `spec/runner_spec.rb`, which needs a controller.
+then runs the whole spec suite; none of it needs a controller.
 The Dockerfiles are in `ci/docker/`.
 
 ## Troubleshooting

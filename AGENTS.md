@@ -145,6 +145,16 @@ second device into it. Symptoms: the `multi-address-line` and
 address-bearing event as a stand-in to exercise merging; it has been repointed
 three times as each became a start code, expect to move it again.
 
+btmon prints a bare `Handle: N` for a connection it has no record of: every
+handle-carrying event in older releases (`spec/fixtures/btmon.stdout`), and in
+current ones a link that was up before btmon started. The chunker keeps its own
+handle -> address map, filled from Connect Complete and LE (Enhanced) Connection
+Complete, refreshed from any `Handle: N (...) Address: X` line and cleared on
+Disconnect Complete after that event is attributed, each only on Status
+Success as btmon does. A chunk start with a bare handle and no address gets the
+line rewritten to `Handle: N Address: X` before counting, so the parser sees one
+format; a non-start is never rewritten, since an added address would merge it.
+
 `btmon` decodes connection payloads, and the decoded field names collide with
 device attributes (an L2CAP Information Response has a `Features:` block). ACL,
 SCO and ISO data is therefore dropped in the handler (`ACL_DATA_RE`, both the
@@ -170,7 +180,11 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   EMLINK) are kept apart on purpose. Collapsing them hid a socket bug for a whole
   device run. Give a new outcome its own bucket.
 - chunker: `multi-address-line`, `multiple-unique-address`, `zero-address`,
-  `truncation-detected` should all read 0.
+  `truncation-detected` should all read 0. `handle-mapped` counts bare-handle
+  chunk starts attributed from the handle map, `handle-unmapped` those with no
+  mapping, which are then dropped as `zero-address`. Both stay near 0 on current
+  btmon, which resolves handles itself; `handle-unmapped` climbs only for links
+  that were up before btmon started.
 - discovery re-arm: read `issued`, `rate-limited`, `watchdog`, `refused` together.
 - GATT: `attempted` = `in-flight` + the ten outcome counters (`complete`,
   `partial`, `protected`, `unchanged`, `refreshed`, `hash-retry`, `busy`,
@@ -189,15 +203,17 @@ several of the above were found that way.
 ## Running the specs
 
 `btmon` must resolve on `PATH` or requiring `runner.rb` exits. Put a stub on the
-path and exclude the one spec that needs hardware:
+path and run the whole suite:
 
 ```sh
 mkdir -p /tmp/fakebin && printf '#!/bin/sh\nexit 0\n' > /tmp/fakebin/btmon && chmod +x /tmp/fakebin/btmon
-PATH=/tmp/fakebin:$PATH bundle exec rspec --exclude-pattern 'spec/runner_spec.rb'
+PATH=/tmp/fakebin:$PATH bundle exec rspec
 ```
 
-- `spec/runner_spec.rb` asserts an LMP version that comes from a runtime HCI read
-  a headless host cannot produce; the non-runner suite is the green target.
+- No spec needs a controller. `spec/runner_spec.rb` replays
+  `spec/fixtures/btmon.stdout` through a real `Runner` (no discovery thread under
+  `BLUE_HYDRA=test`); its LMP version and features arrive on handle-only events
+  and reach the device through the chunker's handle map.
 - Requiring the library has side effects: it rewrites `blue_hydra.yml` and writes
   `blue_hydra.log` and `blue_hydra_chunk.log` in the repo root. `spec_helper` sets
   `ENV["BLUE_HYDRA"] = "test"` (pins those paths, in-memory DB) and runs with
@@ -226,8 +242,9 @@ large, and `btmon_gatt_walk.log`, a small cut with three concurrent GATT walks
 strongest verification short of hardware.
 
 - Replay through the shipped classes (`BtmonHandler.allocate` with an injected
-  queue, the real `Chunker` and `Parser`), never a reimplementation. Validate a
-  harness by checking it reproduces the counters the device reported.
+  queue, the real `Chunker` and `Parser`), never a reimplementation;
+  `spec/support/btmon_replay_harness.rb` does this. Validate a harness by
+  checking it reproduces the counters the device reported.
 - `btmon_chunk.log`-style fixtures are a different format and hang `chunker_spec`
   rather than fail; only `btmon.stdout` and `btmon_gatt_walk.log` are referenced
   by specs.
