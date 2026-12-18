@@ -1,4 +1,6 @@
 require 'spec_helper'
+require 'tmpdir'
+require 'fileutils'
 
 describe BlueHydra::Command do
   it 'executes a shell command and returns a hash of output' do
@@ -16,6 +18,62 @@ describe BlueHydra::Command do
 
   it 'reports a non-zero exit code' do
     expect(BlueHydra::Command.execute3("exit 3")[:exit_code]).to eq(3)
+  end
+
+  # A command with no shell metacharacters is exec'd directly, so a missing
+  # binary used to raise ENOENT out of here and crash the calling loop (a
+  # missing hcitool took the discovery loop down every cycle).
+  describe 'a command that cannot be run' do
+    let(:dir) { Dir.mktmpdir("bh-command-spec") }
+
+    after { FileUtils.remove_entry(dir) }
+
+    it 'reports a missing binary as exit 127, as a shell would, instead of raising' do
+      result = BlueHydra::Command.execute3("bh-no-such-command-#{Process.pid} --flag")
+      expect(result[:exit_code]).to eq(127)
+      expect(result[:stderr]).to match(/\Abh-no-such-command-\d+ --flag: No such file or directory/)
+      expect(BlueHydra::Command.not_run?(result)).to be(true)
+    end
+
+    it 'reports a file that is not executable as exit 126' do
+      path = File.join(dir, "not-executable")
+      File.write(path, "#!/bin/sh\nexit 0\n")
+      File.chmod(0o644, path)
+
+      result = BlueHydra::Command.execute3(path)
+      expect(result[:exit_code]).to eq(126)
+      expect(BlueHydra::Command.not_run?(result)).to be(true)
+    end
+
+    it 'does not treat a command that ran and failed as not run' do
+      expect(BlueHydra::Command.not_run?(BlueHydra::Command.execute3("exit 3"))).to be(false)
+    end
+  end
+
+  describe '.which' do
+    let(:dir) { Dir.mktmpdir("bh-which-spec") }
+
+    around do |example|
+      saved = ENV["PATH"]
+      ENV["PATH"] = "/nonexistent-bh-dir#{File::PATH_SEPARATOR}#{dir}"
+      example.run
+    ensure
+      ENV["PATH"] = saved
+      FileUtils.remove_entry(dir)
+    end
+
+    it 'finds an executable regular file on PATH' do
+      path = File.join(dir, "bh-tool")
+      File.write(path, "#!/bin/sh\n")
+      File.chmod(0o755, path)
+      expect(BlueHydra::Command.which("bh-tool")).to eq(path)
+    end
+
+    it 'is nil for a missing name, a file that is not executable, and a directory' do
+      File.write(File.join(dir, "bh-plain"), "")
+      Dir.mkdir(File.join(dir, "bh-dir"))
+      expect(%w[bh-missing bh-plain bh-dir].map { |name| BlueHydra::Command.which(name) }).to eq([nil, nil, nil])
+    end
   end
 
   it 'closes the command pipes rather than leaving them to the GC' do

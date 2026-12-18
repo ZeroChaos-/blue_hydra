@@ -63,6 +63,15 @@ module BlueHydra::Command
       output[:exit_code] = thread.value.exitstatus
 
       output
+    rescue Errno::ENOENT, Errno::EACCES => e
+      # popen3 runs a command with no shell metacharacters directly, so a
+      # missing or non-executable binary raises here instead of returning the
+      # shell's 127/126. Raising crashed whichever loop called us (hcitool
+      # info took the discovery loop down every cycle), so report it as the
+      # shell would and let the caller decide.
+      BlueHydra.logger.debug("Command: #{command} could not be run: #{e.message}")
+      { stderr: "#{command}: #{e.message}",
+        exit_code: e.is_a?(Errno::ENOENT) ? NOT_FOUND_EXIT : NOT_EXECUTABLE_EXIT }
     rescue Errno::ENOMEM, NoMemoryError
       BlueHydra.logger.fatal("System couldn't allocate enough memory to run an external command.")
       BlueHydra.send_event('blue_hydra',
@@ -141,5 +150,28 @@ module BlueHydra::Command
     end
   end
 
-  module_function :execute3, :terminate_child, :signal_child, :close_streams
+  # Exit codes execute3 reports when the command could not be run at all, the
+  # same ones a shell uses.
+  NOT_FOUND_EXIT      = 127
+  NOT_EXECUTABLE_EXIT = 126
+
+  # Did execute3 fail to run the command at all, as opposed to running it and
+  # getting a failure back?
+  def not_run?(result)
+    [NOT_FOUND_EXIT, NOT_EXECUTABLE_EXIT].include?(result[:exit_code])
+  end
+
+  # Full path of the first executable regular file called +name+ on PATH, or
+  # nil.
+  def which(name)
+    ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |dir|
+      next if dir.empty?
+      path = File.join(dir, name)
+      return path if File.file?(path) && File.executable?(path)
+    end
+    nil
+  end
+
+  module_function :execute3, :terminate_child, :signal_child, :close_streams,
+                  :not_run?, :which
 end

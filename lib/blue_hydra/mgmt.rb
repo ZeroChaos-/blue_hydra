@@ -1692,15 +1692,22 @@ module BlueHydra
     # output is treated as failure. Returns :failed, :controller_absent (the
     # device is not in `rfkill list`) or :recovered.
     #
+    # A script that could not be run at all (missing, not executable, or no
+    # /bin/sh) also prints nothing, so it is checked first: read as success it
+    # would retry the command as though the controller had been reset. A
+    # missing rfkill binary is the script's to report (exit 3 with output).
+    #
     # TODO: replace bin/rfkill-reset with a Ruby implementation that writes
     # rfkill_event block/unblock records to /dev/rfkill for the device's index,
-    # which would remove the dependency below. The shell-out needs /bin/sh, the
-    # rfkill binary and the script path to all exist in the runtime image; if
-    # any is missing execute3 raises Errno::ENOENT and the discovery loop
-    # crashes instead of recovering.
+    # which would remove the dependency on /bin/sh, the rfkill binary and the
+    # script being in the runtime image.
     def rfkill_reset_outcome
       command = "#{File.expand_path('../../../bin/rfkill-reset', __FILE__)} #{device}"
       result  = BlueHydra::Command.execute3(command, RFKILL_RESET_TIMEOUT)
+      if BlueHydra::Command.not_run?(result)
+        BlueHydra.logger.error("mgmt: rfkill recovery for #{device} could not run: #{result[:stderr]}")
+        return :failed
+      end
       output  = result[:stdout] # no output == success
       if output && !output.empty?
         BlueHydra.logger.error("mgmt: rfkill recovery for #{device} failed: #{output}")

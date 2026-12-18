@@ -566,6 +566,7 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         allow(BlueHydra::HciCommand).to receive(:new).and_return(instance_double(BlueHydra::HciCommand, start: nil))
         allow(BlueHydra::L2Ping).to receive(:new).and_return(instance_double(BlueHydra::L2Ping))
         allow(BlueHydra::LeConnect).to receive(:new).and_return(instance_double(BlueHydra::LeConnect))
+        allow(BlueHydra::Command).to receive(:which).with("hcitool").and_return("/usr/bin/hcitool")
         allow(runner).to receive(:sleep) { |seconds| @now += seconds }
         # exit would end the spec process; record it and end only the thread
         # that called it.
@@ -1017,6 +1018,14 @@ describe "BlueHydra::Mgmt rfkill-reset outcomes" do
 
   def rfkill_reset_returns(result)
     allow(BlueHydra::Command).to receive(:execute3).and_return(result)
+  end
+
+  # execute3 reports a script it could not run as the shell would, with no
+  # stdout, which this used to read as a completed reset.
+  it "reads a script that could not be run as a failed recovery, not as success" do
+    rfkill_reset_returns({ stderr: "bin/rfkill-reset hci0: No such file or directory", exit_code: 127 })
+    expect(mgmt.send(:rfkill_reset_outcome)).to eq(:failed)
+    expect(BlueHydra.logger).to have_received(:error).with(/rfkill recovery for hci0 could not run: .*No such file/)
   end
 
   it "reads exit 187 with no output as an absent controller" do

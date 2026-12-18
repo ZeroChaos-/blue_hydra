@@ -622,6 +622,7 @@ describe "BlueHydra::Runner GATT integration" do
         le_connect
       end
       allow(BlueHydra::GattScanner).to receive(:new).and_call_original
+      allow(BlueHydra::Command).to receive(:which).with("hcitool").and_return("/usr/bin/hcitool")
       # End the thread right after the collaborators are built: the first mgmt
       # command raises, the thread's outer rescue logs it and sends an event.
       allow(mgmt).to receive(:ensure_transports_enabled).and_raise(RuntimeError, "harness: stop here")

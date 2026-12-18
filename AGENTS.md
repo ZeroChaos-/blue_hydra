@@ -253,6 +253,12 @@ strongest verification short of hardware.
   by construction: an absent controller that did not come back has already
   ended the process through `Mgmt#on_controller_gone`. Do not rescue it outside
   the discovery thread's outermost block.
+- A missing `hcitool` is fatal while info scans run it (`Runner#hcitool_missing_fatal`,
+  checked before the discovery thread starts; `--no-info` needs none) until
+  TODO item 4 replaces it. `Command.execute3` never raises for a binary that
+  cannot be run: it returns exit 127 or 126 as a shell would, and
+  `Command.not_run?` tells a caller so. A caller that reads "no output" as
+  success must check that first (`Mgmt#rfkill_reset_outcome` does).
 - Tests land with the code they cover, and a spec that pins a device-observed
   behaviour cites the observation.
 - Nothing that tracks one device is committed in specs, fixtures, `TODO` or

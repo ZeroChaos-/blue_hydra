@@ -1144,6 +1144,58 @@ module BlueHydra
       exit 1
     end
 
+    # One classic info scan: hcitool info against the queued address. Errors
+    # are captured, stdout is not (what matters reaches btmon). Tried once
+    # without a reset, and reset and retried only if the connection itself
+    # failed (stage B).
+    def run_classic_info_scan(command)
+      # stop scanning before the classic connection (stage C will revisit
+      # whether classic connects actually need this).
+      disable_scan_before_connect
+
+      info_errors = scan_with_reset_retry do
+        result = BlueHydra::Command.execute3("hcitool -i #{BlueHydra.config["bt_device"]} info #{command[:address]}",3)
+        # Present at start (start_discovery_thread checks), so removed or made
+        # unexecutable since.
+        hcitool_missing_fatal(result[:stderr]) if BlueHydra::Command.not_run?(result)
+        result[:stderr]
+      end
+
+      return unless info_errors
+      if info_errors.chomp =~ /connect: No route to host/i
+        # We could handle this as negative feedback if we want
+      elsif info_errors.chomp =~ /create connection: Input\/output error/i
+        # We failed to connect, not sure why, not sure we care
+      else
+        BlueHydra.logger.error("Error with info command... #{command.inspect}")
+        info_errors.split("\n").each do |ln|
+          BlueHydra.logger.error(ln)
+        end
+      end
+    end
+
+    # Classic info scans run hcitool, which BlueZ ships only among its
+    # deprecated tools, so a host can lack it. Without it this process cannot
+    # do the classic half of its job, so it is fatal for as long as info scans
+    # depend on hcitool (TODO item 4 replaces it). --no-info turns info scans
+    # off and needs no hcitool. Called on the main thread at start, or on the
+    # discovery thread if hcitool goes away mid-run; exit from either ends the
+    # process.
+    def hcitool_missing_fatal(detail)
+      message = "hcitool could not be found or run (#{detail}). Blue Hydra needs it for classic info " \
+                "scans: install BlueZ's deprecated tools (Gentoo net-wireless/bluez[deprecated], " \
+                "Alpine bluez-deprecated, Debian/Ubuntu bluez) or run with --no-info to disable info scans"
+      BlueHydra.logger.fatal(message)
+      puts message unless BlueHydra.daemon_mode
+      BlueHydra.send_event('blue_hydra',
+        {key: 'blue_hydra_hcitool_missing',
+        title: 'Blue Hydra Cannot Run hcitool',
+        message: message,
+        severity: 'FATAL'
+        })
+      exit 1
+    end
+
     # BlueHydra::Mgmt has already tried to recover and could not: an absent
     # controller did not come back, or rfkill failed on a present one. Either
     # way this process cannot do its job, so log fatal, notify and exit 1.
@@ -1299,6 +1351,13 @@ module BlueHydra
     # thread responsible for sending interesting commands to the hci device so
     # that interesting things show up in the btmon ouput
     def start_discovery_thread
+      # Checked here, on the thread that called start, so a host without
+      # hcitool stops before any discovery thread exists rather than crashing
+      # its loop on every cycle that has a classic device to scan.
+      if BlueHydra.info_scan && BlueHydra::Command.which("hcitool").nil?
+        hcitool_missing_fatal("not on PATH")
+      end
+
       BlueHydra.logger.info("Discovery thread starting")
       self.discovery_thread = Thread.new do
         begin
@@ -1415,31 +1474,7 @@ module BlueHydra
                   command = info_scan_queue.pop
                   case command[:command]
                   when :info # classic mode devices
-                    # stop scanning before the classic connection (stage C will
-                    # revisit whether classic connects actually need this).
-                    disable_scan_before_connect
-
-                    # run hcitool info against the specified address, capture
-                    # errors, no need to capture stdout because the interesting
-                    # stuff is gonna be in btmon anyway. Try once without a reset
-                    # and only reset+retry if the connection failed (stage B).
-                    info_errors = scan_with_reset_retry do
-                      BlueHydra::Command.execute3("hcitool -i #{BlueHydra.config["bt_device"]} info #{command[:address]}",3)[:stderr]
-                    end
-
-                    # handle and log error output as needed
-                    if info_errors
-                      if info_errors.chomp =~ /connect: No route to host/i
-                        # We could handle this as negative feedback if we want
-                      elsif info_errors.chomp =~ /create connection: Input\/output error/i
-                        # We failed to connect, not sure why, not sure we care
-                      else
-                        BlueHydra.logger.error("Error with info command... #{command.inspect}")
-                        info_errors.split("\n").each do |ln|
-                          BlueHydra.logger.error(ln)
-                        end
-                      end
-                    end
+                    run_classic_info_scan(command)
 
                   else
                     # LE info scans no longer come through this queue; they are

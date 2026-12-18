@@ -19,6 +19,12 @@ libsqlite3-dev
 
 If your chosen distro is still on bluez 4 please choose a more up to date distro.  Bluez 5 was released in 2012 and is required.
 
+Classic (BR/EDR) info scans still run `hcitool`, which BlueZ ships among its
+deprecated tools: Debian and Ubuntu include it in `bluez`, Alpine in
+`bluez-deprecated`, and Gentoo builds it with `net-wireless/bluez[deprecated]`.
+Blue Hydra exits at startup with a FATAL if `hcitool` is not on `PATH`, unless
+it is run with `--no-info`, which turns info scans off.
+
 BlueHydra now drives discovery, resets, and connections through the kernel
 Bluetooth management (mgmt) API and raw HCI/L2CAP sockets directly, so the
 dbus `test-discovery` helper and the external `l2ping` binary are no longer

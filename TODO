@@ -68,6 +68,16 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   called, Mgmt hands a not-ready status back unretried and the shutdown reset
   logs it like any other failed status, so a FATAL for an absent controller is
   no longer followed by an rfkill-reset run against it.
+- A missing hcitool no longer crashes the discovery loop (was item 23). Found
+  by the virtual-controller spike: execute3 raised ENOENT out of every classic
+  info scan, and the loop crashed and slept 20 s each cycle.
+  - It is now fatal while info scans run hcitool: one FATAL before the
+    discovery thread starts, or from the scan if hcitool goes away mid-run
+    (event blue_hydra_hcitool_missing). --no-info needs no hcitool.
+  - Command.execute3 returns exit 127 or 126 for a binary it cannot run
+    instead of raising, and rfkill_reset_outcome reads that as a failed
+    recovery rather than an empty-output success.
+  - The ubertooth checks already fall back cleanly.
 
 
 ================================================================================
@@ -153,6 +163,9 @@ Open items
   allowed when the link came up via an L2CAP socket; sequencing so reads finish
   before the link drops. Confirm on a classic device that completes
   name+version+features. If intractable, keep hcitool info as the fallback.
+- Until then a missing hcitool is fatal whenever info scans are on
+  (Runner#hcitool_missing_fatal); replacing it removes that dependency and the
+  FATAL with it.
 
 --------------------------------------------------------------------------------
 5. Remove/replace any remaining external bluez utilities (do it ourselves)
@@ -819,31 +832,3 @@ Open items
     host-vhci containers on arm64 runners (ubuntu-26.04, alpine);
   - list what BlueZ tools cannot emulate, as the case for a programmable
     peer.
---------------------------------------------------------------------------------
-23. A missing hcitool crashes the discovery loop (must fix)
---------------------------------------------------------------------------------
-- The classic info scan shells out to `hcitool -i hciN info ADDR` through
-  BlueHydra::Command.execute3. When hcitool is not installed, execute3 raises
-  Errno::ENOENT, and nothing between the info scan and the discovery loop's
-  generic `rescue => e` catches it.
-- Observed in the virtual-controller spike (item 22): "Discovery loop crashed:
-  No such file or directory - hcitool", a blue_hydra_discovery_loop_error
-  event, then a 20 s sleep before the loop starts over. The classic device is
-  re-queued by its next sighting, so this repeats for as long as classic
-  devices keep needing an info scan.
-- hcitool is deprecated in BlueZ. Gentoo builds it only with USE=deprecated,
-  Alpine ships it in a separate package, and newer distros may drop it, so
-  real installs can hit this.
-- Fix:
-  - check for hcitool once at startup and log it;
-  - treat a missing one as a logged, counted skip of the classic info scan
-    (its own counter on the debug line), never a loop crash;
-  - keep l2ping and the rest of the cycle running;
-  - spec it with execute3 raising ENOENT.
-- The same exposure exists for every other execute3 shell-out:
-  - bin/rfkill-reset (see the TODO in Mgmt#rfkill_reset_outcome);
-  - lsusb and the ubertooth tools at startup.
-
-  Check each, and give the ones on a loop path the same treatment.
-- The long-term fix is item 4: replace hcitool info with our own
-  implementation.
