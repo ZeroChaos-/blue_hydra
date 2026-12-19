@@ -36,15 +36,24 @@ module BlueHydra
       Errno::EHOSTDOWN, Errno::EHOSTUNREACH, Errno::ETIMEDOUT, Errno::ECONNABORTED
     ].freeze
 
-    def initialize(hci_index, connect_timeout: DEFAULT_CONNECT_TIMEOUT)
+    def initialize(hci_index, connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+                   local_address: BlueHydra::LOCAL_ADAPTER_ADDRESS)
       @index           = hci_index
       @connect_timeout = connect_timeout
+      @local_address   = local_address
     end
 
     # Probe a classic address. Returns :reachable, :unreachable, or :error.
+    #
+    # The socket is bound to bt_device's address first, as BlueZ's l2ping -i
+    # does. Unbound, l2cap_chan_connect takes hci_get_route's pick: the first
+    # up controller whose address is not the target, newest first, so on a
+    # host with a second adapter the page went out of that one (seen against
+    # emulated controllers, where it went out of a peer's).
     def reach?(address)
       sock = open_socket
-      attempt_connect(sock, sockaddr(address))
+      sock.bind(sockaddr(@local_address, 0))
+      attempt_connect(sock, sockaddr(address, SDP_PSM))
     rescue IOError, SystemCallError => e
       BlueHydra.logger.debug("l2ping probe error for #{address}: #{e.message}")
       :error
@@ -61,22 +70,25 @@ module BlueHydra
       :reachable
     rescue IO::WaitWritable
       return :unreachable unless wait_writable(sock)
-      finish_connect(sock, addr)
+      finish_connect(sock)
     rescue *REACHABLE_ERRORS
       :reachable
     rescue *UNREACHABLE_ERRORS
       :unreachable
     end
 
-    # Complete a non-blocking connect once the socket is writable. Re-issuing
-    # connect_nonblock reports the final result (EISCONN once connected).
-    def finish_connect(sock, addr)
-      sock.connect_nonblock(addr)
-      :reachable
-    rescue *REACHABLE_ERRORS
-      :reachable
-    rescue *UNREACHABLE_ERRORS
-      :unreachable
+    # The outcome of a non-blocking connect once the socket is writable. Read
+    # from SO_ERROR, never by connecting again: a peer that refuses the PSM
+    # gets its channel torn down, and a second connect on that answers EINVAL,
+    # which hid every refusal as :error.
+    def finish_connect(sock)
+      errno = sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_ERROR).int
+      return :reachable if errno.zero?
+      error = SystemCallError.new(nil, errno)
+      return :reachable   if REACHABLE_ERRORS.any?   { |klass| error.is_a?(klass) }
+      return :unreachable if UNREACHABLE_ERRORS.any? { |klass| error.is_a?(klass) }
+      BlueHydra.logger.debug("l2ping: unclassified connect errno #{errno} (#{error.class}: #{error.message})")
+      :error
     end
 
     # Wait (bounded by @connect_timeout) for the connect to complete. Returns
@@ -94,8 +106,8 @@ module BlueHydra
     # struct sockaddr_l2 { family; psm; bdaddr[6]; cid; bdaddr_type }.
     # Native packing is correct on the little-endian sensor (matches the
     # sockaddr_hci packing in BlueHydra::Mgmt).
-    def sockaddr(address)
-      [AF_BLUETOOTH, SDP_PSM, BlueHydra::Mgmt.pack_address(address), 0, ADDR_TYPE_BREDR]
+    def sockaddr(address, psm)
+      [AF_BLUETOOTH, psm, BlueHydra::Mgmt.pack_address(address), 0, ADDR_TYPE_BREDR]
         .pack("S!S!a6S!C")
     end
   end

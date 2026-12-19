@@ -848,25 +848,28 @@ Open items
   - list what BlueZ tools cannot emulate, as the case for a programmable
     peer.
 --------------------------------------------------------------------------------
-24. Pin L2Ping and LeConnect to bt_device on multi-adapter hosts
+24. Pin LeConnect to bt_device on multi-adapter hosts
 --------------------------------------------------------------------------------
-- Both connect unbound, so l2cap_chan_connect asks hci_get_route for any up
-  controller whose address is not the target. On a host with two adapters
-  (internal plus a dongle) a probe can go out through the wrong one.
-  GattWalker's bearer binds (CID 4, LE public) and is not affected.
-- Binding to LOCAL_ADAPTER_ADDRESS with PSM 0 before connect was tried and
-  broke both probes. The test ran in the item 22 VM (Linux 7.3.9, BlueZ 5.88
-  btvirt -C 5.2, three controllers):
-  - bound LeConnect (SOCK_RAW, LE public): Mgmt saw Device Connected and then
-    Disconnected, but the socket reported :unreachable;
-  - bound L2Ping (SOCK_SEQPACKET, BR/EDR): connect failed with EINVAL;
-  - the same unbound probes, same peers: :connected and :reachable.
-  - Reading l2cap_sock_bind/l2cap_sock_connect/l2cap_chan_connect did not
-    predict either failure. The PSM-0 bind takes the l2cap_add_psm path,
-    which reserves a dynamic PSM and, LE-side, sets LE_FLOWCTL mode.
+- LeConnect connects unbound, so l2cap_chan_connect takes hci_get_route's
+  pick: the first up controller whose address is not the target, newest first
+  (hci_dev_list is head-inserted). On a host with two adapters (internal plus
+  a dongle) a direct LE connect can go out of the wrong one. GattWalker's
+  bearer binds (CID 4, LE public) and L2Ping binds (PSM 0, BR/EDR), so both are
+  pinned.
+- L2Ping was fixed with item 22: against seven emulated controllers its
+  unbound page went out of a peer's controller (btmon), and bound with PSM 0
+  it went out of ours. The earlier finding that bound L2Ping fails with EINVAL
+  was an artifact: the peer refused the PSM and L2Ping's second connect on the
+  torn-down channel answered EINVAL. It now reads SO_ERROR instead.
+- Binding LeConnect to LOCAL_ADAPTER_ADDRESS (LE public, PSM 0) broke it in
+  the VM: Mgmt saw Device Connected and then Disconnected, but the socket
+  reported :unreachable, where the unbound socket gives :connected. Likely
+  cause, not yet confirmed: the PSM-0 bind takes the l2cap_add_psm path, which
+  reserves a dynamic PSM, and l2cap_sock_connect switches an LE-source channel
+  with a PSM set to L2CAP_MODE_LE_FLOWCTL, so link-up starts an LE credit-based
+  connect the peer refuses.
 - Next:
-  - trace the two failures in the VM (BT_DBG via dynamic debug);
-  - try binding L2Ping with the PSM it connects to;
-  - try LeConnect with a fixed CID, as the bearer does.
-  - Keep ci/vhci/smoke.sh as the check: it compares the probes against
-    emulated peers.
+  - bind LeConnect with a fixed CID, as the bearer does, so no PSM is
+    reserved, and check the outcome classification still holds;
+  - add the check to spec/vhci/probes_spec.rb: LeConnect's link must come up
+    on the scanner's index (Mgmt connection_events), as L2Ping's does.

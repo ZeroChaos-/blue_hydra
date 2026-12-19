@@ -72,12 +72,14 @@ detail.
   and `Mgmt` drops any event whose header index is not its own. Command
   Complete and Status are queued to the issuing socket only (`mgmt_cmd_status`,
   `mgmt_cmd_complete` -> `sock_queue_rcv_skb`), so replies need no index check.
-- `L2Ping` and `LeConnect` connect unbound, so `l2cap_chan_connect` lets
-  `hci_get_route` pick the source controller, which on a two-adapter host may
-  not be `bt_device`. Binding them to `LOCAL_ADAPTER_ADDRESS` first (PSM 0) is
-  not the fix: against emulated controllers the bound LeConnect's link came up
-  but the socket reported unreachable, and the bound L2Ping's connect failed
-  with EINVAL, where the same unbound probes connected (TODO item 24).
+- `L2Ping` binds to `LOCAL_ADAPTER_ADDRESS` (PSM 0, BR/EDR) before connecting.
+  Unbound, `l2cap_chan_connect` takes `hci_get_route`'s pick: the first up
+  controller whose address is not the target, newest first (`hci_dev_list` is
+  head-inserted), which against emulated controllers was a peer's. `LeConnect`
+  still connects unbound: bound the same way, it reported unreachable on a
+  link that came up. The likely cause is that a PSM-0 bind reserves a dynamic
+  PSM and `l2cap_sock_connect` switches an LE-source channel with a PSM to LE
+  flow control (TODO item 24).
 - `Mgmt.discovery_on?`: Start Discovery answers `0x0a` BUSY when discovery is
   already running, so BUSY is success and must be neither retried nor treated as
   failure. Doing so once killed a healthy process.
@@ -87,8 +89,10 @@ detail.
   to ENOSYS and has no entry for `0x3e` Connection Failed to be Established, the
   ordinary unanswered-connect outcome (about half of LE connections at the
   validation site). `GattWalker::Bearer` annotates it the same way.
-- `finish_connect` reads `getsockopt(SO_ERROR)` once and never calls `connect`
-  twice: a torn-down channel answers EINVAL, indistinguishable from a bad address.
+- `finish_connect` (`LeConnect` and `L2Ping`) reads `getsockopt(SO_ERROR)` once
+  and never calls `connect` twice: a torn-down channel answers EINVAL,
+  indistinguishable from a bad address. A peer refusing L2Ping's SDP PSM tears
+  its channel down, so reconnecting turned every refusal into `:error`.
 - `LeConnect` uses `SOCK_RAW` with no PSM and no CID; a PSM socket on an LE link
   asks for BR/EDR flow control and fails on link-up.
 - `Mgmt.identity_address?`: mgmt Add Device accepts identity addresses only;
