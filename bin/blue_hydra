@@ -155,6 +155,10 @@ trap('SIGHUP') do
   got_sighup = true
 end
 
+# assigned inside the loop block below, so it must exist out here for the
+# ensure to see it
+exit_status = nil
+
 begin
   BlueHydra.logger.info("BlueHydra Starting...")
   # Start the main workers...
