@@ -67,6 +67,9 @@ module BlueHydra
     # never appears in full-width output.
     TRUNCATION_RE = /\.\.\s+\(0x[0-9a-f]/i.freeze
 
+    STATUS_RE         = /^\s+Status: /.freeze
+    STATUS_SUCCESS_RE = /^\s+Status: Success \(0x00\)/.freeze
+
     # Flush the gzip log(s) to disk once at least this many seconds have elapsed
     # since the previous flush completed. Zlib::GzipWriter buffers, and its
     # trailer is only written on close, so an ungraceful stop can truncate the
@@ -348,6 +351,11 @@ module BlueHydra
     # MGMT Device Found is dropped whether or not it carries a tool prefix.
     #
     # numbers from bluez monitor/packet.c static const struct event_data event_table
+    def status_success?(buffer)
+      status = buffer.find { |line| line.match?(STATUS_RE) }
+      !status.nil? && status.match?(STATUS_SUCCESS_RE)
+    end
+
     def enqueue(buffer)
       first_line = buffer.first
 
@@ -381,7 +389,8 @@ module BlueHydra
             # parser as it would 'online' the record when we actually want to
             # let it time out. (Page Timeout, ACL Connection Already Exists,
             # Command Disallowed, LMP/LL Response Timeout, Connection Timeout...)
-            return if (code == "03" || code == "07") && buffer[1] !~ /\sStatus: Success \(0x00\)/
+            # Current btmon puts a "Request: #N" line before the Status.
+            return if (code == "03" || code == "07") && !status_success?(buffer)
 
           # elsif, so a surviving HCI event does not pay for this regex - ACL data
           # lines never start with "> HCI Event:". See ACL_DATA_RE.

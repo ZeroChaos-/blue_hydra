@@ -63,6 +63,25 @@ describe BlueHydra::BtmonHandler do
       expect(enqueued?(["> HCI Event: Connect Complete (0x03) plen 11\r\n", "        Status: Success (0x00)\r\n"])).to eq(true)
     end
 
+    # BlueZ 5.88 btmon, from the vhci e2e run (emulated peer): the request line
+    # comes first, and reading line 2 as the status dropped every successful
+    # info-scan connect and remote name.
+    it "finds the status after btmon's Request line on 0x03/0x07" do
+      name = ["> HCI Event: Remote Name Req Complete (0x07) plen 255\r\n",
+              "        Request: #518 (0.262 msec)\r\n",
+              "        Status: Success (0x00)\r\n",
+              "        Address: 00:AA:01:05:00:05 (OUI 00-AA-01)\r\n",
+              "        Name: bh-vhci-phone\r\n"]
+      expect(enqueued?(name)).to eq(true)
+      expect(enqueued?(name.each_with_index.map { |l, i| i == 2 ? "        Status: Page Timeout (0x04)\r\n" : l })).to eq(false)
+      expect(enqueued?(["> HCI Event: Connect Complete (0x03) plen 11\r\n",
+                        "        Request: #514 (0.321 msec)\r\n",
+                        "        Status: Success (0x00)\r\n",
+                        "        Handle: 1\r\n"])).to eq(true)
+      expect(enqueued?(["> HCI Event: Connect Complete (0x03) plen 11\r\n",
+                        "        Request: #514 (0.321 msec)\r\n"])).to eq(false)
+    end
+
     it "drops monitor notes and index bookkeeping, bare and prefixed = Note" do
       expect(enqueued?(["= New Index: AA:BB:CC:DD:EE:FF (BR/EDR,USB,hci0)\r\n"])).to eq(false)
       expect(enqueued?(["= Index Info: AA:BB:CC:DD:EE:FF (BR/EDR)\r\n"])).to eq(false)
