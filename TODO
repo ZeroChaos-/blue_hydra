@@ -479,24 +479,25 @@ Open items
       free today, and the fast retry made reaching it cheap rather than costly.
 
 --------------------------------------------------------------------------------
-10. Lighter kernel auto-connect list clear (mgmt Remove-all + startup clear)
+10. Clear stale kernel auto-connect entries at startup
 --------------------------------------------------------------------------------
-- Current: clear_auto_connect empties the list at the end of each CONNECT phase,
-  and Runner#stop hci_resets (Set Powered off/on) before closing the mgmt socket,
-  which clears the kernel auto-connect list and drops connections on clean exit.
-  The per-cycle hci_reset at discovery start also clears it. So a clean shutdown
-  is covered; the gap is a CRASH leaving stale entries the kernel keeps trying
-  to auto-connect, lingering into the next run.
-- Refinement (optional, cleaner than a power-cycle just to clear the list):
-    1. A BlueHydra::Mgmt helper issuing mgmt Remove Device with the all-zero
-       BDADDR (00:00:00:00:00:00, addr_type 0x00) = "remove ALL" - one command,
-       no power-cycle.
-    2. Call it once at startup to drop stale entries from a prior crashed run.
-    3. Optionally use it in Runner#stop instead of the shutdown hci_reset if the
-       full power-cycle proves heavier than needed just to clear the list.
+- A power cycle does NOT clear the kernel auto-connect list: hci_conn_params
+  is host state, and against emulated peers the kernel reconnected an entry
+  right after power-on. Neither the per-cycle hci_reset nor the shutdown one
+  clears it. clear_auto_connect empties the list at the end of each CONNECT
+  phase, and Runner#release_auto_connect removes what a shutdown inside a
+  phase leaves. The gap is a crash, a SIGKILL, or a shutdown whose discovery
+  thread does not unwind within its join: those entries stay, and the kernel
+  keeps connecting them, into the next run and after it.
+- Fix: clear stale entries at startup, before the first CONNECT phase.
+  mgmt Remove Device with the all-zero BDADDR (00:00:00:00:00:00, addr_type
+  0x00) removes ALL entries in one command (spec/vhci/probes_spec.rb uses
+  it), but that includes entries bluetoothd added for paired devices on a
+  shared adapter. Decide between remove-all and keeping our own entries in a
+  small file and removing only those.
 - Constraints: discovery thread owns auto_connect_list; do removal there / via
-  the mgmt instance. No DB access. Verify with btmgmt that the list is empty
-  after exit and after a startup clear following a simulated crash.
+  the mgmt instance. No DB access. A vhci spec can verify it: leave entries,
+  start a Runner, check no link comes back (the e2e check's method).
 
 --------------------------------------------------------------------------------
 11. Improve the drain_connection_events workflow (stop blunt-clearing the queue)
@@ -825,16 +826,13 @@ Open items
   names, features and LE features were never recorded; a clean shutdown
   exiting 7; a missing hcitool crashing the discovery loop.
 - Open:
-  - pentoo's vhci stage builds qemu from source (its binhost has none): the
-    whole image takes 5 min on 24 cores, an estimated 25-35 min on a runner,
-    so vhci-vm caches image layers in the GitHub Actions cache (about 700 MB
-    for pentoo; the pentoo-core base is pulled, not cached). The first run on
-    a branch, and any run after the pentoo-core image or anything above the
-    qemu layer changes, pays the full build; the job allows 90 min for
-    pentoo. Passes locally (tools/ci-docker --vhci pentoo); not yet run in CI.
-    If the 10 GB cache evicts it often, publish the image to a registry.
-  - vhci-host on ubuntu-24.04-arm has not run yet; it needs a pushed branch.
-    It assumes hci_vhci loads (linux-modules-extra as a fallback).
+  - pentoo's vhci stage builds qemu from source (its binhost has none), so
+    vhci-vm caches image layers in the GitHub Actions cache (about 700 MB for
+    pentoo; the pentoo-core base is pulled, not cached). In CI the uncached
+    pentoo job took 31 min and a cached one 9 min. A new pentoo-core image or
+    a change above the qemu layer pays the full build again; the job allows
+    90 min. If the 10 GB cache evicts it often, publish the image to a
+    registry.
   - btvirt must run with -C 5.2: BlueZ 5.88's default Core 6.2 controllers
     fail setup on Linux 7.3, which rejects their LE Read Connection Interval
     (0x20a3) reply length. Worth reporting upstream; drop -C once fixed.
