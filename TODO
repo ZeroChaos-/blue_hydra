@@ -844,3 +844,37 @@ Open items
   never brings up the next link from the scanner. spec/vhci/probes_spec.rb
   disconnects such leftovers first (Vhci.drop_peer_links); a real peer drops
   them at its supervision timeout.
+--------------------------------------------------------------------------------
+26. Validate the bound LE connects on hardware (this laptop's adapter)
+--------------------------------------------------------------------------------
+- LeConnect (item 24) and the GATT bearer bind to LOCAL_ADAPTER_ADDRESS as LE
+  public. hci_get_route matches an LE bind against the adapter's identity
+  address (hci_copy_identity_address), which is the static random address,
+  not the public one, when:
+  - the adapter has no public address. LOCAL_ADAPTER_ADDRESS then reads
+    00:00:00:00:00:00 and the bind acts as no bind, as before item 24: fine on
+    a one-adapter host, unpinned on a multi-adapter one;
+  - debugfs force_static_address is set;
+  - BR/EDR is disabled and a static address is configured, as on LE-only
+    controllers (Zephyr HCI firmware, e.g. nRF52840 dongles, usually have
+    only a static address).
+  In the last two cases the bind matches no adapter, and every direct connect
+  and GATT bearer connect fails as unreachable with nothing saying why.
+- The vhci tier cannot show this: every emulated controller has a public
+  address and BR/EDR on.
+- Check on this laptop's built-in adapter (MediaTek, public address, supports
+  static-addr), as root, with bluetoothd stopped:
+  1. normal case: run blue_hydra with gatt_scan on near a phone with privacy
+     on; Direct LE connected > 0, its walks complete, and btmon shows the LE
+     Create Connection on hci0;
+  2. static identity: power off, set a static address (btmgmt static-addr
+     C0:xx:xx:xx:xx:xx, top two bits set), echo Y >
+     /sys/kernel/debug/bluetooth/hci0/force_static_address, power on, repeat
+     step 1. Expected today: Direct LE all unreachable. Then undo both.
+  3. an LE-only dongle, if one is at hand.
+- If step 2 fails as expected: a bind that matches no adapter makes connect
+  fail at once with EHOSTUNREACH (hci_get_route returns NULL), which LeConnect
+  files as unreachable. Detect that and retry unbound, or bind the identity
+  the kernel uses (debugfs hci0/identity shows it; no mgmt command reads back
+  a static address). The GATT bearer needs the same. Keep the script in tools/
+  with how to run it, next to item 20's.
