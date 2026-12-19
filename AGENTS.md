@@ -72,14 +72,23 @@ detail.
   and `Mgmt` drops any event whose header index is not its own. Command
   Complete and Status are queued to the issuing socket only (`mgmt_cmd_status`,
   `mgmt_cmd_complete` -> `sock_queue_rcv_skb`), so replies need no index check.
-- `L2Ping` binds to `LOCAL_ADAPTER_ADDRESS` (PSM 0, BR/EDR) before connecting.
-  Unbound, `l2cap_chan_connect` takes `hci_get_route`'s pick: the first up
-  controller whose address is not the target, newest first (`hci_dev_list` is
-  head-inserted), which against emulated controllers was a peer's. `LeConnect`
-  still connects unbound: bound the same way, it reported unreachable on a
-  link that came up. The likely cause is that a PSM-0 bind reserves a dynamic
-  PSM and `l2cap_sock_connect` switches an LE-source channel with a PSM to LE
-  flow control (TODO item 24).
+- `L2Ping` (PSM 0, BR/EDR) and `LeConnect` (no PSM, no CID, LE public) bind to
+  `LOCAL_ADAPTER_ADDRESS` before connecting. Unbound, `l2cap_chan_connect`
+  takes `hci_get_route`'s pick: the first up controller whose address is not
+  the target, newest first (`hci_dev_list` is head-inserted), which against
+  emulated controllers was a peer's. For LE, `hci_get_route` matches the bind
+  against the identity address, so an adapter whose identity is a static
+  random address would not match (the GATT bearer has the same assumption).
+- A bound `LeConnect` socket that connects is never writable: the PSM-0 bind
+  allocates a dynamic LE PSM (`l2cap_add_psm`), which puts the channel in LE
+  flow control; `l2cap_chan_connect` zeroes the PSM but not the mode, so at
+  link-up `l2cap_le_start` calls `l2cap_chan_ready`, which suspends a channel
+  with no credits, and `bt_sock_poll` reports no `EPOLLOUT` while suspended.
+  `LeConnect#wait_for_connect` therefore reads link-up from
+  `getsockopt(SOL_L2CAP, L2CAP_CONNINFO)` (ENOTCONN until connected) between
+  select slices; a failure still wakes select through `EPOLLERR`. LE allows
+  binding only CID 4, which would make it a fixed ATT channel and turn the GATT
+  bearer's connect on the same link into EBUSY.
 - `Mgmt.discovery_on?`: Start Discovery answers `0x0a` BUSY when discovery is
   already running, so BUSY is success and must be neither retried nor treated as
   failure. Doing so once killed a healthy process.

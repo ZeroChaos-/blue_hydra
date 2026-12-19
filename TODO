@@ -86,6 +86,15 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   Device for BDADDR_ANY), which on a shared adapter drops bluetoothd's entries
   and BR/EDR accept list too (README, bt_device). spec/vhci/auto_connect_spec.rb
   checks it on a real kernel.
+- LeConnect is bound to bt_device (was item 24). Unbound, every direct LE
+  connect in the vhci e2e went out of a peer's controller. Bound, a link-up is
+  never signalled to select: the PSM-0 bind puts the channel in LE flow
+  control and l2cap_chan_ready suspends it for want of credits, which is why
+  the first bound attempt reported unreachable with the link up. The wait now
+  reads link-up from L2CAP_CONNINFO between select slices.
+  spec/vhci/probes_spec.rb checks the link comes up on the scanner. Bind is LE
+  public, matched against the adapter's identity address; an adapter with only
+  a static random identity would not match (the GATT bearer shares this).
 
 
 ================================================================================
@@ -138,10 +147,9 @@ Open items
   Direct address is dropped. Decide, per field, whether it identifies the same
   device (ignore for grouping) or a different one, and whether to record it.
   Needs a capture with non-zero RPA / directed adv to design against. The
-  planned source is the btvirt RPA peer of item 22's vhci tier; item 22 found
-  btvirt cannot yet connect to RPA peers, so the connection-side fields (LE
-  Enhanced Connection Complete's resolvable private addresses) may need that
-  fixed or a programmable peer.
+  planned source is the btvirt RPA peer of item 22's vhci tier. Bound to the
+  scanner (item 24), LeConnect does connect to it, so the vhci e2e capture has
+  LE Enhanced Connection Complete events for an RPA peer as well.
 - (b) DONE: handle map. btmon prints a bare "Handle: N" for a connection it has
   no record of: every handle-carrying event in older releases, and in BlueZ
   5.88 a link that predates btmon. As chunk starts those were zero-address
@@ -508,6 +516,13 @@ Open items
   added_at/generation token and ignore events enqueued before the entry was
   (re-)added); or a targeted purge of only untracked-address events. Process
   events continuously (scan AND connect phases) so the queue never needs wiping.
+- Events carry no address type (Mgmt queues {type:, address:} and drops the
+  mgmt event's type byte), so a BR/EDR Connect Failed for a dual-mode device
+  matches its LE auto-connect entry: counted as failed, struck and removed.
+  Seen in the vhci e2e: the power cycle before a classic info scan makes the
+  kernel send Connect Failed (0x0e Disconnected) for the BR/EDR addresses
+  hcitool had connected, and the dual-mode peer's LE entry took it. Keep the
+  type on the event and match it to the entry's type.
 
 --------------------------------------------------------------------------------
 12. Rate-limit LE Read Remote Version to the info-scan cadence
@@ -826,32 +841,6 @@ Open items
   - spec/runner_spec.rb could gain a second example on btmon_vhci_e2e.log, to
     cover the result thread and DB on current btmon without a controller.
 --------------------------------------------------------------------------------
-24. Pin LeConnect to bt_device on multi-adapter hosts
---------------------------------------------------------------------------------
-- LeConnect connects unbound, so l2cap_chan_connect takes hci_get_route's
-  pick: the first up controller whose address is not the target, newest first
-  (hci_dev_list is head-inserted). On a host with two adapters (internal plus
-  a dongle) a direct LE connect can go out of the wrong one. GattWalker's
-  bearer binds (CID 4, LE public) and L2Ping binds (PSM 0, BR/EDR), so both are
-  pinned.
-- L2Ping was fixed with item 22: against seven emulated controllers its
-  unbound page went out of a peer's controller (btmon), and bound with PSM 0
-  it went out of ours. The earlier finding that bound L2Ping fails with EINVAL
-  was an artifact: the peer refused the PSM and L2Ping's second connect on the
-  torn-down channel answered EINVAL. It now reads SO_ERROR instead.
-- Binding LeConnect to LOCAL_ADAPTER_ADDRESS (LE public, PSM 0) broke it in
-  the VM: Mgmt saw Device Connected and then Disconnected, but the socket
-  reported :unreachable, where the unbound socket gives :connected. Likely
-  cause, not yet confirmed: the PSM-0 bind takes the l2cap_add_psm path, which
-  reserves a dynamic PSM, and l2cap_sock_connect switches an LE-source channel
-  with a PSM set to L2CAP_MODE_LE_FLOWCTL, so link-up starts an LE credit-based
-  connect the peer refuses.
-- Next:
-  - bind LeConnect with a fixed CID, as the bearer does, so no PSM is
-    reserved, and check the outcome classification still holds;
-  - add the check to spec/vhci/probes_spec.rb: LeConnect's link must come up
-    on the scanner's index (Mgmt connection_events), as L2Ping's does.
---------------------------------------------------------------------------------
 25. What the vhci peers cannot emulate
 --------------------------------------------------------------------------------
 - The vhci tier (item 22) uses BlueZ's own tools as peers: btvirt
@@ -864,8 +853,6 @@ Open items
     secondary-service sweep, peers that stall or disconnect mid-walk, MTU
     edge cases. A peer without btgatt-server answers no ATT at all (the
     dual-mode peer's walk times out).
-  - Connecting to a resolvable private address: btdev matches the identity
-    address, so direct LE connects to the RPA peer only ever see the link drop.
   - Per-peer LMP version, manufacturer or subversion: one -C per btvirt
     process, manufacturer fixed at 1521, subversion 0.
   - RSSI and range changes (always -60 dBm), packet loss and RF timeouts

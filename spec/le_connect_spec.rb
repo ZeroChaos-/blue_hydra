@@ -2,13 +2,17 @@ require 'spec_helper'
 
 describe BlueHydra::LeConnect do
   # link_hold 0 so tests never actually sleep holding a fake link
-  let(:connector) { BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0) }
+  let(:connector) { BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0, local_address: local) }
   let(:sock)      { instance_double("Socket") }
+  let(:local)     { "00:AA:01:00:00:00" }
+  let(:conninfo)  { [BlueHydra::LeConnect::SOL_L2CAP, BlueHydra::LeConnect::L2CAP_CONNINFO] }
 
   before do
     allow(connector).to receive(:open_socket).and_return(sock)
     allow(sock).to receive(:closed?).and_return(false)
     allow(sock).to receive(:close)
+    allow(sock).to receive(:bind)
+    allow(sock).to receive(:getsockopt).with(*conninfo).and_raise(Errno::ENOTCONN)
     # guard: we only want the ACL, we must never write to the channel
     allow(sock).to receive(:write)
     allow(sock).to receive(:send)
@@ -50,6 +54,40 @@ describe BlueHydra::LeConnect do
       allow(sock).to receive(:connect_nonblock).and_raise(wait_writable_error)
       allow(connector).to receive(:wait_writable).and_return(false)
       expect(connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:unreachable)
+      expect(connector).to have_received(:wait_writable)
+        .with(sock, a_value <= BlueHydra::LeConnect::POLL_SLICE).at_least(2).times
+    end
+
+    # Bound to the adapter, a channel that comes up is suspended (LE flow control
+    # with no credits) and select never reports it writable, so the link-up is
+    # read from L2CAP_CONNINFO between slices. Against emulated peers the bound
+    # socket otherwise timed out as :unreachable with the link up.
+    it "sees a suspended link-up through L2CAP_CONNINFO" do
+      allow(sock).to receive(:connect_nonblock).and_raise(wait_writable_error)
+      allow(connector).to receive(:wait_writable).and_return(false)
+      answers = [:pending, :pending, :up]
+      allow(sock).to receive(:getsockopt).with(*conninfo) do
+        raise Errno::ENOTCONN if answers.shift == :pending
+        instance_double("Socket::Option")
+      end
+
+      expect(connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:connected)
+      expect(connector).to have_received(:wait_writable).exactly(3).times
+      expect(sock).not_to have_received(:getsockopt).with(Socket::SOL_SOCKET, Socket::SO_ERROR)
+    end
+
+    it "binds to the local adapter, LE public with no PSM and no CID, before connecting" do
+      order = []
+      bound = nil
+      allow(sock).to receive(:bind) { |addr| order << :bind; bound = addr }
+      allow(sock).to receive(:connect_nonblock) { order << :connect; 0 }
+
+      connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)
+
+      expect(order).to eq(%i[bind connect])
+      family, psm, bdaddr, cid, type = bound.unpack("S!S!a6S!C")
+      expect([family, psm, cid, type]).to eq([BlueHydra::Mgmt::AF_BLUETOOTH, 0, 0, BlueHydra::Mgmt::LE_PUBLIC])
+      expect(bdaddr).to eq(BlueHydra::Mgmt.pack_address(local))
     end
 
     # Once select says the socket is writable the attempt has resolved, and the
@@ -257,6 +295,11 @@ describe BlueHydra::LeConnect do
           allow(sock).to receive(:connect_nonblock).and_raise(wait_writable_error)
           allow(connector).to receive(:wait_writable).and_return(true)
           allow(sock).to receive(:getsockopt).and_return(so_error(Errno::ECONNREFUSED::Errno))
+        end,
+        "suspended link-up"     => lambda do
+          allow(sock).to receive(:connect_nonblock).and_raise(wait_writable_error)
+          allow(connector).to receive(:wait_writable).and_return(false)
+          allow(sock).to receive(:getsockopt).with(*conninfo).and_return(instance_double("Socket::Option"))
         end
       }
 

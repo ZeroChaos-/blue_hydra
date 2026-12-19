@@ -31,6 +31,23 @@ module BlueHydra
   # later, so every device was reported failed despite having answered. RAW skips
   # the PSM validity check and attempts no channel signalling at all.
   #
+  # The socket is bound to the local adapter (LE public, no PSM, no CID) before
+  # connecting. Unbound, l2cap_chan_connect takes hci_get_route's pick, the
+  # newest up controller whose address is not the target: against emulated
+  # controllers that was a peer's, which scanned for and connected the device
+  # in our place. A CID cannot pin it instead: LE accepts only CID 4, which
+  # makes the socket a fixed ATT channel, and the GATT bearer's own CID 4
+  # connect on the same Link would then answer EBUSY.
+  #
+  # The bind has a cost that shapes #wait_for_connect. With no PSM, bind takes
+  # l2cap_add_psm, which allocates a dynamic LE PSM, and bind and
+  # l2cap_sock_connect then put an LE channel with a PSM in
+  # L2CAP_MODE_LE_FLOWCTL. l2cap_chan_connect zeroes the PSM but not the mode, so
+  # at link-up l2cap_le_start finds no PSM and calls l2cap_chan_ready, which
+  # suspends a flow-control channel holding no credits (BT_SK_SUSPEND).
+  # bt_sock_poll never reports a suspended socket writable: a bound connect that
+  # succeeds never wakes select, only one that fails does (EPOLLERR).
+  #
   # Connects are issued concurrently (see #connect_batch), but be clear about
   # what that does and does not buy. The controller can only have ONE LE
   # connection attempt outstanding, so the kernel serialises the actual LE
@@ -59,6 +76,14 @@ module BlueHydra
     # never sends a connection request, so the connect completes on the ACL alone.
     NO_PSM = 0x0000
     NO_CID = 0x0000
+
+    # getsockopt(SOL_L2CAP, L2CAP_CONNINFO) answers ENOTCONN until the channel
+    # is BT_CONNECTED, which is how a suspended channel's link-up is seen.
+    SOL_L2CAP      = 6
+    L2CAP_CONNINFO = 0x02
+
+    # How often #wait_for_connect looks for a link-up that select cannot show.
+    POLL_SLICE = 0.05
 
     # Bounded per-device connect timeout (seconds). The kernel has to scan for
     # the device's advertisement before it can connect, so this needs to cover an
@@ -149,12 +174,15 @@ module BlueHydra
     #   link_hold       :: how long to hold a live link open
     #   gatt_scanner    :: a BlueHydra::GattScanner to hand each raised Link to,
     #                      or nil (gatt_scan false) for no handoff at all
+    #   local_address   :: the adapter to connect from (bt_device's address)
     def initialize(hci_index, connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-                   link_hold: DEFAULT_LINK_HOLD, gatt_scanner: nil)
+                   link_hold: DEFAULT_LINK_HOLD, gatt_scanner: nil,
+                   local_address: BlueHydra::LOCAL_ADAPTER_ADDRESS)
       @index           = hci_index
       @connect_timeout = connect_timeout
       @link_hold       = link_hold
       @gatt_scanner    = gatt_scanner
+      @local_address   = local_address
     end
 
     # Connect to every device in +entries+ (an address => mgmt address_type map),
@@ -263,6 +291,7 @@ module BlueHydra
     # never lengthens the batch.
     def connect(address, address_type)
       sock = open_socket
+      sock.bind(sockaddr(@local_address, BlueHydra::Mgmt::LE_PUBLIC))
       outcome = attempt_connect(sock, sockaddr(address, address_type))
       if outcome == :connected
         handoff_to_gatt(address, address_type)
@@ -293,13 +322,12 @@ module BlueHydra
 
     # Non-blocking connect. connect_nonblock raises IO::WaitWritable while the
     # kernel is scanning for the device and establishing the link; we then wait
-    # (bounded) and re-check.
+    # (bounded) for it to resolve.
     def attempt_connect(sock, addr)
       sock.connect_nonblock(addr)
       :connected
     rescue IO::WaitWritable
-      return :unreachable unless wait_writable(sock)
-      finish_connect(sock)
+      wait_for_connect(sock)
     rescue *CONNECTED_ERRORS
       :connected
     rescue *UNREACHABLE_ERRORS
@@ -343,9 +371,30 @@ module BlueHydra
       :error
     end
 
-    # Extracted so tests can drive the timeout path without real sockets.
-    def wait_writable(sock)
-      !IO.select(nil, [sock], nil, @connect_timeout).nil?
+    # Wait up to the connect timeout for the attempt to resolve. A failure, or
+    # an unsuspended link-up, makes the socket writable and is read from
+    # SO_ERROR; a suspended link-up (see the class comment) shows only through
+    # L2CAP_CONNINFO, so select runs in slices with a look at it in between.
+    def wait_for_connect(sock)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @connect_timeout
+      loop do
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        return :unreachable if remaining <= 0
+        return finish_connect(sock) if wait_writable(sock, [remaining, POLL_SLICE].min)
+        return :connected if channel_connected?(sock)
+      end
+    end
+
+    # Extracted so tests can drive the wait without real sockets.
+    def wait_writable(sock, timeout)
+      !IO.select(nil, [sock], nil, timeout).nil?
+    end
+
+    def channel_connected?(sock)
+      sock.getsockopt(SOL_L2CAP, L2CAP_CONNINFO)
+      true
+    rescue SystemCallError
+      false
     end
 
     # Extracted so tests do not have to actually sleep.
@@ -355,15 +404,15 @@ module BlueHydra
 
     # Extracted so unit tests can inject a fake socket. SOCK_RAW, not
     # SOCK_SEQPACKET - see the class comment for why a channel socket cannot work
-    # for an unbound LE connect.
+    # here.
     def open_socket
       Socket.new(AF_BLUETOOTH, Socket::SOCK_RAW, BTPROTO_L2CAP)
     end
 
     # struct sockaddr_l2 { family; psm; bdaddr[6]; cid; bdaddr_type }. Same
-    # packing as BlueHydra::L2Ping, but with the LE address type so the kernel
+    # packing as BlueHydra::L2Ping, but with an LE address type so the kernel
     # takes the LE connect path instead of paging for a classic device, and with
-    # no PSM/CID so no channel is requested.
+    # no PSM/CID so no channel is requested. Used for the bind and the connect.
     def sockaddr(address, address_type)
       [AF_BLUETOOTH, NO_PSM, BlueHydra::Mgmt.pack_address(address), NO_CID, address_type]
         .pack("S!S!a6S!C")

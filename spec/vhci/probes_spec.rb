@@ -2,8 +2,8 @@ require "spec_helper"
 require "support/vhci"
 
 # blue_hydra's own probes and Mgmt on real sockets, from the scanner controller
-# to the emulated peers. These are also the check for TODO item 24: binding the
-# probes to the local adapter made both fail here.
+# to the emulated peers. Both probes are bound to the scanner, and every
+# example that raises a link checks that it came up there.
 describe "probes against emulated peers", :vhci do
   before(:all) do
     BlueHydra.logger.level = Logger::DEBUG
@@ -25,19 +25,23 @@ describe "probes against emulated peers", :vhci do
     expect(BlueHydra::LOCAL_ADAPTER_ADDRESS).to eq(Vhci.scanner_address)
   end
 
-  it "connects LeConnect to the LE peer" do
-    address = Vhci.peer("le-gatt")["address"]
-    outcome = BlueHydra::LeConnect.new(Vhci.scanner_index, connect_timeout: 5, link_hold: 0.5)
-                                  .connect_batch({ address => BlueHydra::Mgmt::LE_PUBLIC }, Time.now + 7)
-    expect(outcome[address]).to eq(:connected)
-  end
-
   def drain_connection_events
     events = []
     events << @mgmt.connection_events.pop(true) until @mgmt.connection_events.empty?
     events
   rescue ThreadError
     events
+  end
+
+  # The link has to come up on the scanner: unbound, a peer's controller (the
+  # newest one up) scanned for the device and connected it (TODO item 24).
+  it "connects LeConnect to the LE peer, from the scanner" do
+    address = Vhci.peer("le-gatt")["address"]
+    drain_connection_events
+    outcome = BlueHydra::LeConnect.new(Vhci.scanner_index, connect_timeout: 5, link_hold: 0.5)
+                                  .connect_batch({ address => BlueHydra::Mgmt::LE_PUBLIC }, Time.now + 7)
+    expect(outcome[address]).to eq(:connected)
+    expect(drain_connection_events).to include(type: :connected, address: address)
   end
 
   # The peer runs no SDP server, so the PSM is refused once the page has

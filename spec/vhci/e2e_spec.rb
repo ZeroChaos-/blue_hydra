@@ -187,6 +187,13 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
     expect(counter("Auto-connect", "add-err")).to eq(0)
   end
 
+  # The privacy peer can only be reached by a direct connect, which is bound
+  # to the scanner (probes_spec checks where the link comes up).
+  it "connects the privacy peer directly" do
+    expect(counter("Direct LE", "connected")).to be >= 1
+    expect(counter("Direct LE", "error")).to eq(0)
+  end
+
   it "keeps the controller and discovery healthy" do
     expect(counter("Controller", "drops")).to eq(0)
     expect(counter("Discovery re-arm", "refused")).to eq(0)
