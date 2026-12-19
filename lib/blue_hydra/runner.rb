@@ -394,11 +394,9 @@ module BlueHydra
           end
         end
         if self.mgmt
-          # Clear anything we left in the kernel (auto-connect list, open
-          # connections) with a final reset before closing the control socket.
-          # A power-cycle drops the kernel's auto-connect (Add Device) entries
-          # so the controller isn't left background-connecting our devices after
-          # we exit. Best effort - never let shutdown hang on it. No
+          release_auto_connect
+          # A final reset drops the open connections before the control socket
+          # closes. Best effort - never let shutdown hang on it. No
           # Reset_Deferral: gatt_scanner.shutdown has just closed every bearer,
           # so there is no Walk to wait for (Requirement 14.2).
           begin
@@ -880,6 +878,19 @@ module BlueHydra
         "(status #{BlueHydra::Mgmt.status_label(status)}); dropping it anyway - " \
         "the kernel auto-connect entry for this address may persist"
       )
+    end
+
+    # Remove the Add Device entries a shutdown inside a CONNECT phase leaves
+    # behind. The shutdown reset does not clear them: hci_conn_params is host
+    # state and survives a power cycle, and against emulated peers the kernel
+    # reconnected such a device right after power-on, so the controller would go
+    # on connecting our devices after we exit. Skipped while the discovery
+    # thread, the list's owner, is still unwinding.
+    def release_auto_connect
+      return if discovery_thread&.alive?
+      (auto_connect_list || {}).keys.each { |address| remove_from_auto_connect(address) }
+    rescue => e
+      BlueHydra.logger.error("auto-connect cleanup on shutdown failed: #{e.message}")
     end
 
     # Was this auto-connect entry added to a controller that has since dropped

@@ -53,6 +53,9 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
       reader.join(5)
       w.close
     end
+    sleep 3
+    @links_after = IO.popen([File.join(Vhci.bluez, "tools/hcitool"), "-i", Vhci.scanner_device, "con"],
+                            err: [:child, :out], &:read)
 
     frames = output.split("\e[H\e[2J").map { |f| f.gsub(VhciE2E::ANSI_RE, "") }
     @frame = frames.reverse.find { |f| f.include?("GATT: attempted") } || ""
@@ -104,6 +107,13 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
 
   it "exits cleanly on SIGINT" do
     expect(@status.exitstatus).to eq(0)
+  end
+
+  # An Add Device entry outlives the shutdown power cycle, and the kernel
+  # reconnects that peer at once: a SIGINT inside a CONNECT phase used to leave
+  # them behind.
+  it "leaves no link on the scanner after it exits" do
+    expect(@links_after.lines.drop(1).join.strip).to eq(""), @links_after
   end
 
   it "records the LE GATT peer from its advertising, version read and GATT walk" do

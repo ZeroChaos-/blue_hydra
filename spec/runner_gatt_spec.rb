@@ -949,6 +949,39 @@ describe "BlueHydra::Runner GATT integration" do
       expect(order).to include([:mgmt, :set_powered, true], [:mgmt, :close], [:hci, :close], [:result, :kill])
     end
 
+    # Seen against emulated peers: SIGINT inside a CONNECT phase left two
+    # entries, the kernel reconnected one right after the shutdown power cycle
+    # and kept interrupting the next process's discovery.
+    it "removes the auto-connect entries a CONNECT phase left before the shutdown reset" do
+      runner.auto_connect_list = {
+        "AA:BB:CC:DD:EE:C1" => { address_type: le_public, connected: true },
+        "AA:BB:CC:DD:EE:C2" => { address_type: le_random, connected: false }
+      }
+      allow(mgmt).to receive(:remove_device) { |address, type| order << [:mgmt, :remove_device, address, type]; success }
+
+      runner.stop
+
+      removals = order.each_index.select { |i| order[i][1] == :remove_device }
+      expect(removals.map { |i| order[i] }).to eq([
+        [:mgmt, :remove_device, "AA:BB:CC:DD:EE:C1", le_public],
+        [:mgmt, :remove_device, "AA:BB:CC:DD:EE:C2", le_random]
+      ])
+      expect(removals.first).to be > order.index([:discovery, :join])
+      expect(removals.last).to be < order.index([:mgmt, :set_powered, false])
+      expect(runner.auto_connect_list).to be_empty
+      expect(logs(:error)).to be_empty
+    end
+
+    it "leaves the auto-connect list alone while the discovery thread is still unwinding" do
+      runner.auto_connect_list = { "AA:BB:CC:DD:EE:C1" => { address_type: le_public, connected: false } }
+      allow(runner.discovery_thread).to receive(:alive?).and_return(true)
+      expect(mgmt).not_to receive(:remove_device)
+
+      runner.stop
+
+      expect(order).to include([:mgmt, :set_powered, false], [:mgmt, :close])
+    end
+
     it "is the pre-feature sequence with no scanner (gatt_scan false)" do
       runner.gatt_scanner = nil
       expect(runner).to receive(:hci_reset).with(defer_for_walks: false).and_call_original

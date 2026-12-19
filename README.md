@@ -226,7 +226,8 @@ kernel, so the host's adapters and `bluetoothd` are never touched; only
 `/dev/kvm` is passed into the container. It builds the pinned kernel once into
 `~/.cache/blue_hydra-ci/kernel-<version>-<config sum>/bzImage`, builds each
 distro's `vhci` image, runs the suite in the VM and leaves the logs, the e2e
-btmon capture and the device table in `~/.cache/blue_hydra-ci/out/<distro>`.
+btmon capture, a btsnoop capture of every controller for the whole run and the
+device table in `~/.cache/blue_hydra-ci/out/<distro>`.
 Pentoo's binhost has no qemu, so its vhci image builds qemu from source (5
 minutes on 24 cores, about half an hour on a CI runner, where the layer is
 cached). Builds run with `--network host`, so a VPN or cellular link's
