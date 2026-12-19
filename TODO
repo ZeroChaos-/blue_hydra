@@ -825,10 +825,14 @@ Open items
   names, features and LE features were never recorded; a clean shutdown
   exiting 7; a missing hcitool crashing the discovery loop.
 - Open:
-  - pentoo: its binhost has no qemu, and building it (x86_64 softmmu, minimal
-    USE) took 6 min on 24 cores, an estimated 25-35 min on a runner. Either
-    build it in a pentoo vhci stage with the layer cached in CI, or boot the
-    pentoo rootfs with another image's qemu.
+  - pentoo's vhci stage builds qemu from source (its binhost has none): the
+    whole image takes 5 min on 24 cores, an estimated 25-35 min on a runner,
+    so vhci-vm caches image layers in the GitHub Actions cache (about 700 MB
+    for pentoo; the pentoo-core base is pulled, not cached). The first run on
+    a branch, and any run after the pentoo-core image or anything above the
+    qemu layer changes, pays the full build; the job allows 90 min for
+    pentoo. Passes locally (tools/ci-docker --vhci pentoo); not yet run in CI.
+    If the 10 GB cache evicts it often, publish the image to a registry.
   - vhci-host on ubuntu-24.04-arm has not run yet; it needs a pushed branch.
     It assumes hci_vhci loads (linux-modules-extra as a fallback).
   - btvirt must run with -C 5.2: BlueZ 5.88's default Core 6.2 controllers

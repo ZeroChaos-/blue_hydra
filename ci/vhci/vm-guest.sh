@@ -5,7 +5,7 @@
 # BLUE_HYDRA_VHCI_OUT=/out, runs the script and writes its exit status to
 # /out/rc.
 set -u
-if mount -t 9p -o trans=virtio out /out 2>/dev/null; then
+if mount -t 9p -o trans=virtio out /out; then
   BLUE_HYDRA_VHCI_OUT=/out
   export BLUE_HYDRA_VHCI_OUT
 fi
