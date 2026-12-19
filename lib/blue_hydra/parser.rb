@@ -61,6 +61,13 @@ module BlueHydra
     # strongest signal possible rather than none.
     RSSI_RE = /\A-?\d+ dBm\z/.freeze
 
+    # Current btmon prints a features page as a label and a hex dump line at the
+    # same depth (print_hex_field), older releases as one line:
+    #   Features[0/0][8]:                         Features: 0xa7 0x08 0x08 ...
+    #   a7 08 08 c6 d8 1f 7b 83   ......{.
+    # The Page/Features grouping and the bitmap attributes expect the old form.
+    FEATURES_LABEL_RE = /\A(\s+)Features\[\d+\/\d+\]\[(\d+)\]:\s*\z/.freeze
+
     attr_accessor :attributes
 
     # initializer which takes an Array of chunks to be parsed
@@ -131,7 +138,7 @@ module BlueHydra
 
         # group the chunk of lines into nested / related groups of data
         # containing 1 or more lines
-        grouped_chunk = group_by_depth(chunk)
+        grouped_chunk = group_by_depth(legacy_features(chunk))
 
         # handle each chunk of grouped data individually. The measured power is
         # per chunk, so it is cleared before each one rather than carried between
@@ -308,7 +315,7 @@ module BlueHydra
           #   Secure Simple Pairing (Host Support)
           #   LE Supported (Host)
           #   Simultaneous LE and BR/EDR (Host)
-          when grp[0] =~ /^\s+Features/
+          when grp[0] =~ /^\s+Features:\s*\S/
             bitmap = grp.shift.split(':')[1].strip
             vals = grp.map(&:strip)
 
@@ -489,6 +496,26 @@ module BlueHydra
     #     the line to test]
     # == Returns
     #   Integer value for number of whitespace chars
+    def legacy_features(chunk)
+      out = []
+      i = 0
+      while i < chunk.length
+        line = chunk[i]
+        label = FEATURES_LABEL_RE.match(line.chomp)
+        dump = label && chunk[i + 1]
+        bytes = dump && line_depth(dump) == label[1].length &&
+                dump.strip.split(" ").first(label[2].to_i)
+        if bytes && bytes.length == label[2].to_i && bytes.all? { |b| b.match?(/\A\h\h\z/) }
+          out << "#{label[1]}Features: #{bytes.map { |b| "0x#{b}" }.join(' ')}\n"
+          i += 2
+        else
+          out << line
+          i += 1
+        end
+      end
+      out
+    end
+
     def line_depth(line)
       whitespace = line.scan(/^([\s]+)/).flatten.first
       if whitespace
@@ -518,7 +545,7 @@ module BlueHydra
           set_attr("address".to_sym, $1)
         end
 
-      when line =~ /^Address:/ || line =~ /^Peer address:/ || line =~ /^LE Address:/
+      when line =~ /^Address:/ || line =~ /^Peer address:/ || line =~ /^(?:LE|BR\/EDR) Address:/
         addr, *addr_type = line.split(': ')[1].split(" ")
         set_attr("address".to_sym, addr)
 

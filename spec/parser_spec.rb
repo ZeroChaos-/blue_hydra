@@ -129,6 +129,88 @@ describe BlueHydra::Parser do
   end
 end
 
+# BlueZ 5.88 btmon output the parser missed; these excerpts are from the vhci e2e
+# run (emulated peers).
+describe "BlueHydra::Parser on current btmon" do
+  def parse(lines)
+    p = BlueHydra::Parser.new([lines.map { |l| "#{l}\n" } + ["last_seen: 1797645713"]])
+    p.parse
+    p.attributes
+  end
+
+  it "reads Read Remote Supported Features as page 0" do
+    a = parse(["> HCI Event: Read Remote Supported Features (0x0b) plen 11",
+               "        Request: #524 (0.229 msec)",
+               "        Status: Success (0x00)",
+               "        Handle: 1 (BR-ACL) Address: 00:AA:01:05:00:05 (OUI 00-AA-01)",
+               "        Features[0/0][8]:",
+               "        a7 08 08 c6 d8 1f 7b 83                          ......{.        ",
+               "          3 slot packets",
+               "          5 slot packets",
+               "          Extended features"])
+    expect(a[:classic_features_bitmap]).to eq([["0", "0xa7 0x08 0x08 0xc6 0xd8 0x1f 0x7b 0x83"]])
+    expect(a[:classic_features]).to eq(["3 slot packets, 5 slot packets, Extended features"])
+    expect(a[:classic_unknown]).to be_nil
+  end
+
+  it "reads the page from Read Remote Extended Features" do
+    a = parse(["> HCI Event: Read Remote Extended Features (0x23) plen 13",
+               "        Request: #530 (0.010 msec)",
+               "        Status: Success (0x00)",
+               "        Handle: 1 (BR-ACL) Address: 00:AA:01:05:00:05 (OUI 00-AA-01)",
+               "        Page: 1/1",
+               "        Features[1/0][8]:",
+               "        03 00 00 00 00 00 00 00                          ........        ",
+               "          Secure Simple Pairing (Host Support)",
+               "          LE Supported (Host)"])
+    expect(a[:classic_features_bitmap]).to eq([["1", "0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00"]])
+    expect(a[:classic_features]).to eq(["Secure Simple Pairing (Host Support), LE Supported (Host)"])
+  end
+
+  it "reads LE Read Remote Used Features as LE features" do
+    a = parse(["> HCI Event: LE Meta Event (0x3e) plen 12",
+               "      LE Read Remote Used Features (0x04)",
+               "        Request: #138 (0.003 msec)",
+               "        Status: Success (0x00)",
+               "        Handle: 1 (LE-ACL) Address: 00:AA:01:01:00:01 (OUI 00-AA-01)",
+               "        Features[0/0][8]:",
+               "        40 39 00 f3 01 00 00 00                          @9......        ",
+               "          LL Privacy",
+               "          LE 2M PHY"])
+    expect(a[:le_features_bitmap]).to eq([["0", "0x40 0x39 0x00 0xf3 0x01 0x00 0x00 0x00"]])
+    expect(a[:le_features]).to eq(["LL Privacy, LE 2M PHY"])
+  end
+
+  it "reads the address of a classic mgmt Device Found" do
+    a = parse(["@ MGMT Event: Device Found (0x0012) plen 19",
+               "        BR/EDR Address: 00:AA:01:05:00:05 (OUI 00-AA-01)",
+               "        RSSI: -60 dBm (0xc4)",
+               "        Flags: 0x00000003",
+               "          Confirm Name",
+               "          Legacy Pairing",
+               "        Data length: 5",
+               "        Data[5]:",
+               "        04 0d 0c 02 00                                   .....           ",
+               "        Class: 0x00020c",
+               "          Major class: Phone (cellular, cordless, payphone, modem)",
+               "          Minor class: Smart phone"])
+    expect(a[:address]).to eq(["00:AA:01:05:00:05"])
+    expect(a[:classic_mode]).to eq([true])
+    expect(a[:classic_minor_class]).to eq(["Smart phone"])
+    expect(a[:le_random_address_type]).to be_nil
+  end
+
+  it "leaves a label without its hex dump alone" do
+    a = parse(["> HCI Event: Read Remote Supported Features (0x0b) plen 11",
+               "        Status: Success (0x00)",
+               "        Handle: 1 (BR-ACL) Address: 00:AA:01:05:00:05 (OUI 00-AA-01)",
+               "        Features[0/0][8]:",
+               "          3 slot packets"])
+    expect(a[:classic_features_bitmap]).to be_nil
+    expect(a[:classic_features]).to be_nil
+  end
+end
+
 # A failed Read Remote Version Complete still carries a full payload, filled with
 # Reserved (0xff) / Manufacturer 65535. Recording it overwrites a device's real
 # version with junk, which is what happened on-device to 26 of 65 version reads.
