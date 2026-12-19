@@ -838,8 +838,6 @@ Open items
   - btvirt must run with -C 5.2: BlueZ 5.88's default Core 6.2 controllers
     fail setup on Linux 7.3, which rejects their LE Read Connection Interval
     (0x20a3) reply length. Worth reporting upstream; drop -C once fixed.
-  - spec/runner_spec.rb could gain a second example on btmon_vhci_e2e.log, to
-    cover the result thread and DB on current btmon without a controller.
 --------------------------------------------------------------------------------
 25. What the vhci peers cannot emulate
 --------------------------------------------------------------------------------
