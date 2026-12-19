@@ -159,6 +159,14 @@ Success as btmon does. A chunk start with a bare handle and no address gets the
 line rewritten to `Handle: N Address: X` before counting, so the parser sees one
 format; a non-start is never rewritten, since an added address would merge it.
 
+Current btmon (5.88) also differs from older releases in ways the handler and
+parser have to accept, all in `spec/fixtures/btmon_vhci_e2e.log`: a
+`Request: #N (...)` line comes before an event's `Status:`, so a status is
+found by searching the event, never by position; a features page is a
+`Features[page/subpage][len]:` label plus a hex dump line, which
+`Parser#legacy_features` rewrites to the old one-line `Features: 0x..` form; and
+a classic mgmt Device Found carries `BR/EDR Address:`.
+
 `btmon` decodes connection payloads, and the decoded field names collide with
 device attributes (an L2CAP Information Response has a `Features:` block). ACL,
 SCO and ISO data is therefore dropped in the handler (`ACL_DATA_RE`, both the
@@ -214,7 +222,7 @@ mkdir -p /tmp/fakebin && printf '#!/bin/sh\nexit 0\n' > /tmp/fakebin/btmon && ch
 PATH=/tmp/fakebin:$PATH bundle exec rspec
 ```
 
-- No spec needs a controller. `spec/runner_spec.rb` replays
+- No spec outside `spec/vhci` needs a controller. `spec/runner_spec.rb` replays
   `spec/fixtures/btmon.stdout` through a real `Runner` (no discovery thread under
   `BLUE_HYDRA=test`); its LMP version and features arrive on handle-only events
   and reach the device through the chunker's handle map.
@@ -233,6 +241,16 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
 - Property tests use `rantly` with at least 100 generated cases (most run 200 or
   more) and must print the failing input. Each is named `Property N` in a comment
   that states the property in words first.
+- `spec/vhci` is the tier against emulated controllers, tagged `:vhci` and
+  skipped unless `BLUE_HYDRA_VHCI` names the peer map `ci/vhci/start.rb`
+  writes. `ci/vhci/run.sh` starts the emulator and runs the whole suite with
+  it, inside the VM (`tools/ci-docker --vhci`, README) or a host-vhci
+  container; arguments narrow it to an rspec selection. The peers and what
+  blue_hydra should record for each are in `ci/vhci/peers.rb` and
+  `spec/vhci/e2e_spec.rb`; `spec/support/vhci.rb` has the helpers. Only
+  controllers with the emulator's address prefix and manufacturer are ever
+  configured. A behaviour btvirt cannot emulate is listed in TODO item 25
+  rather than faked.
 - `spec/support/fake_att_peer.rb` is the GATT harness: a scripted ATT peer and
   `GattDatabase.generate` for property tests. Walker behaviour is specified
   against it, not against a reimplementation of the walker.
@@ -241,8 +259,10 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
 ## Replaying captures
 
 `spec/fixtures/` holds `btmon_raw_*.log` captures from device runs, some very
-large, and `btmon_gatt_walk.log`, a small cut with three concurrent GATT walks
-(its README records the provenance and expected counts). Captures are the
+large, `btmon_gatt_walk.log`, a small cut with three concurrent GATT walks, and
+`btmon_vhci_e2e.log`, current btmon against every emulated peer (cut with
+`ci/vhci/cut-fixture.rb`). Each fixture's README records the provenance and
+expected counts. Captures are the
 strongest verification short of hardware.
 
 - Replay through the shipped classes (`BtmonHandler.allocate` with an injected
@@ -250,8 +270,8 @@ strongest verification short of hardware.
   `spec/support/btmon_replay_harness.rb` does this. Validate a harness by
   checking it reproduces the counters the device reported.
 - `btmon_chunk.log`-style fixtures are a different format and hang `chunker_spec`
-  rather than fail; only `btmon.stdout` and `btmon_gatt_walk.log` are referenced
-  by specs.
+  rather than fail; only `btmon.stdout`, `btmon_gatt_walk.log` and
+  `btmon_vhci_e2e.log` are referenced by specs.
 - Measure from ground truth. How long discovery was off comes from the capture's
   `MGMT Event: Discovering` transitions, not from our log lines, which fire only
   when we notice. Measure old and new captures with the same script before
@@ -272,6 +292,9 @@ strongest verification short of hardware.
   with every line's byte length and dump/gutter agreement preserved so replay
   counts and padded-header alignment hold. The fixture's README records the rule
   and the invariants (line count, byte count, sha256), never the mapping.
+  Captures of emulated controllers only (the vhci tier, run in the VM) are not
+  rewritten: their addresses and names are the emulator's. A host-vhci run's
+  capture can include the host's real devices and is never a fixture.
 
 ## Conventions
 
@@ -300,6 +323,8 @@ strongest verification short of hardware.
   hint byte), names with a serial or address, serials, System IDs, per-device
   payload fields. Synthetic public addresses use a locally administered OUI,
   random ones keep the bits their tag implies; the mapping is never committed.
+  btvirt's own addresses (`00:AA:01:<index>:<id>`) and the `bh-vhci-*` names
+  are emulated, not devices, and are used as they are.
 - GATT reads are read-only and unauthenticated by design: no pairing, no writes,
   no CCCD subscriptions. An attribute that needs security is recorded as
   `protected`, and the Identity_Set values (Device Name, Appearance, Device

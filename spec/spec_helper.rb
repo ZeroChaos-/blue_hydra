@@ -118,3 +118,9 @@ RSpec.configure do |config|
   end
 end
 
+
+# Specs against emulated controllers (spec/vhci) need ci/vhci/start.rb to have
+# run first; see ci/vhci/run.sh.
+RSpec.configure do |config|
+  config.filter_run_excluding vhci: true unless ENV["BLUE_HYDRA_VHCI"]
+end

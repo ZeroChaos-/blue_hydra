@@ -4,14 +4,14 @@
 # --enable-deprecated): btvirt, btmgmt, btgatt-server, test-runner, btmon,
 # hcitool.
 # Usage: ci/vhci/build-bluez-tools.sh <bluez release tarball> <output dir>
+# The tarball is unpacked into <output dir> itself and built in place, so the
+# tools end up at <output dir>/tools/test-runner, <output dir>/emulator/btvirt
+# and so on.
 set -eu
-tarball=$1
-out=$2
-mkdir -p "$out"
-cd "$out"
-src=$(basename "$tarball" .tar.xz)
-[ -d "$src" ] || tar xf "$tarball"
-cd "$src"
+tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+mkdir -p "$2"
+cd "$2"
+[ -f configure ] || tar -xf "$tarball" --strip-components=1
 [ -f Makefile ] || ./configure --enable-testing --enable-tools --enable-deprecated \
   --disable-systemd --disable-cups --disable-obex --disable-manpages --disable-a2dp \
   --disable-avrcp --disable-network --disable-udev --disable-hid --disable-hog \

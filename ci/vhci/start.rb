@@ -1,0 +1,69 @@
+# Start btvirt, configure the peers in ci/vhci/peers.rb and write a JSON map of
+# who is where for spec/vhci.
+# Usage: ruby ci/vhci/start.rb <bluez tree> <output json>
+#
+# Only emulated controllers are configured (VhciPeers.emulated), so on a host
+# with a real adapter (the arm64 host-vhci job) the real one is left alone.
+# btvirt runs at -C 5.2: BlueZ 5.88's default Core 6.2
+# controllers never finish setup on Linux 7.3, which rejects their LE Read
+# Connection Interval reply length.
+require "json"
+require_relative "peers"
+
+bluez, out = ARGV
+abort "usage: #{$0} <bluez tree> <output json>" unless bluez && out
+btmgmt = File.join(bluez, "tools/btmgmt")
+
+before = VhciPeers.emulated(btmgmt)
+abort "emulated controllers already present: #{before.inspect}" unless before.empty?
+
+log_dir = File.dirname(out)
+btvirt = spawn(File.join(bluez, "emulator/btvirt"), "-C", "5.2", "-l#{VhciPeers.controllers}",
+               out: File.join(log_dir, "btvirt.log"), err: [:child, :out], pgroup: true)
+Process.detach(btvirt)
+
+controllers = []
+100.times do
+  controllers = VhciPeers.emulated(btmgmt)
+  break if controllers.size == VhciPeers.controllers
+  sleep 0.2
+end
+abort "btvirt brought up #{controllers.size} of #{VhciPeers.controllers} controllers" \
+  unless controllers.size == VhciPeers.controllers
+
+scanner, *peer_controllers = controllers
+failures = []
+gatt_servers = []
+peers = VhciPeers::PEERS.zip(peer_controllers).to_h do |peer, ctrl|
+  peer[:setup].each do |cmd|
+    cmd = cmd.map { |a| a == :static_address ? VhciPeers.static_address(ctrl[:address]) : a }
+    output = IO.popen([btmgmt, "--index", ctrl[:index].to_s, *cmd], err: [:child, :out], &:read)
+    failures << "#{peer[:role]} (hci#{ctrl[:index]}) #{cmd.join(' ')}: #{output.strip}" \
+      unless $?.success? && output !~ /failed|invalid|error/i
+  end
+  if peer[:gatt_server]
+    fifo = File.join(log_dir, "btgatt-server-#{ctrl[:index]}.in")
+    File.mkfifo(fifo) unless File.exist?(fifo)
+    log = File.join(log_dir, "btgatt-server-#{ctrl[:index]}.log")
+    # btgatt-server exits once a client disconnects and needs a pollable stdin;
+    # the loop restarts it and the FIFO, held open by the sleep, is that stdin.
+    gatt_servers << spawn("sh", "-c",
+                          "sleep 100000 > #{fifo} & while :; do " \
+                          "#{File.join(bluez, 'tools/btgatt-server')} -i hci#{ctrl[:index]} -t public -r " \
+                          "< #{fifo} >> #{log} 2>&1; sleep 0.2; done", pgroup: true)
+    Process.detach(gatt_servers.last)
+  end
+  [peer[:role], ctrl.merge(address_type: peer[:setup].flatten.include?("privacy") ? "rpa" : "public")]
+end
+
+map = {
+  btvirt_pid: btvirt,
+  helper_pids: gatt_servers,
+  scanner: scanner.merge(device: "hci#{scanner[:index]}"),
+  peers: peers,
+  absent: VhciPeers::ABSENT,
+  setup_failures: failures
+}
+File.write(out, JSON.pretty_generate(map))
+puts JSON.pretty_generate(map)
+exit(failures.empty? ? 0 : 1)

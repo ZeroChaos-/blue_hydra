@@ -14,6 +14,93 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: docker build -f ci/docker/${{ matrix.distro }}.Dockerfile -t blue-hydra-ci-${{ matrix.distro }} .
+        run: docker build --target unit -f ci/docker/${{ matrix.distro }}.Dockerfile -t blue-hydra-ci-${{ matrix.distro }} .
       - name: Run specs
         run: docker run --rm blue-hydra-ci-${{ matrix.distro }}
+
+  # The kernel the vhci VM boots: GitHub's amd64 runner kernel has CONFIG_BT=n.
+  vm-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out/kernel
+          key: vm-kernel-${{ hashFiles('ci/vm-kernel/**') }}
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ci/vm-kernel/build-docker.sh out/kernel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vm-kernel
+          path: out/kernel/bzImage
+
+  # The whole suite, spec/vhci included, in a VM against emulated controllers.
+  # There is no pentoo vhci image: Pentoo's binhost has no qemu (TODO item 22).
+  vhci-vm:
+    needs: vm-kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu-26.04, alpine]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-kernel
+          path: out/kernel
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Build
+        run: docker build --target vhci -f ci/docker/${{ matrix.distro }}.Dockerfile -t blue-hydra-vhci-${{ matrix.distro }} .
+      - name: Run specs in the VM
+        run: ci/vhci/run-vm.sh -o out/results blue-hydra-vhci-${{ matrix.distro }} out/kernel/bzImage /app/ci/vhci/run.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vhci-vm-${{ matrix.distro }}
+          path: out/results
+
+  # The same, in a container on the runner's own kernel, which has hci_vhci on
+  # arm64. Bluetooth sockets work only in the initial network namespace and
+  # mgmt writes need CAP_NET_ADMIN.
+  vhci-host:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu-26.04, alpine]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load hci_vhci
+        run: |
+          uname -r
+          sudo modprobe hci_vhci || {
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe hci_vhci
+          }
+          sudo systemctl stop bluetooth 2>/dev/null || true
+          ls -l /dev/vhci
+      - name: Build
+        run: docker build --target vhci -f ci/docker/${{ matrix.distro }}.Dockerfile -t blue-hydra-vhci-${{ matrix.distro }} .
+      - name: Run specs against the host's vhci
+        run: |
+          mkdir -p out/results
+          docker run --rm --network host --cap-add NET_ADMIN --device /dev/vhci \
+            -v "$PWD/out/results:/out" -e BLUE_HYDRA_VHCI_OUT=/out \
+            blue-hydra-vhci-${{ matrix.distro }} ci/vhci/run.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vhci-host-${{ matrix.distro }}
+          path: out/results

@@ -7,10 +7,11 @@
 # toolchain (gcc, make, flex, bison, bc, libelf, libssl).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-tarball=$1
 out=$2
-version=$(cat "$here/version")
 mkdir -p "$out/src"
+out=$(cd "$out" && pwd)
+tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+version=$(cat "$here/version")
 cd "$out/src"
 [ -d "linux-$version" ] || tar xf "$tarball"
 cd "linux-$version"

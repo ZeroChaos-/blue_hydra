@@ -782,6 +782,11 @@ Open items
   which the watcher never sees; the wait would then time out. If that happens,
   close and reopen the raw HCI socket on Index Removed, or follow Index Added
   for a controller with the same address.
+- Software check (item 22, spec/vhci/presence_spec.rb): a btvirt controller
+  killed and restarted came back under the same index, the watcher restored
+  power and LE and moved the generation, and one that stayed away gave
+  exactly one on_controller_gone. An emulated controller is not a USB radio
+  re-enumerating, so (a)-(d) above still need hardware.
 - A direct LE batch, l2ping probe or hcitool info that is already running when
   the controller drops is not held (only mgmt commands are). Its failure is
   counted and struck like any other; if the counters show that after real
@@ -804,49 +809,33 @@ Open items
 --------------------------------------------------------------------------------
 22. Run the full suite in CI against virtual HCI controllers
 --------------------------------------------------------------------------------
-- CI stubs btmon and never opens a Bluetooth socket, so Mgmt, HciCommand,
-  L2Ping, LeConnect, GattWalker and the presence watcher only meet doubles.
-  The btmon -> DB pipeline meets only captures.
-- runner_spec needs no controller: the discovery thread is off under
-  BLUE_HYDRA=test. It failed because its 2015 fixture prints handle-only
-  events (`Handle: 256`, no address), which were dropped as zero-address.
-  Item 3(b)'s handle map fixed that, and CI now runs it.
-- A spike (2026-11-19) ran bin/blue_hydra end to end against BlueZ 5.88 btvirt
-  controllers. It booted a 7.3.5 kernel under QEMU/KVM with BlueZ's
-  tools/test-runner, inside the CI image, passing only /dev/kvm.
-- Working:
-  - peers configured with btmgmt (names, iBeacon, manufacturer data);
-  - LE auto-connect and Read Remote Version (5.2, subversion 0,
-    manufacturer 1521);
-  - a complete GATT walk of btgatt-server;
-  - L2Ping reachable and unreachable;
-  - the presence watcher across a btvirt kill and restart. The controller
-    came back as hci0 with HciCommand's socket open.
-- Found:
-  - mgmt events from every index reach our Mgmt;
-  - unbound L2Ping and LeConnect pick their own route;
-  - a missing hcitool crashes the discovery loop;
-  - btvirt cannot connect to RPA peers;
-  - BlueZ 5.88 btvirt's default Core 6.2 controllers fail setup on kernel
-    7.3 (LE Read Connection Interval reply length), so btvirt has to run
-    with -C 5.2.
-- Constraints:
-  - Bluetooth sockets only work in the initial network namespace, and mgmt
-    writes need CAP_NET_ADMIN. A host-vhci container therefore needs
-    --network host --cap-add NET_ADMIN --device /dev/vhci and sees the
-    host's real controllers.
-  - GitHub's amd64 runner kernel has CONFIG_BT=n; arm64 runners have
-    hci_vhci.
-  - btvirt is not installed by Gentoo or Alpine.
-- Plan:
-  - fix the multi-controller bugs (3(b) is done);
-  - build BlueZ test tools from the latest release in each image;
-  - add a vhci spec tier (tagged, real sockets) and an end-to-end run whose
-    btmon capture becomes a replay fixture;
-  - run it in a VM with our own kernel on amd64 (all three distros) and in
-    host-vhci containers on arm64 runners (ubuntu-26.04, alpine);
-  - list what BlueZ tools cannot emulate, as the case for a programmable
-    peer.
+- Done for ubuntu-26.04 and alpine: the vhci tier (README "Running the specs
+  against virtual controllers", AGENTS "Running the specs") runs the whole
+  suite plus spec/vhci against BlueZ 5.88 btvirt controllers, one scanner and
+  the six peers in ci/vhci/peers.rb. spec/vhci/e2e_spec.rb runs bin/blue_hydra
+  against them and checks every peer's record and the health counters; its
+  btmon capture became spec/fixtures/btmon_vhci_e2e.log, replayed on every
+  distro. CI runs it in a VM with our own kernel on amd64 (vhci-vm) and in a
+  container on the arm64 runners' own kernel (vhci-host).
+- It found, and the fixes landed with it: mgmt events from other controllers
+  reaching our Mgmt; L2Ping paging out of whichever controller the kernel
+  picked and reporting every refused PSM as :error; current btmon's Request
+  line dropping every successful Connect Complete and Remote Name, and its
+  Features[..] pages and BR/EDR Address lines going unparsed, so classic
+  names, features and LE features were never recorded; a clean shutdown
+  exiting 7; a missing hcitool crashing the discovery loop.
+- Open:
+  - pentoo: its binhost has no qemu, and building it (x86_64 softmmu, minimal
+    USE) took 6 min on 24 cores, an estimated 25-35 min on a runner. Either
+    build it in a pentoo vhci stage with the layer cached in CI, or boot the
+    pentoo rootfs with another image's qemu.
+  - vhci-host on ubuntu-24.04-arm has not run yet; it needs a pushed branch.
+    It assumes hci_vhci loads (linux-modules-extra as a fallback).
+  - btvirt must run with -C 5.2: BlueZ 5.88's default Core 6.2 controllers
+    fail setup on Linux 7.3, which rejects their LE Read Connection Interval
+    (0x20a3) reply length. Worth reporting upstream; drop -C once fixed.
+  - spec/runner_spec.rb could gain a second example on btmon_vhci_e2e.log, to
+    cover the result thread and DB on current btmon without a controller.
 --------------------------------------------------------------------------------
 24. Pin LeConnect to bt_device on multi-adapter hosts
 --------------------------------------------------------------------------------
@@ -873,3 +862,26 @@ Open items
     reserved, and check the outcome classification still holds;
   - add the check to spec/vhci/probes_spec.rb: LeConnect's link must come up
     on the scanner's index (Mgmt connection_events), as L2Ping's does.
+--------------------------------------------------------------------------------
+25. What the vhci peers cannot emulate
+--------------------------------------------------------------------------------
+- The vhci tier (item 22) uses BlueZ's own tools as peers: btvirt
+  controllers configured with btmgmt, and btgatt-server. What those cannot do
+  is the case for a programmable peer (a Ruby ATT server built on
+  GattDatabase, or Bumble):
+  - GATT databases other than btgatt-server's fixed one: Device Information
+    strings, PnP ID, System ID, a Database Hash and the rewalk policy, long
+    and blob values, protected attributes, Android's 0x10 answer to the
+    secondary-service sweep, peers that stall or disconnect mid-walk, MTU
+    edge cases. A peer without btgatt-server answers no ATT at all (the
+    dual-mode peer's walk times out).
+  - Connecting to a resolvable private address: btdev matches the identity
+    address, so direct LE connects to the RPA peer only ever see the link drop.
+  - Per-peer LMP version, manufacturer or subversion: one -C per btvirt
+    process, manufacturer fixed at 1521, subversion 0.
+  - RSSI and range changes (always -60 dBm), packet loss and RF timeouts
+    (btdev never drops), the controller's connection limit (EMLINK).
+  - Many peers per run, and a pairing initiator (btmgmt pair toward the
+    scanner is untested).
+  - ubertooth.
+- A USB radio re-enumerating (item 20) is not a btvirt restart either.

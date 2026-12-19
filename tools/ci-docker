@@ -1,11 +1,32 @@
 #!/bin/sh
-# Build and run the CI spec images locally, the same ones .github/workflows/specs.yml uses.
-# Usage: tools/ci-docker [distro...]    distro: pentoo ubuntu-26.04 alpine (default: all)
+# Build and run the CI images locally, the same ones .github/workflows/specs.yml uses.
+# Usage: tools/ci-docker [--vhci] [distro...]    distro: pentoo ubuntu-26.04 alpine (default: all)
+# Without --vhci: builds each distro's unit image and runs the specs in it.
+# With --vhci: builds the VM kernel once (ci/vm-kernel/build-docker.sh) into
+# ~/.cache/blue_hydra-ci/kernel-<version>-<config sum>/bzImage, builds each
+# distro's vhci image (blue-hydra-vhci-<distro>) and runs ci/vhci/run.sh in the
+# VM against emulated controllers (ci/vhci/run-vm.sh), results in
+# ~/.cache/blue_hydra-ci/out/<distro>. A distro without a vhci stage is skipped.
 # Builds and runs under nice, prints PASS/FAIL per distro, exits non-zero if any failed.
 # The repo is COPYed into each image; the checkout is not mounted.
 
 cd "$(dirname "$0")/.." || exit 1
+vhci=0
+if [ "${1:-}" = --vhci ]; then
+  vhci=1
+  shift
+fi
 [ $# -gt 0 ] || set -- pentoo ubuntu-26.04 alpine
+
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/blue_hydra-ci
+if [ "$vhci" -eq 1 ]; then
+  sum=$(sha256sum ci/vm-kernel/config | cut -c1-8)
+  kernel=$cache/kernel-$(cat ci/vm-kernel/version)-$sum/bzImage
+  if [ ! -f "$kernel" ]; then
+    echo "=== kernel: build"
+    ci/vm-kernel/build-docker.sh "$(dirname "$kernel")" || exit 1
+  fi
+fi
 
 failed=0
 summary=""
@@ -17,17 +38,34 @@ for d in "$@"; do
     failed=1
     continue
   fi
-  tag="blue-hydra-ci-$d"
+  if [ "$vhci" -eq 1 ]; then
+    target=vhci
+    tag="blue-hydra-vhci-$d"
+    if ! grep -q -i ' AS vhci$' "$f"; then
+      summary="$summary$d: SKIP (no vhci stage)\n"
+      continue
+    fi
+  else
+    target=unit
+    tag="blue-hydra-ci-$d"
+  fi
   echo "=== $d: build"
   # Host networking, because the bridge's 1500-byte MTU is larger than a VPN
   # or cellular path's, and package downloads in the build then hang in TLS.
-  if ! nice docker build --network host -f "$f" -t "$tag" .; then
+  if ! nice docker build --network host --target "$target" -f "$f" -t "$tag" .; then
     summary="$summary$d: FAIL (build)\n"
     failed=1
     continue
   fi
   echo "=== $d: run"
-  if nice docker run --rm "$tag"; then
+  if [ "$vhci" -eq 1 ]; then
+    if nice ci/vhci/run-vm.sh -o "$cache/out/$d" "$tag" "$kernel" /app/ci/vhci/run.sh; then
+      summary="$summary$d: PASS\n"
+    else
+      summary="$summary$d: FAIL (vhci)\n"
+      failed=1
+    fi
+  elif nice docker run --rm "$tag"; then
     summary="$summary$d: PASS\n"
   else
     summary="$summary$d: FAIL (specs)\n"

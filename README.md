@@ -206,30 +206,58 @@ ubuntu-26.04 and alpine, all three by default) under `nice`. It prints PASS or
 FAIL per distro and exits non-zero if any failed, the same thing
 `.github/workflows/specs.yml` runs. The repository is copied into each image, so
 the checkout is untouched. Each run checks `ruby -wc` over `lib/` for warnings,
-then runs the whole spec suite; none of it needs a controller.
-The Dockerfiles are in `ci/docker/`.
+then runs the whole spec suite; none of it needs a controller (`spec/vhci`,
+which does, is skipped; see below).
+The Dockerfiles are in `ci/docker/`; a plain `docker build` builds the `unit`
+stage.
 
-## Smoke check against virtual controllers
+## Running the specs against virtual controllers
 
-`ci/vhci/` runs blue_hydra's own Bluetooth code against emulated controllers
-(BlueZ `btvirt`), in a QEMU VM with its own kernel, so the host's adapters and
-`bluetoothd` are never touched. Only `/dev/kvm` is passed into the container.
-It checks that LeConnect and L2Ping reach emulated peers, and that Mgmt ignores
-another controller's events. It is manual for now. Building the kernel and the
-BlueZ tools needs a toolchain image (any image with gcc, make, flex, bison, bc,
-libelf, libssl, glib, dbus, readline and libical headers). Run the builds with
-`--network host`, so a VPN or cellular link's smaller MTU does not stall the
-downloads.
+The vhci tier runs the whole suite again with real Bluetooth sockets, plus the
+specs in `spec/vhci/`, against controllers emulated by BlueZ's `btvirt`: one
+scanner and six peers (LE with a GATT server, iBeacon, resolvable private
+address, extended advertising, a classic phone and a dual-mode device, see
+`ci/vhci/peers.rb`). `spec/vhci/e2e_spec.rb` runs `bin/blue_hydra` against them
+for 100 s and checks what it records and its health counters; the others drive
+the probes, Mgmt and the presence watcher directly.
+
+`tools/ci-docker --vhci [distro...]` does it locally in a QEMU VM with its own
+kernel, so the host's adapters and `bluetoothd` are never touched; only
+`/dev/kvm` is passed into the container. It builds the pinned kernel once into
+`~/.cache/blue_hydra-ci/kernel-<version>-<config sum>/bzImage`, builds each
+distro's `vhci` image, runs the suite in the VM and leaves the logs, the e2e
+btmon capture and the device table in `~/.cache/blue_hydra-ci/out/<distro>`.
+There is no pentoo vhci image yet: Pentoo's binhost has no qemu. Builds run
+with `--network host`, so a VPN or cellular link's smaller MTU does not stall
+the downloads.
+
+The pieces, for running them by hand:
+
+- Kernel: `ci/vm-kernel/build-docker.sh <outdir>` builds the version in
+  `ci/vm-kernel/version` (checked against `ci/vm-kernel/sha256`) and leaves
+  `<outdir>/bzImage`. One kernel serves every distro.
+- Images: `docker build --network host --target vhci -f ci/docker/<distro>.Dockerfile -t blue-hydra-vhci-<distro> .`
+  adds qemu and BlueZ's test tools (`ci/vhci/bluez.version` and
+  `ci/vhci/bluez.sha256`), built into `/opt/bluez`.
+- Run: `ci/vhci/run-vm.sh [-t tree] [-o outdir] <image> <bzImage> <guest script> [args...]`
+  runs the guest script in the VM and exits with its status. `-t` mounts a
+  checkout read-only over the image's copy, for iterating without rebuilding;
+  `-o` is the results directory. Guest arguments must not contain spaces.
+  `/app/ci/vhci/run.sh` runs the whole suite, or rspec with whatever arguments
+  it is given (`/app/ci/vhci/run.sh spec/vhci`); `/app/ci/vhci/selftest.sh`
+  checks that an image is complete.
 
 ```sh
-# pinned versions: ci/vm-kernel/version and BlueZ 5.88
-ci/vm-kernel/build.sh linux-$(cat ci/vm-kernel/version).tar.xz out/kernel
-ci/vhci/build-bluez-tools.sh bluez-5.88.tar.xz out/bluez
-# image: a CI image (tools/ci-docker) with qemu-system-x86_64 added
-ci/vhci/run-vm.sh <image> out/kernel/bzImage out/bluez/bluez-5.88 "$PWD" /src/ci/vhci/smoke.sh
+ci/vm-kernel/build-docker.sh out/kernel
+docker build --network host --target vhci -f ci/docker/alpine.Dockerfile -t blue-hydra-vhci-alpine .
+ci/vhci/run-vm.sh -t "$PWD" -o out/results blue-hydra-vhci-alpine out/kernel/bzImage /app/ci/vhci/run.sh spec/vhci
 ```
 
-It prints PASS or FAIL per check and `SMOKE PASS` at the end.
+CI also runs `ci/vhci/run.sh` directly on GitHub's arm64 runners, whose kernel
+has `hci_vhci`, in a container started with `--network host --cap-add NET_ADMIN
+--device /dev/vhci`. That container sees the host's controllers; only emulated
+ones (the emulator's address prefix and manufacturer) are ever configured. Do
+not run it that way on a machine with a real adapter you care about.
 
 ## Troubleshooting
 
