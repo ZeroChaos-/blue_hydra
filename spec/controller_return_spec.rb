@@ -691,7 +691,7 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         [name, BlueHydra::CliUserInterfaceTracker.public_send(name)]
       end
       allow(BlueHydra::ConnectTracker).to receive(:strike)
-      runner.mgmt = instance_double(BlueHydra::Mgmt, controller_generation: 1)
+      runner.mgmt = instance_double(BlueHydra::Mgmt, controller_generation: 1, connection_event_seq: 0)
       allow(runner.mgmt).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     end
 

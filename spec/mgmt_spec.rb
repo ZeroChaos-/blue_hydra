@@ -344,17 +344,55 @@ describe BlueHydra::Mgmt do
 
     it "forwards Device Connected as {type: :connected, address:}" do
       dispatch(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, conn_params("AA:BB:CC:DD:EE:FF"))
-      expect(mgmt.connection_events.pop).to eq(type: :connected, address: "AA:BB:CC:DD:EE:FF")
+      expect(mgmt.connection_events.pop).to include(type: :connected, address: "AA:BB:CC:DD:EE:FF")
     end
 
     it "forwards Device Disconnected as {type: :disconnected, address:}" do
       dispatch(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, conn_params("11:22:33:44:55:66"))
-      expect(mgmt.connection_events.pop).to eq(type: :disconnected, address: "11:22:33:44:55:66")
+      expect(mgmt.connection_events.pop).to include(type: :disconnected, address: "11:22:33:44:55:66")
     end
 
     it "forwards Connect Failed as {type: :failed, address:}" do
       dispatch(BlueHydra::Mgmt::EV_CONNECT_FAILED, conn_params("AA:BB:CC:DD:EE:FF"))
-      expect(mgmt.connection_events.pop).to eq(type: :failed, address: "AA:BB:CC:DD:EE:FF")
+      expect(mgmt.connection_events.pop).to include(type: :failed, address: "AA:BB:CC:DD:EE:FF")
+    end
+
+    def bredr_params(mac)
+      conn_params(mac, [BlueHydra::Mgmt::ADDR_TYPE_BREDR].pack("C") + ("\x00" * 8).b)
+    end
+
+    it "queues each event with its address type and a rising sequence number" do
+      expect(mgmt.connection_event_seq).to eq(0)
+
+      dispatch(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, conn_params("AA:BB:CC:DD:EE:FF"))
+      dispatch(BlueHydra::Mgmt::EV_CONNECT_FAILED, bredr_params("AA:BB:CC:DD:EE:FF"))
+
+      expect([mgmt.connection_events.pop, mgmt.connection_events.pop]).to eq([
+        { type: :connected, address: "AA:BB:CC:DD:EE:FF", address_type: BlueHydra::Mgmt::LE_PUBLIC, seq: 1 },
+        { type: :failed, address: "AA:BB:CC:DD:EE:FF", address_type: BlueHydra::Mgmt::ADDR_TYPE_BREDR, seq: 2 }
+      ])
+      expect(mgmt.connection_event_seq).to eq(2)
+    end
+
+    # A dual-mode device reports both links under one address. Against emulated
+    # peers a classic info scan's BR/EDR link came and went while the device's
+    # LE link was the one a Walk needed.
+    it "keeps a BR/EDR link out of link_up? and the Device Connected callback, but queues it" do
+      calls = []
+      mgmt.on_device_connected = ->(address) { calls << address }
+
+      dispatch(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, conn_params("AA:BB:CC:DD:EE:FF"))
+      dispatch(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, bredr_params("AA:BB:CC:DD:EE:FF"))
+      dispatch(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, bredr_params("11:22:33:44:55:66"))
+
+      expect(mgmt.link_up?("AA:BB:CC:DD:EE:FF")).to be_a(Float)
+      expect(mgmt.link_up?("11:22:33:44:55:66")).to be_nil
+      expect(calls).to eq(["AA:BB:CC:DD:EE:FF"])
+      expect(Array.new(3) { mgmt.connection_events.pop.values_at(:type, :address_type) }).to eq([
+        [:connected, BlueHydra::Mgmt::LE_PUBLIC],
+        [:disconnected, BlueHydra::Mgmt::ADDR_TYPE_BREDR],
+        [:connected, BlueHydra::Mgmt::ADDR_TYPE_BREDR]
+      ])
     end
 
     it "drops an undecodable (too-short) connection event without raising or enqueuing" do
@@ -467,7 +505,7 @@ describe BlueHydra::Mgmt do
       it "still queues Device Connected as {type: :connected, address:} with the Link recorded" do
         dispatch(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, conn_params("AA:BB:CC:DD:EE:FF"))
 
-        expect(mgmt.connection_events.pop).to eq(type: :connected, address: "AA:BB:CC:DD:EE:FF")
+        expect(mgmt.connection_events.pop).to include(type: :connected, address: "AA:BB:CC:DD:EE:FF")
         expect(mgmt.link_up?("AA:BB:CC:DD:EE:FF")).to be_a(Float)
       end
 
@@ -484,7 +522,7 @@ describe BlueHydra::Mgmt do
         dispatch(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, conn_params("AA:BB:CC:DD:EE:FF"))
 
         expect(seen_at_push).to be_a(Float)
-        expect(mgmt.connection_events.pop).to eq(type: :connected, address: "AA:BB:CC:DD:EE:FF")
+        expect(mgmt.connection_events.pop).to include(type: :connected, address: "AA:BB:CC:DD:EE:FF")
       end
     end
 
@@ -518,9 +556,9 @@ describe BlueHydra::Mgmt do
         dispatch(BlueHydra::Mgmt::EV_CONNECT_FAILED, conn_params("11:22:33:44:55:66"))
 
         expect(calls).to be_empty
-        expect(drain(mgmt.connection_events)).to eq([
-          { type: :disconnected, address: "AA:BB:CC:DD:EE:FF" },
-          { type: :failed,       address: "11:22:33:44:55:66" }
+        expect(drain(mgmt.connection_events)).to match([
+          a_hash_including(type: :disconnected, address: "AA:BB:CC:DD:EE:FF"),
+          a_hash_including(type: :failed,       address: "11:22:33:44:55:66")
         ])
       end
 
@@ -557,7 +595,7 @@ describe BlueHydra::Mgmt do
         expect(order).to eq([:pushed, :callback])
         expect(seen_by_callback[:queued]).to eq(1)
         expect(seen_by_callback[:link_up]).to be_a(Float)
-        expect(mgmt.connection_events.pop).to eq(type: :connected, address: "AA:BB:CC:DD:EE:FF")
+        expect(mgmt.connection_events.pop).to include(type: :connected, address: "AA:BB:CC:DD:EE:FF")
       end
 
       # Requirement 2.8: a raising handoff is one error line. The reader keeps
@@ -582,10 +620,10 @@ describe BlueHydra::Mgmt do
 
         expect(calls).to eq(["AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"])
         expect(BlueHydra.logger).to have_received(:error).twice
-        expect(drain(mgmt.connection_events)).to eq([
-          { type: :connected,    address: "AA:BB:CC:DD:EE:FF" },
-          { type: :connected,    address: "11:22:33:44:55:66" },
-          { type: :disconnected, address: "AA:BB:CC:DD:EE:FF" }
+        expect(drain(mgmt.connection_events)).to match([
+          a_hash_including(type: :connected,    address: "AA:BB:CC:DD:EE:FF"),
+          a_hash_including(type: :connected,    address: "11:22:33:44:55:66"),
+          a_hash_including(type: :disconnected, address: "AA:BB:CC:DD:EE:FF")
         ])
         expect(mgmt.link_up?("AA:BB:CC:DD:EE:FF")).to be_nil
         expect(mgmt.link_up?("11:22:33:44:55:66")).to be_a(Float)
@@ -601,10 +639,10 @@ describe BlueHydra::Mgmt do
         dispatch(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, conn_params("AA:BB:CC:DD:EE:FF"))
         dispatch(BlueHydra::Mgmt::EV_CONNECT_FAILED, conn_params("11:22:33:44:55:66"))
 
-        expect(drain(mgmt.connection_events)).to eq([
-          { type: :connected,    address: "AA:BB:CC:DD:EE:FF" },
-          { type: :disconnected, address: "AA:BB:CC:DD:EE:FF" },
-          { type: :failed,       address: "11:22:33:44:55:66" }
+        expect(drain(mgmt.connection_events)).to match([
+          a_hash_including(type: :connected,    address: "AA:BB:CC:DD:EE:FF"),
+          a_hash_including(type: :disconnected, address: "AA:BB:CC:DD:EE:FF"),
+          a_hash_including(type: :failed,       address: "11:22:33:44:55:66")
         ])
         expect(mgmt.link_up?("AA:BB:CC:DD:EE:FF")).to be_nil
         expect(BlueHydra.logger).not_to have_received(:error)
@@ -1550,7 +1588,7 @@ describe "BlueHydra::Mgmt re-arm completion reporting" do
       BlueHydra::Mgmt::EV_DEVICE_CONNECTED, 0,
       BlueHydra::Mgmt.pack_address("AA:BB:CC:DD:EE:FF") + ("\x00" * 9).b
     ))
-    expect(mgmt.connection_events.pop).to eq(type: :connected, address: "AA:BB:CC:DD:EE:FF")
+    expect(mgmt.connection_events.pop).to include(type: :connected, address: "AA:BB:CC:DD:EE:FF")
   end
 end
 
@@ -1559,7 +1597,7 @@ end
 describe BlueHydra::Mgmt, "events from another controller" do
   let(:mgmt) { BlueHydra::Mgmt.new(0, socket: instance_double("Socket")) }
   let(:addr) { "AA:BB:CC:DD:EE:FF" }
-  let(:conn) { BlueHydra::Mgmt.pack_address(addr) + "\x00".b }
+  let(:conn) { BlueHydra::Mgmt.pack_address(addr) + [BlueHydra::Mgmt::LE_PUBLIC].pack("C") }
   let(:calls) { [] }
 
   before do
@@ -1596,7 +1634,7 @@ describe BlueHydra::Mgmt, "events from another controller" do
     event(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, 0, conn)
 
     expect(mgmt.link_up?(addr)).not_to be_nil
-    expect(mgmt.connection_events.pop).to eq(type: :connected, address: addr)
+    expect(mgmt.connection_events.pop).to include(type: :connected, address: addr)
     expect(calls).to eq([addr])
   end
 
@@ -1615,7 +1653,7 @@ describe BlueHydra::Mgmt, "events from another controller" do
     event(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, 0, conn)
 
     expect(mgmt.link_up?(addr)).to be_nil
-    expect(mgmt.connection_events.pop).to eq(type: :disconnected, address: addr)
+    expect(mgmt.connection_events.pop).to include(type: :disconnected, address: addr)
   end
 
   it "ignores Connect Failed: nothing queued" do
@@ -1628,7 +1666,7 @@ describe BlueHydra::Mgmt, "events from another controller" do
   it "handles Connect Failed for its own index" do
     event(BlueHydra::Mgmt::EV_CONNECT_FAILED, 0, conn + "\x00".b)
 
-    expect(mgmt.connection_events.pop).to eq(type: :failed, address: addr)
+    expect(mgmt.connection_events.pop).to include(type: :failed, address: addr)
   end
 
   {

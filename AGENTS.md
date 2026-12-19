@@ -72,6 +72,14 @@ detail.
   and `Mgmt` drops any event whose header index is not its own. Command
   Complete and Status are queued to the issuing socket only (`mgmt_cmd_status`,
   `mgmt_cmd_complete` -> `sock_queue_rcv_skb`), so replies need no index check.
+- Device Connected, Disconnected and Connect Failed carry an address type, and
+  a dual-mode device reports its BR/EDR and LE links under one address (a
+  power cycle after a classic info scan sends Connect Failed for the BR/EDR
+  link). `Mgmt` queues each event with its type and a sequence number and lets
+  only LE events touch the link-up set and the Device Connected callback. The
+  Runner applies an event to an auto-connect entry only if it is LE and was
+  queued after the entry's Add Device (`Runner#applies_to_entry?`, against the
+  `connection_event_seq` read before the send), so the queue is never cleared.
 - `L2Ping` (PSM 0, BR/EDR) and `LeConnect` (no PSM, no CID, LE public) bind to
   `LOCAL_ADAPTER_ADDRESS` before connecting. Unbound, `l2cap_chan_connect`
   takes `hci_get_route`'s pick: the first up controller whose address is not

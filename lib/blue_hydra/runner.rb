@@ -591,7 +591,6 @@ module BlueHydra
     # on the next cycle's start_discovery (which clears the suppression flag).
     def connect_phase
       started = Time.now
-      drain_connection_events
       disable_scan_before_connect # sets @discovery_suppressed + Stop Discovery
       deadline = Time.now + DISCOVERY_OFF_BUDGET
       loop do
@@ -802,6 +801,10 @@ module BlueHydra
     # Any other exception still reaches the discovery loop's handler.
     def add_to_auto_connect(address, le_address_type)
       addr_type = mgmt_le_address_type(le_address_type)
+      # Read before the send: the reader thread can queue this entry's Device
+      # Connected before this thread wakes from the reply, so a stamp read after
+      # it could discard the entry's own event as stale.
+      event_seq = mgmt.connection_event_seq
       begin
         status = mgmt.add_device(address, addr_type)
       rescue Timeout::Error
@@ -815,7 +818,7 @@ module BlueHydra
       if status == BlueHydra::Mgmt::STATUS_SUCCESS
         self.auto_connect_list[address] = {
           address_type: addr_type, added_at: Time.now, connected: false,
-          generation: mgmt.controller_generation
+          generation: mgmt.controller_generation, event_seq: event_seq
         }
         # Mirror written after the mgmt reply, under the mutex for the store
         # only, so the reader thread's lookup never waits on add_device.
@@ -929,7 +932,9 @@ module BlueHydra
     # auto-connect list. Runs only on the discovery thread (sole mutator of
     # auto_connect_list). Disconnect/failed remove the device immediately -
     # faster than any timer (Req 3.5); connected marks the entry connected and
-    # keeps it pending; events for addresses we are not tracking are ignored.
+    # keeps it pending; events for addresses we are not tracking, and events
+    # applies_to_entry? rejects, are consumed and ignored, so the queue is never
+    # cleared: an event at a phase boundary for a tracked device still counts.
     #
     # No GATT handoff happens here. The Mgmt reader thread already handed the
     # Link to the scanner as it dispatched the Device Connected (see
@@ -952,6 +957,7 @@ module BlueHydra
         address = event[:address]
         entry   = self.auto_connect_list[address]
         next unless entry # not a device this cycle is tracking
+        next unless applies_to_entry?(event, entry)
         case event[:type]
         when :connected
           entry[:connected] = true
@@ -976,10 +982,17 @@ module BlueHydra
       end
     end
 
-    # Discard any connection events left over from a prior phase so the CONNECT
-    # phase only reacts to events for the devices it just added.
-    def drain_connection_events
-      mgmt.connection_events.clear if mgmt
+    # Is a connection event for a tracked address about this entry? Entries are
+    # LE (Add Device takes LE only), and a dual-mode device's BR/EDR events
+    # share its address: seen against emulated peers, the power cycle before a
+    # classic info scan made the kernel send Connect Failed for the BR/EDR
+    # link hcitool had used, and that struck and removed the device's fresh LE
+    # entry. An event queued before the entry was added (seq at or below its
+    # stamp) belongs to an earlier link. An entry with no stamp is taken as
+    # fresh.
+    def applies_to_entry?(event, entry)
+      return false if event[:address_type] == BlueHydra::Mgmt::ADDR_TYPE_BREDR
+      event[:seq] > (entry[:event_seq] || 0)
     end
 
     # Remove every remaining auto-connect entry (mgmt Remove Device) so the

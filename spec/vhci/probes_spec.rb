@@ -41,7 +41,7 @@ describe "probes against emulated peers", :vhci do
     outcome = BlueHydra::LeConnect.new(Vhci.scanner_index, connect_timeout: 5, link_hold: 0.5)
                                   .connect_batch({ address => BlueHydra::Mgmt::LE_PUBLIC }, Time.now + 7)
     expect(outcome[address]).to eq(:connected)
-    expect(drain_connection_events).to include(type: :connected, address: address)
+    expect(drain_connection_events).to include(a_hash_including(type: :connected, address: address))
   end
 
   # The peer runs no SDP server, so the PSM is refused once the page has
@@ -52,7 +52,7 @@ describe "probes against emulated peers", :vhci do
     drain_connection_events
     expect(BlueHydra::L2Ping.new(Vhci.scanner_index, connect_timeout: 6).reach?(address)).to eq(:reachable)
     sleep 0.5
-    expect(drain_connection_events).to include(type: :connected, address: address)
+    expect(drain_connection_events).to include(a_hash_including(type: :connected, address: address))
   end
 
   it "reports an absent address unreachable with L2Ping" do

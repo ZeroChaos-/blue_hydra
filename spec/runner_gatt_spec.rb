@@ -335,7 +335,8 @@ describe "BlueHydra::Runner GATT integration" do
     # The parameters of a mgmt connection-lifecycle event: mgmt_addr_info
     # (address, type), then zero bytes standing in for the rest of the body -
     # flags and eir_len for Device Connected (no EIR), reason or status for
-    # Disconnected and Connect Failed. dispatch_event decodes only the address.
+    # Disconnected and Connect Failed. dispatch_event decodes the address and its
+    # type.
     def event_params(address, address_type)
       BlueHydra::Mgmt.pack_address(address) + [address_type, 0, 0].pack("CVv")
     end
@@ -442,8 +443,10 @@ describe "BlueHydra::Runner GATT integration" do
 
       expect(handed_off).to eq([[tracked_random, le_random, :auto]])
       expect(mgmt.connection_events.size).to eq(4)
-      # the reader's own bookkeeping is untouched by the decision
-      expect([untracked, direct_link, classic, tracked_random].map { |a| mgmt.link_up?(a) }).to all(be_a(Float))
+      # the reader's own bookkeeping is untouched by the decision; a BR/EDR link
+      # is not an LE Link and never enters it
+      expect([untracked, direct_link, tracked_random].map { |a| mgmt.link_up?(a) }).to all(be_a(Float))
+      expect(mgmt.link_up?(classic)).to be_nil
       expect(logs(:error)).to be_empty
     end
 
@@ -524,10 +527,63 @@ describe "BlueHydra::Runner GATT integration" do
       expect(runner.auto_connect_list.keys).to eq([tracked_random])
     end
 
+    # Seen against emulated peers: the power cycle before a classic info scan
+    # made the kernel send Connect Failed for the BR/EDR link hcitool had used
+    # to a dual-mode peer, and the scan phase applied it to that peer's LE entry
+    # added 3 s later: counted failed, struck and removed.
+    it "applies no BR/EDR event to an LE entry with the same address" do
+      runner.add_to_auto_connect(tracked_public, "Public")
+      failed_before = tracker.auto_connect_failed_count
+
+      on_reader_thread do
+        connection_event(tracked_public, BlueHydra::Mgmt::ADDR_TYPE_BREDR, BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
+        connection_event(tracked_public, BlueHydra::Mgmt::ADDR_TYPE_BREDR, BlueHydra::Mgmt::EV_CONNECT_FAILED)
+      end
+      runner.process_connection_events
+
+      expect(runner.auto_connect_list.fetch(tracked_public)[:connected]).to be(false)
+      expect(tracker.auto_connect_failed_count - failed_before).to eq(0)
+      expect(BlueHydra::ConnectTracker.strikes(tracked_public)).to eq(0)
+      expect(mgmt).not_to have_received(:remove_device)
+      expect(mgmt.connection_events).to be_empty
+    end
+
+    it "applies no event queued before the entry was added, and every event after it" do
+      on_reader_thread { connection_event(tracked_public, le_public, BlueHydra::Mgmt::EV_CONNECT_FAILED) }
+      runner.add_to_auto_connect(tracked_public, "Public")
+      failed_before = tracker.auto_connect_failed_count
+
+      runner.process_connection_events
+
+      expect(runner.auto_connect_list).to have_key(tracked_public)
+      expect(tracker.auto_connect_failed_count - failed_before).to eq(0)
+
+      on_reader_thread { connection_event(tracked_public, le_public, BlueHydra::Mgmt::EV_CONNECT_FAILED) }
+      runner.process_connection_events
+
+      expect(runner.auto_connect_list).to be_empty
+      expect(tracker.auto_connect_failed_count - failed_before).to eq(1)
+    end
+
+    # The reader dispatches the entry's Device Connected as soon as the kernel
+    # sends it, which can be before the discovery thread wakes from Add
+    # Device's reply.
+    it "applies an entry's own event that the reader queued before Add Device returned" do
+      allow(mgmt).to receive(:add_device) do |address, _type|
+        on_reader_thread { connection_event(address, le_public) }
+        success
+      end
+
+      runner.add_to_auto_connect(tracked_public, "Public")
+      runner.process_connection_events
+
+      expect(runner.auto_connect_list.fetch(tracked_public)[:connected]).to be(true)
+    end
+
     it "process_connection_events hands off nothing even for a :connected event no reader callback preceded " \
        "(2.11)" do
       runner.add_to_auto_connect(tracked_random, "Random")
-      mgmt.connection_events << { type: :connected, address: tracked_random }
+      mgmt.connection_events << { type: :connected, address: tracked_random, address_type: le_random, seq: 1 }
 
       runner.process_connection_events
 

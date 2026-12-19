@@ -181,9 +181,12 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
     expect(counter("GATT", "error")).to eq(0)
   end
 
+  # failed was 1 in every run while a BR/EDR Connect Failed from the power
+  # cycle after an info scan could strike the dual-mode peer's LE entry.
   it "auto-connects the public LE peers" do
     expect(counter("Auto-connect", "added")).to be >= 1
     expect(counter("Auto-connect", "connected")).to be >= 1
+    expect(counter("Auto-connect", "failed")).to eq(0)
     expect(counter("Auto-connect", "add-err")).to eq(0)
   end
 

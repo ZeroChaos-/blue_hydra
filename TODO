@@ -95,6 +95,15 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   spec/vhci/probes_spec.rb checks the link comes up on the scanner. Bind is LE
   public, matched against the adapter's identity address; an adapter with only
   a static random identity would not match (the GATT bearer shares this).
+- Connection events are matched by transport and age (was item 11). Mgmt
+  dropped the event's address type, so a BR/EDR Connect Failed for a dual-mode
+  device (the power cycle after an hcitool info scan sends one) struck and
+  removed its LE auto-connect entry, every vhci e2e run; it also cleared that
+  device's LE link-up and could hand a BR/EDR link to the GATT handoff. Events
+  now carry the type and a sequence number: only LE events touch link_up? and
+  the callback, and the Runner ignores BR/EDR events and any event queued
+  before an entry's Add Device. connect_phase no longer clears the queue, so a
+  Disconnected at the scan/connect boundary is applied instead of lost.
 
 
 ================================================================================
@@ -493,36 +502,6 @@ Open items
       first - the run that motivated the rule had exactly ONE address of 1329
       that would have hit the ceiling while online, so the ceiling is close to
       free today, and the fast retry made reaching it cheap rather than costly.
-
---------------------------------------------------------------------------------
-11. Improve the drain_connection_events workflow (stop blunt-clearing the queue)
---------------------------------------------------------------------------------
-- Background: process_connection_events prunes the auto-connect list on mgmt
-  Device Disconnected/Connect Failed - the point of the event-driven design is
-  to remove a device the moment its connect/interrogate/disconnect cycle
-  completes, so the kernel's ACTION_AUTO_CONNECT stops re-connecting it.
-- Wart: connect_phase starts with drain_connection_events, a blunt
-  connection_events.clear. Now that scan_phase also processes events, that clear
-  THROWS AWAY Disconnected/Failed events that landed at the scan/connect boundary
-  for devices we still track, delaying their removal until clear_auto_connect at
-  phase end - the churn the design is meant to avoid.
-- Not-obviously-safe to just delete the clear: addresses recur across cycles, so
-  a stale :connected from a prior cycle could be mis-attributed to a re-added
-  entry for the same address. process_connection_events already ignores
-  untracked addresses (next unless entry), so stale events for gone devices are
-  no-ops - same-address recurrence is the case to handle.
-- Direction: drop the blunt clear and rely on the existing filter PLUS a
-  per-cycle guard against same-address staleness (stamp entries with an
-  added_at/generation token and ignore events enqueued before the entry was
-  (re-)added); or a targeted purge of only untracked-address events. Process
-  events continuously (scan AND connect phases) so the queue never needs wiping.
-- Events carry no address type (Mgmt queues {type:, address:} and drops the
-  mgmt event's type byte), so a BR/EDR Connect Failed for a dual-mode device
-  matches its LE auto-connect entry: counted as failed, struck and removed.
-  Seen in the vhci e2e: the power cycle before a classic info scan makes the
-  kernel send Connect Failed (0x0e Disconnected) for the BR/EDR addresses
-  hcitool had connected, and the dual-mode peer's LE entry took it. Keep the
-  type on the event and match it to the entry's type.
 
 --------------------------------------------------------------------------------
 12. Rate-limit LE Read Remote Version to the info-scan cadence

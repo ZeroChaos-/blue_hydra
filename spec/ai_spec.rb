@@ -1118,6 +1118,7 @@ describe "BlueHydra::Runner helpers" do
     fake_mgmt = double("mgmt")
     allow(fake_mgmt).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(fake_mgmt).to receive(:controller_generation).and_return(0)
+    allow(fake_mgmt).to receive(:connection_event_seq).and_return(0)
     runner.mgmt = fake_mgmt
 
     runner.le_info_scan_queue.push({ command: :leinfo, address: "AA:BB:CC:DD:EE:50", le_address_type: "Public" })
@@ -1136,6 +1137,7 @@ describe "BlueHydra::Runner helpers" do
     fake_mgmt = double("mgmt")
     allow(fake_mgmt).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(fake_mgmt).to receive(:controller_generation).and_return(0)
+    allow(fake_mgmt).to receive(:connection_event_seq).and_return(0)
     runner.mgmt = fake_mgmt
 
     # CA: is a random STATIC address (top two bits of the first octet set), which
@@ -1154,6 +1156,7 @@ describe "BlueHydra::Runner helpers" do
       m = double("mgmt")
       allow(m).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
       allow(m).to receive(:controller_generation).and_return(0)
+      allow(m).to receive(:connection_event_seq).and_return(0)
       # the phase reads the real off-time for its deadline and puts discovery back
       # on when it exits
       allow(m).to receive(:discovery_off_for).and_return(0.0)
@@ -1441,7 +1444,6 @@ describe "BlueHydra::Runner helpers" do
     allow(m).to receive(:connection_events).and_return(Queue.new)
     runner.mgmt = m
     allow(runner).to receive(:disable_scan_before_connect)
-    allow(runner).to receive(:drain_connection_events)
 
     runner.connect_phase
 
@@ -1473,6 +1475,7 @@ describe "BlueHydra::Runner helpers" do
     fake_mgmt = double("mgmt")
     allow(fake_mgmt).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(fake_mgmt).to receive(:controller_generation).and_return(0)
+    allow(fake_mgmt).to receive(:connection_event_seq).and_return(0)
     allow(fake_mgmt).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     runner.mgmt = fake_mgmt
     # fill all 32 slots with fresh (non-expired) entries
@@ -1507,6 +1510,7 @@ describe "BlueHydra::Runner helpers" do
     allow(m).to receive(:connection_events).and_return(events)
     allow(m).to receive(:add_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(m).to receive(:controller_generation).and_return(0)
+    allow(m).to receive(:connection_event_seq).and_return(0)
     allow(m).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(m).to receive(:stop_discovery).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     # connect_phase now puts discovery back on when it exits, and reads the real
@@ -1524,7 +1528,7 @@ describe "BlueHydra::Runner helpers" do
       "AA:BB:CC:DD:EE:70" => { address_type: BlueHydra::Mgmt::LE_RANDOM, added_at: Time.now, connected: true }
     }
 
-    events << { type: :disconnected, address: "AA:BB:CC:DD:EE:70" }
+    events << { type: :disconnected, address: "AA:BB:CC:DD:EE:70", address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 }
     runner.process_connection_events
 
     expect(runner.auto_connect_list).to be_empty
@@ -1540,7 +1544,7 @@ describe "BlueHydra::Runner helpers" do
       "AA:BB:CC:DD:EE:71" => { address_type: BlueHydra::Mgmt::LE_PUBLIC, added_at: Time.now, connected: false }
     }
 
-    events << { type: :failed, address: "AA:BB:CC:DD:EE:71" }
+    events << { type: :failed, address: "AA:BB:CC:DD:EE:71", address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 }
     runner.process_connection_events
 
     expect(runner.auto_connect_list).to be_empty
@@ -1556,7 +1560,7 @@ describe "BlueHydra::Runner helpers" do
       "AA:BB:CC:DD:EE:72" => { address_type: BlueHydra::Mgmt::LE_RANDOM, added_at: Time.now, connected: false }
     }
 
-    events << { type: :connected, address: "AA:BB:CC:DD:EE:72" }
+    events << { type: :connected, address: "AA:BB:CC:DD:EE:72", address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 }
     runner.process_connection_events
 
     expect(runner.auto_connect_list["AA:BB:CC:DD:EE:72"][:connected]).to eq(true)
@@ -1570,7 +1574,7 @@ describe "BlueHydra::Runner helpers" do
     runner.mgmt = fake_mgmt
     runner.auto_connect_list = {}
 
-    events << { type: :disconnected, address: "FF:FF:FF:FF:FF:FF" }
+    events << { type: :disconnected, address: "FF:FF:FF:FF:FF:FF", address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 }
     runner.process_connection_events
 
     expect(fake_mgmt).not_to have_received(:remove_device)
@@ -1590,6 +1594,28 @@ describe "BlueHydra::Runner helpers" do
 
     expect(fake_mgmt).to have_received(:stop_discovery) # discovery suppressed for the connect window
     expect(runner.auto_connect_list).to be_empty
+  end
+
+  # The phase used to open by clearing the queue, which threw away a
+  # Disconnected that landed at the scan/connect boundary and left the device
+  # to be re-connected until the phase ended.
+  it "connect_phase applies an event for a tracked device queued before it started" do
+    runner = BlueHydra::Runner.new
+    fake_mgmt, events = fake_mgmt_with_events
+    runner.mgmt = fake_mgmt
+    runner.auto_connect_list = {
+      "AA:BB:CC:DD:EE:74" => { address_type: BlueHydra::Mgmt::LE_RANDOM, added_at: Time.now, connected: true,
+                               event_seq: 0 }
+    }
+    events << { type: :disconnected, address: "AA:BB:CC:DD:EE:74", address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 }
+    allow(runner).to receive(:resume_discovery_after_connects)
+    allow(runner).to receive(:sleep)
+
+    runner.connect_phase
+
+    expect(runner.auto_connect_list).to be_empty
+    expect(runner).not_to have_received(:sleep)
+    expect(fake_mgmt).to have_received(:remove_device).with("AA:BB:CC:DD:EE:74", BlueHydra::Mgmt::LE_RANDOM).once
   end
 
   it "connect_phase clears still-pending devices when the discovery-off budget elapses" do
@@ -2824,14 +2850,14 @@ describe "BlueHydra::Runner connect gating" do
     it "strikes an auto-connect Connect Failed and clears on Connected" do
       runner.auto_connect_list[mac] = { address_type: BlueHydra::Mgmt::LE_RANDOM, connected: false }
       allow(runner.mgmt).to receive(:connection_events).and_return(
-        Queue.new.tap { |q| q << { type: :failed, address: mac } }
+        Queue.new.tap { |q| q << { type: :failed, address: mac, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 } }
       )
       runner.process_connection_events
       expect(BlueHydra::ConnectTracker.strikes(mac)).to eq(1)
 
       runner.auto_connect_list[mac] = { address_type: BlueHydra::Mgmt::LE_RANDOM, connected: false }
       allow(runner.mgmt).to receive(:connection_events).and_return(
-        Queue.new.tap { |q| q << { type: :connected, address: mac } }
+        Queue.new.tap { |q| q << { type: :connected, address: mac, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 } }
       )
       runner.process_connection_events
       expect(BlueHydra::ConnectTracker.strikes(mac)).to eq(0)

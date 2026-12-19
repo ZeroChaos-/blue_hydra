@@ -305,9 +305,12 @@ module BlueHydra
       @enabled_discovery_type  = nil
       @enabled_transport_names = nil
       @connection_events      = Queue.new
-      # Links the kernel currently reports up: uppercase MAC (as parse_address
-      # renders it, the same string connection_events carries) => monotonic
-      # time the reader thread saw Device Connected. Written by the reader
+      # Sequence number of the last event put on connection_events; written by
+      # the reader thread only. See connection_event_seq.
+      @connection_event_seq   = 0
+      # LE links the kernel currently reports up: uppercase MAC (as
+      # parse_address renders it, the same string connection_events carries) =>
+      # monotonic time the reader thread saw Device Connected. Written by the reader
       # thread and set_powered(false), read by Walk threads through link_up?,
       # so every access is under @link_mutex. Held only for the hash operation,
       # never across I/O, so the reader thread cannot block on it.
@@ -416,8 +419,8 @@ module BlueHydra
     end
 
     # A callable taking one argument, the uppercase address string, that
-    # dispatch_event invokes on every Device Connected event, after the Link is
-    # recorded and the event is on connection_events. The Runner installs its
+    # dispatch_event invokes on every LE Device Connected event, after the Link
+    # is recorded and the event is on connection_events. The Runner installs its
     # GATT handoff here so an auto-connected Link reaches the scanner straight
     # off the reader thread: the discovery thread that drains connection_events
     # can be blocked for seconds inside a synchronous mgmt command (an Add Device
@@ -435,6 +438,11 @@ module BlueHydra
     # Readable so the Runner specs can confirm what was installed: a Proc
     # with gatt_scan on, nil with it off (Requirement 2.13).
     attr_accessor :on_device_connected
+
+    # Sequence number of the last event queued on connection_events (0 before
+    # the first). Each event carries its own as :seq, so the discovery thread
+    # can tell an event queued before a point it recorded from one after.
+    attr_reader :connection_event_seq
 
     # True when the controller is currently discovering, per the kernel's own
     # Discovering events rather than what we last asked for.
@@ -639,9 +647,10 @@ module BlueHydra
     end
 
     # Monotonic time (Process::CLOCK_MONOTONIC, the clock GattWalker measures
-    # with) at which the reader thread saw mgmt Device Connected for +address+,
-    # or nil when no Link to it is up: never connected, Device Disconnected or
-    # Connect Failed since, or the controller powered off since.
+    # with) at which the reader thread saw an LE Device Connected for
+    # +address+, or nil when no LE Link to it is up: never connected, LE Device
+    # Disconnected or Connect Failed since, or the controller powered off
+    # since. A dual-mode device's BR/EDR link does not count.
     #
     # The Gatt_Walker asks this immediately before connecting its ATT bearer,
     # because a connect with no Link up does not fail, it creates a new LE
@@ -1359,16 +1368,25 @@ module BlueHydra
         end
       when EV_DEVICE_CONNECTED, EV_DEVICE_DISCONNECTED, EV_CONNECT_FAILED
         address = self.class.parse_address(params.b[0, 6])
-        return unless address # drop undecodable events without disrupting the reader
+        address_type = params.getbyte(6)
+        # drop undecodable events without disrupting the reader
+        return unless address && address_type
+        # A dual-mode device reports its BR/EDR and LE links under one address,
+        # told apart only by this type byte. link_up? and the callback are about
+        # the LE link a Walk rides, so a BR/EDR event touches neither: a classic
+        # info scan's link coming and going said nothing about it.
+        le = address_type != ADDR_TYPE_BREDR
         # Before the push, so that by the time the discovery thread drains a
         # :connected event and hands the address to a Walk, link_up? already
-        # answers for it. Keyed by address alone, like connection_events.
-        record_link_state(event, address)
-        @connection_events << { type: connection_event_type(event), address: address }
+        # answers for it.
+        record_link_state(event, address) if le
+        @connection_event_seq += 1
+        @connection_events << { type: connection_event_type(event), address: address,
+                                address_type: address_type, seq: @connection_event_seq }
         # After the push: the callback hands the Link to the GATT scanner, and
         # the discovery thread must find the :connected event queued regardless
         # of what the callback does (or raises).
-        notify_device_connected(address) if event == EV_DEVICE_CONNECTED
+        notify_device_connected(address) if le && event == EV_DEVICE_CONNECTED
       when EV_INDEX_ADDED
         record_index_added(index)
       when EV_INDEX_REMOVED
