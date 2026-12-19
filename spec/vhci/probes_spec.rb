@@ -14,6 +14,7 @@ describe "probes against emulated peers", :vhci do
     # reconnecting that peer, which stops discovery each time and keeps the
     # controller busy.
     @mgmt.remove_all_devices
+    Vhci.drop_peer_links
   end
 
   after(:all) do

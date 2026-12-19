@@ -56,6 +56,24 @@ module Vhci
     [pid, index]
   end
 
+  MGMT_ADDRESS_TYPES = { "BR/EDR" => 0, "LE Public" => 1, "LE Random" => 2 }.freeze
+
+  # Disconnect every link a peer still holds to the scanner. btvirt has no
+  # supervision timeout: when the scanner drops a link without an HCI
+  # Disconnect (a power-off while the link is still being set up, as when a
+  # SIGINT lands during hcitool info), the peer keeps its side for good, and
+  # its next link from the scanner never comes up.
+  def drop_peer_links
+    map["peers"].each_value do |peer|
+      out = IO.popen([btmgmt, "--index", peer["index"].to_s, "con"], err: [:child, :out], &:read)
+      out.scan(/^(\h\h(?::\h\h){5}) type (.+)$/) do |address, type|
+        next unless address.casecmp?(scanner_address) && MGMT_ADDRESS_TYPES.key?(type.strip)
+        IO.popen([btmgmt, "--index", peer["index"].to_s, "disconnect", "-t",
+                  MGMT_ADDRESS_TYPES[type.strip].to_s, address], err: [:child, :out], &:read)
+      end
+    end
+  end
+
   def kill_controller(pid)
     Process.kill("TERM", -pid)
     Process.wait(pid)

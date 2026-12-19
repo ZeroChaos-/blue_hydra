@@ -838,3 +838,9 @@ Open items
     scanner is untested).
   - ubertooth.
 - A USB radio re-enumerating (item 20) is not a btvirt restart either.
+- btvirt has no supervision timeout. When the scanner drops a link without an
+  HCI Disconnect (a power-off while the link is still being set up, as when
+  a SIGINT lands during hcitool info), the peer keeps its side for good and
+  never brings up the next link from the scanner. spec/vhci/probes_spec.rb
+  disconnects such leftovers first (Vhci.drop_peer_links); a real peer drops
+  them at its supervision timeout.
