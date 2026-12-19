@@ -10,10 +10,10 @@ describe "probes against emulated peers", :vhci do
     @mgmt = BlueHydra::Mgmt.new(Vhci.scanner_index)
     @mgmt.set_powered(true)
     @mgmt.ensure_transports_enabled
-    # Remove Device for BDADDR_ANY empties the scanner's auto-connect list. An
-    # entry an earlier example left would have the kernel reconnecting that
-    # peer, which stops discovery each time and keeps the controller busy.
-    @mgmt.remove_device("00:00:00:00:00:00", BlueHydra::Mgmt::ADDR_TYPE_BREDR)
+    # An auto-connect entry an earlier example left would have the kernel
+    # reconnecting that peer, which stops discovery each time and keeps the
+    # controller busy.
+    @mgmt.remove_all_devices
   end
 
   after(:all) do

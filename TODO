@@ -78,6 +78,14 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     instead of raising, and rfkill_reset_outcome reads that as a failed
     recovery rather than an empty-output success.
   - The ubertooth checks already fall back cleanly.
+- Kernel auto-connect entries no longer outlive a run (was item 10). They are
+  host state and survive a power cycle (the vhci tier showed the kernel
+  reconnecting one right after power-on), so the power cycles never cleared
+  them. Runner#release_auto_connect removes ours on shutdown, and
+  Runner#clear_stale_auto_connect empties the whole list at startup (Remove
+  Device for BDADDR_ANY), which on a shared adapter drops bluetoothd's entries
+  and BR/EDR accept list too (README, bt_device). spec/vhci/auto_connect_spec.rb
+  checks it on a real kernel.
 
 
 ================================================================================
@@ -477,27 +485,6 @@ Open items
       first - the run that motivated the rule had exactly ONE address of 1329
       that would have hit the ceiling while online, so the ceiling is close to
       free today, and the fast retry made reaching it cheap rather than costly.
-
---------------------------------------------------------------------------------
-10. Clear stale kernel auto-connect entries at startup
---------------------------------------------------------------------------------
-- A power cycle does NOT clear the kernel auto-connect list: hci_conn_params
-  is host state, and against emulated peers the kernel reconnected an entry
-  right after power-on. Neither the per-cycle hci_reset nor the shutdown one
-  clears it. clear_auto_connect empties the list at the end of each CONNECT
-  phase, and Runner#release_auto_connect removes what a shutdown inside a
-  phase leaves. The gap is a crash, a SIGKILL, or a shutdown whose discovery
-  thread does not unwind within its join: those entries stay, and the kernel
-  keeps connecting them, into the next run and after it.
-- Fix: clear stale entries at startup, before the first CONNECT phase.
-  mgmt Remove Device with the all-zero BDADDR (00:00:00:00:00:00, addr_type
-  0x00) removes ALL entries in one command (spec/vhci/probes_spec.rb uses
-  it), but that includes entries bluetoothd added for paired devices on a
-  shared adapter. Decide between remove-all and keeping our own entries in a
-  small file and removing only those.
-- Constraints: discovery thread owns auto_connect_list; do removal there / via
-  the mgmt instance. No DB access. A vhci spec can verify it: leave entries,
-  start a Runner, check no link comes back (the e2e check's method).
 
 --------------------------------------------------------------------------------
 11. Improve the drain_connection_events workflow (stop blunt-clearing the queue)

@@ -182,6 +182,16 @@ describe BlueHydra::Mgmt do
       expect(@received.first[:params].bytes[6]).to eq(BlueHydra::Mgmt::LE_PUBLIC)
     end
 
+    it "remove_all_devices sends Remove Device for BDADDR_ANY, type BR/EDR" do
+      serve(status: BlueHydra::Mgmt::STATUS_SUCCESS)
+
+      expect(mgmt.remove_all_devices).to eq(BlueHydra::Mgmt::STATUS_SUCCESS)
+
+      @kernel_thread.join(2)
+      expect(@received.first[:opcode]).to eq(BlueHydra::Mgmt::CMD_REMOVE_DEVICE)
+      expect(@received.first[:params].bytes).to eq([0, 0, 0, 0, 0, 0, BlueHydra::Mgmt::ADDR_TYPE_BREDR])
+    end
+
     it "set_bondable sends Set Bondable with the flag byte" do
       serve(status: BlueHydra::Mgmt::STATUS_SUCCESS)
       expect(mgmt.set_bondable(false)).to eq(BlueHydra::Mgmt::STATUS_SUCCESS)

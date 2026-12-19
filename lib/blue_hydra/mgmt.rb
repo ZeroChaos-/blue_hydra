@@ -670,6 +670,15 @@ module BlueHydra
       status_of(exec_command(CMD_REMOVE_DEVICE, params))
     end
 
+    # Remove Device for BDADDR_ANY (type BR/EDR) empties the controller's
+    # auto-connect list (le_conn_params, bar disabled and explicit-connect
+    # entries) and its BR/EDR accept list, whoever added them, bluetoothd's
+    # entries for paired devices included (remove_device in
+    # net/bluetooth/mgmt.c). Returns the mgmt status byte.
+    def remove_all_devices
+      remove_device("00:00:00:00:00:00", ADDR_TYPE_BREDR)
+    end
+
     # Set whether the controller will bond (mgmt Set Bondable). Returns status.
     def set_bondable(bondable)
       status_of(exec_command(CMD_SET_BONDABLE, [bondable ? 0x01 : 0x00].pack("C")))

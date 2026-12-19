@@ -97,11 +97,13 @@ detail.
   asks for BR/EDR flow control and fails on link-up.
 - `Mgmt.identity_address?`: mgmt Add Device accepts identity addresses only;
   private addresses route to `LeConnect`.
-- `Runner#release_auto_connect`: an Add Device entry (`hci_conn_params`) is
-  host state and survives a power cycle; the kernel reconnects the device as
-  soon as the controller is back up. A shutdown inside a CONNECT phase has to
-  remove its entries itself, or the adapter goes on connecting our devices
-  after we exit.
+- `Runner#release_auto_connect` and `Runner#clear_stale_auto_connect`: an Add
+  Device entry (`hci_conn_params`) is host state and survives a power cycle;
+  the kernel reconnects the device as soon as the controller is back up. A
+  shutdown inside a CONNECT phase removes its own entries, and startup empties
+  the whole list for whatever a crash or SIGKILL left. That startup clear is
+  Remove Device for BDADDR_ANY (`Mgmt#remove_all_devices`), which also drops
+  bluetoothd's entries and the BR/EDR accept list on a shared adapter.
 - `Runner#add_to_auto_connect`: the kernel serialises Add Device behind an
   in-flight LE create-connection, so it can exceed the mgmt reply timeout (6 s,
   measured 4.5 s on device); that is counted as `add-err`, never fatal.

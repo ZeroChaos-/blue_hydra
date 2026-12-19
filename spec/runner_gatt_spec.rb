@@ -996,6 +996,40 @@ describe "BlueHydra::Runner GATT integration" do
   end
 
   #############################################################################
+  # clear_stale_auto_connect: the startup clear of the kernel list (TODO 10)
+  #############################################################################
+  describe "#clear_stale_auto_connect" do
+    let(:mgmt) { instance_double(BlueHydra::Mgmt) }
+
+    before { runner.mgmt = mgmt }
+
+    it "empties the controller's auto-connect list" do
+      expect(mgmt).to receive(:remove_all_devices).once.and_return(success)
+
+      runner.clear_stale_auto_connect
+
+      expect(logs(:info)).to include("mgmt: cleared the controller's auto-connect list")
+      expect(logs(:warn) + logs(:error)).to be_empty
+    end
+
+    it "warns about a refused clear and carries on" do
+      allow(mgmt).to receive(:remove_all_devices).and_return(BlueHydra::Mgmt::STATUS_REJECTED)
+
+      expect { runner.clear_stale_auto_connect }.not_to raise_error
+
+      expect(logs(:warn)).to eq(["mgmt: clearing the auto-connect list failed (status 0x0b (REJECTED))"])
+    end
+
+    it "logs a clear that raises and carries on" do
+      allow(mgmt).to receive(:remove_all_devices).and_raise(Timeout::Error, "no reply")
+
+      expect { runner.clear_stale_auto_connect }.not_to raise_error
+
+      expect(logs(:error)).to eq(["mgmt: clearing the auto-connect list failed: no reply"])
+    end
+  end
+
+  #############################################################################
   # register_gatt_metrics: the GATT counters in Stream Builder's timed flush
   #############################################################################
   describe "#register_gatt_metrics" do

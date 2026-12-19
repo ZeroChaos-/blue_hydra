@@ -90,6 +90,10 @@ The following options can be set:
 
 * `log_level`: defaults to info level, can be set to debug for much more verbosity. If set to `false` no log or rssi log will be created.
 * `bt_device`: specify device to use as main bluetooth interface, defaults to `hci0`
+  At startup blue_hydra empties this adapter's kernel auto-connect list and BR/EDR accept list,
+  so a crashed run cannot leave the kernel connecting its devices. On an adapter `bluetoothd`
+  also uses, that drops `bluetoothd`'s entries too: paired devices will not reconnect on their own
+  until `bluetoothd` re-adds them (restarting it does).
 * `ubertooth_index`: defaults to `"0"`, the `-U` device index passed to `ubertooth-util`, `ubertooth-rx` and `ubertooth-scan`
 * `info_scan_rate`: rate at which to run info scan in seconds, defaults to 600.  Values too small will be set to 45.  Value of 0 disables info scanning.
 * `btmon_log`: `true|false`, if set to true will log filtered btmon output

@@ -893,6 +893,25 @@ module BlueHydra
       BlueHydra.logger.error("auto-connect cleanup on shutdown failed: #{e.message}")
     end
 
+    # Empty the controller's auto-connect list once, before the first CONNECT
+    # phase. A crash, a SIGKILL or a shutdown whose discovery thread did not
+    # unwind leaves our Add Device entries behind, and the power cycles do not
+    # clear them, so the kernel would go on connecting the last run's devices.
+    # Remove-all also drops bluetoothd's entries on a shared adapter (see
+    # Mgmt#remove_all_devices). Best effort, like configure_no_pairing.
+    def clear_stale_auto_connect
+      status = mgmt.remove_all_devices
+      if status == BlueHydra::Mgmt::STATUS_SUCCESS
+        BlueHydra.logger.info("mgmt: cleared the controller's auto-connect list")
+      else
+        BlueHydra.logger.warn(
+          "mgmt: clearing the auto-connect list failed (status #{BlueHydra::Mgmt.status_label(status)})"
+        )
+      end
+    rescue => e
+      BlueHydra.logger.error("mgmt: clearing the auto-connect list failed: #{e.message}")
+    end
+
     # Was this auto-connect entry added to a controller that has since dropped
     # and been restored as a new kernel device? An entry that records no
     # generation is taken as current.
@@ -1451,6 +1470,8 @@ module BlueHydra
           # also auto-rejects any pairing-request events). Best effort.
           mgmt.configure_no_pairing
 
+          clear_stale_auto_connect
+
           if BlueHydra.info_scan
             discovery_time = 30
           else
@@ -1461,11 +1482,11 @@ module BlueHydra
             begin
 
               # Reset before the classic connect phase, when there is classic
-              # info / l2ping work to do. SAFE here: auto_connect_list was
-              # cleared at the end of the previous CONNECT phase, so the kernel
-              # auto-connect list is empty and the reset cannot wipe live
-              # entries. Restores the clean controller state classic connects
-              # benefit from (same rationale as the pre-discovery reset).
+              # info / l2ping work to do. SAFE here: the previous CONNECT phase
+              # removed its auto-connect entries, so no auto-connect is in
+              # progress for the power cycle to interrupt. Restores the clean
+              # controller state classic connects benefit from (same rationale
+              # as the pre-discovery reset).
               unless info_scan_queue.empty? && l2ping_queue.empty?
                 hci_reset
               end
