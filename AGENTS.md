@@ -313,7 +313,10 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
   `spec/vhci/e2e_spec.rb`; `spec/support/vhci.rb` has the helpers. Only
   controllers with the emulator's address prefix and manufacturer are ever
   configured. A behaviour btvirt cannot emulate is listed in TODO item 25
-  rather than faked.
+  rather than faked. `spec/support/vhci_proxy.rb` (`VhciProxy`) covers two
+  of them: a new vhci controller forwarding to a spare btvirt controller over
+  an HCI user channel, reporting any address (all-zero included) and coming
+  back under another index on `reopen` (`spec/vhci/proxy_spec.rb`).
 - `spec/support/fake_att_peer.rb` is the GATT harness: a scripted ATT peer and
   `GattDatabase.generate` for property tests. Walker behaviour is specified
   against it, not against a reimplementation of the walker.

@@ -78,8 +78,13 @@ module VhciPeers
       expect: { name: "bh-vhci-dual", classic_major_class: "Computer", classic: true } }
   ].freeze
 
+  # Spare controllers left unconfigured for spec/support/vhci_proxy.rb, which
+  # takes one over with an HCI user channel. They have to be in the peers'
+  # btvirt process: controllers in separate ones cannot reach each other.
+  PROXY_BACKENDS = 2
+
   def self.controllers
-    PEERS.size + 1
+    PEERS.size + 1 + PROXY_BACKENDS
   end
 
   # Controllers with the emulator's address prefix and manufacturer, by index,

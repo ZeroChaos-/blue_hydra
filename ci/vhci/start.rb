@@ -1,5 +1,6 @@
 # Start btvirt, configure the peers in ci/vhci/peers.rb and write a JSON map of
-# who is where for spec/vhci.
+# who is where for spec/vhci. The proxy backends (VhciPeers::PROXY_BACKENDS)
+# are left as btvirt brought them up.
 # Usage: ruby ci/vhci/start.rb <bluez tree> <output json>
 #
 # Only emulated controllers are configured (VhciPeers.emulated), so on a host
@@ -31,7 +32,9 @@ end
 abort "btvirt brought up #{controllers.size} of #{VhciPeers.controllers} controllers" \
   unless controllers.size == VhciPeers.controllers
 
-scanner, *peer_controllers = controllers
+scanner, *rest = controllers
+peer_controllers = rest.first(VhciPeers::PEERS.size)
+proxy_backends = rest.drop(VhciPeers::PEERS.size)
 failures = []
 gatt_servers = []
 peers = VhciPeers::PEERS.zip(peer_controllers).to_h do |peer, ctrl|
@@ -61,6 +64,7 @@ map = {
   helper_pids: gatt_servers,
   scanner: scanner.merge(device: "hci#{scanner[:index]}"),
   peers: peers,
+  proxy_backends: proxy_backends,
   absent: VhciPeers::ABSENT,
   setup_failures: failures
 }

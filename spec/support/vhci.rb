@@ -32,6 +32,11 @@ module Vhci
     map.fetch("absent")
   end
 
+  # Indexes of the spare controllers VhciProxy forwards to.
+  def proxy_backends
+    map.fetch("proxy_backends").map { |b| b.fetch("index") }
+  end
+
   def bluez
     ENV.fetch("BLUEZ", "/opt/bluez")
   end

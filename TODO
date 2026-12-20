@@ -791,9 +791,11 @@ Open items
   every cycle. A long run on such an adapter should show whether that costs
   more than the occasional index move, which is now followed.
 - Following controllers by path or identity (all-zero or shared addresses)
-  is covered by specs only: the laptop has one adapter with a public
-  address. Two LE-only dongles without public addresses, one dropped, would
-  check it.
+  is covered by unit specs, and on vhci (spec/vhci/proxy_spec.rb, item 25)
+  for following by a unique address and for refusing two all-zero
+  controllers whose identities differ; the laptop has one adapter with a
+  public address. Two LE-only dongles without public addresses, one dropped,
+  would check the path match.
 - tools/hw-docker presence-check reruns all of it; results land in hw-out/.
 --------------------------------------------------------------------------------
 21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
@@ -859,6 +861,15 @@ Open items
     scanner is untested).
   - ubertooth.
 - A USB radio re-enumerating (item 20) is not a btvirt restart either.
+  spec/support/vhci_proxy.rb gets closer: a new vhci controller forwarding to
+  a spare btvirt controller over an HCI user channel, reporting the address it
+  is given, and re-registered under another index with the same address while
+  a dummy holds the old one. spec/vhci/proxy_spec.rb covers a controller with
+  no address (Mgmt's static address, debugfs identity, the LE identity bind,
+  LE only), bin/blue_hydra following a moved controller, and two all-zero
+  controllers that are not followed. Following by sysfs path still needs
+  hardware: vhci controllers have no parent device, so ControllerKey's path
+  is nil for every one of them.
 - btvirt has no supervision timeout. When the scanner drops a link without an
   HCI Disconnect (a power-off while the link is still being set up, as when
   a SIGINT lands during hcitool info), the peer keeps its side for good and
@@ -876,7 +887,9 @@ Open items
   log should say "set static random address" and "LE connects bind to hciN's
   static random identity (from assigned)", and Direct LE should connect.
   With bluetoothd's own static address instead, the identity comes from
-  debugfs or the probe.
+  debugfs or the probe. spec/vhci/proxy_spec.rb runs the Mgmt and LeConnect
+  side of this against an emulated LE-only controller with no address (item
+  25); the dongle run is still to do.
 - Not exercised on hardware: the FATAL for a static identity with no debugfs
   and another controller present (unit specs cover it).
 - Read Local OOB Extended Data (mgmt 0x003B) reports the identity too, but

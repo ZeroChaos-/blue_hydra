@@ -251,6 +251,25 @@ address, extended advertising, a classic phone and a dual-mode device, see
 for 100 s and checks what it records and its health counters; the others drive
 the probes, Mgmt and the presence watcher directly.
 
+Two spare controllers in the same `btvirt` process are left unconfigured for
+`spec/support/vhci_proxy.rb`, which takes one over with an HCI user channel and
+forwards it to a new controller on `/dev/vhci` that reports whatever address
+it is given (all-zero by default, optionally LE only), and can drop it and
+bring it back under another index while a dummy controller holds the old one.
+`spec/vhci/proxy_spec.rb` uses it for a controller with no address (the static
+address Mgmt sets, the LE identity bind) and for a controller that moves
+(`bin/blue_hydra` following it, and two all-zero controllers that cannot be
+told apart). `ci/vhci/proxy.rb` runs one by hand, inside the VM, as root:
+
+```sh
+ruby ci/vhci/proxy.rb [--address XX:XX:XX:XX:XX:XX] [--le-only] <backend index>
+```
+
+It prints the new controller's index and reads `m` (move it to another index),
+`r` (drop it and bring it back), `f` (free the old index) and `q` from stdin.
+The backend indexes are `proxy_backends` in the peer map `ci/vhci/start.rb`
+writes.
+
 `tools/ci-docker --vhci [distro...]` does it locally in a QEMU VM with its own
 kernel, so the host's adapters and `bluetoothd` are never touched; only
 `/dev/kvm` is passed into the container. It builds the pinned kernel once into
