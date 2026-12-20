@@ -774,6 +774,28 @@ Open items
   counted and struck like any other; if the counters show that after real
   drops, compare the controller generation before and after the operation and
   record such outcomes in their own bucket.
+- Hardware run 2026-12-20 (MediaTek MT7925 on USB, kernel 7.3,
+  tools/hw-docker presence-check, reenumerate for 3 s, or 75 s for (d)):
+  - (b) scan phase: one "is absent", back after 3.5 s, drops 1 = restored 1,
+    LE enabled again, discovery on again (10 Discovering events), no
+    start-discovery failure. Passes.
+  - (d) 75 s: one FATAL at 60 s, exit 1. Passes.
+  - (c) connect phase: restored, but counted twice (drops 2, restored 2, two
+    restores). Stop Discovery got INVALID_INDEX 0.13 s before Index Removed
+    arrived, so next_absence took the command's report and marked the old
+    removal count handled; the Index Removed that came during the wait then
+    looked like a new drop once the first restore finished ("came back after
+    0.0s"). Fix: removals counted before the confirming read that finds the
+    controller belong to the absence being handled.
+  - (a) --no-info: the adapter was hci1 with index 0 free, came back as hci0,
+    and the wait for hci1 ended in the FATAL "did not come back" although it
+    had. Index moves are real on this part: a power-on whose firmware setup
+    timed out ("Execution of wmt command timed out", btmtk) reset the USB
+    device inside hci_dev_open and it registered as hci1 while hci0 was
+    still held. btusb MediaTek setup runs on every power-on, and hci_reset
+    powers the controller off and on every cycle, so a long run can hit it.
+    Fix: on Index Added, read the new index's address and follow it when it
+    is LOCAL_ADAPTER_ADDRESS.
 --------------------------------------------------------------------------------
 21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
 --------------------------------------------------------------------------------
@@ -878,3 +900,16 @@ Open items
   the kernel uses (debugfs hci0/identity shows it; no mgmt command reads back
   a static address). The GATT bearer needs the same. Keep the script in tools/
   with how to run it, next to item 20's.
+- Hardware run 2026-12-20 (tools/hw-docker bind-check 180, MT7925, a privacy
+  phone nearby, 31 LE devices in range):
+  - probe connect, bound to the public address: routed with the public
+    identity, EHOSTUNREACH at once with a static one. Unbound, or bound to
+    the debugfs identity with its type, it routed in both.
+  - public identity: Direct LE connected 3, unreachable 7; GATT complete 6,
+    8 devices with GATT data; 0 EHOSTUNREACH.
+  - static identity: Direct LE connected 0, unreachable 16; GATT complete 0,
+    all 21 attempts counted disconnected, 0 devices with GATT data; 21
+    EHOSTUNREACH in the log. Auto-connect itself was unaffected (20 of 24).
+  - The bearer files EHOSTUNREACH as disconnected, which hid the cause; it
+    needs its own outcome or the error bucket once the bind is fixed.
+  - Still open: step 3 (an LE-only dongle with only a static address).

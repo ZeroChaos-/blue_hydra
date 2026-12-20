@@ -203,6 +203,30 @@ sudo tools/controller-drop -d 70 hci0 rebind     # longer than the 60 s wait: on
 The `Controller:` line on the debug CUI shows drops and restores; they match
 once the controller is back.
 
+`tools/hw-docker` runs the scripted hardware checks in `tools/hw/` from a
+container, so nothing runs as root on the host (being in the `docker` group is
+root-equivalent, but every option the container gets is in the script). It
+uses the `blue-hydra-vhci-ubuntu-26.04` image from `tools/ci-docker --vhci`,
+host networking and `NET_ADMIN`/`NET_RAW`, never `--privileged` or `/dev`.
+Stop `bluetoothd` first: it would enable and power the controller itself.
+
+```
+tools/hw-docker bind-check [SECONDS]          # TODO item 26: a phone with its screen on, nearby
+tools/hw-docker presence-check [a b c d]      # TODO item 20: drops the controller off USB
+```
+
+`bind-check` probes and runs blue_hydra (`gatt_scan` on, `SECONDS` each,
+default 150) with the adapter's public identity, then with a static random one
+(`btmgmt static-addr` plus debugfs `force_static_address`), and always puts the
+public one back. `presence-check` drops the controller with
+`tools/controller-drop` during the discovery sleep, a scan phase, a connect
+phase and once past the 60 s wait, timed from a live btmon. The adapter is
+followed by its address, since a reset can bring it back under another index;
+`BH_HW_HCI` picks it when there is more than one. Results go to
+`hw-out/<test>-<time>/` (ignored by git): `summary.txt` with addresses
+replaced, and the btmon captures, logs and databases, which keep them and are
+never committed.
+
 ## Running the specs in containers
 
 `tools/ci-docker [distro...]` builds and runs the CI images locally (pentoo,

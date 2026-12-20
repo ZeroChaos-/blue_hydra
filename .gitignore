@@ -46,3 +46,5 @@ blue_hydra.json
 blue_hydra.yml
 *.log.gz
 *.corrupt
+# hardware test output (tools/hw-docker): captures keep real addresses
+/hw-out/
