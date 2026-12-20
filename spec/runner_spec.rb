@@ -29,7 +29,10 @@ describe BlueHydra::Runner do
       ph = BlueHydra::Device.first(address: phone)
       ga = BlueHydra::Device.first(address: gatt)
       du = BlueHydra::Device.first(address: dual)
-      ph&.lmp_version && ph.classic_features_bitmap && ga&.lmp_version && ga.le_features &&
+      # The capture has several feature pages per device: wait for page 0 and
+      # its decoded list, which the expectations below read.
+      ph&.lmp_version && ph.classic_features.to_s.include?("3 slot packets") &&
+        ph.classic_features_bitmap.to_s.include?('"0"') && ga&.lmp_version && ga.le_features &&
         du&.classic_mode && du.le_mode && beacon.call
     end
 
