@@ -919,18 +919,43 @@ describe "BlueHydra::Runner GATT integration" do
   end
 
   describe "#restart_btmon_thread" do
-    it "restarts btmon on the current bt_device" do
+    it "restarts btmon on the current bt_device, the old thread stopped before the new btmon starts" do
       runner.command = "btmon --columns 170 -T -i hci0"
       old = Thread.new { sleep }
       runner.btmon_thread = old
-      allow(runner).to receive(:start_btmon_thread)
       BlueHydra.config["bt_device"] = "hci1"
+      started = Queue.new
+      allow(BlueHydra::BtmonHandler).to receive(:new) do |command, _queue|
+        started << [command, old.alive?]
+        sleep
+      end
 
       runner.restart_btmon_thread
 
-      expect(runner.command).to eq("btmon --columns 170 -T -i hci1")
+      expect(runner.btmon_thread).not_to eq(old)
+      expect(started.pop(timeout: 5)).to eq(["btmon --columns 170 -T -i hci1", false])
       expect(old.join(1)).not_to be_nil
-      expect(runner).to have_received(:start_btmon_thread).once
+    ensure
+      runner.btmon_thread&.kill&.join(1)
+    end
+
+    # bin/blue_hydra polls btmon_thread.status once a second and exits on a
+    # dead thread.
+    it "never leaves btmon_thread dead while it swaps" do
+      runner.command = "btmon --columns 170 -T -i hci0"
+      old = Thread.new { sleep }
+      runner.btmon_thread = old
+      BlueHydra.config["bt_device"] = "hci1"
+      allow(BlueHydra::BtmonHandler).to receive(:new) { sleep }
+      seen = []
+      watcher = Thread.new { 2000.times { seen << runner.btmon_thread.status; Thread.pass } }
+
+      runner.restart_btmon_thread
+      watcher.join
+
+      expect(seen).not_to include(false, nil)
+    ensure
+      runner.btmon_thread&.kill&.join(1)
     end
 
     it "leaves a file replay alone" do

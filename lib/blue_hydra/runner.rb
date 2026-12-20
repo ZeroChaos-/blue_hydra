@@ -469,10 +469,16 @@ module BlueHydra
     end
 
     # Start the thread which runs the specified command
-    def start_btmon_thread
+    # replacing is a btmon thread to stop first, from the new thread, so
+    # btmon_thread is never a dead thread: bin/blue_hydra exits on one.
+    def start_btmon_thread(replacing = nil)
       BlueHydra.logger.info("Btmon thread starting")
       self.btmon_thread = Thread.new do
         begin
+          if replacing
+            replacing.kill
+            replacing.join(5)
+          end
           # spawn the handler for btmon and pass in the shared raw queue as a
           # param so that it can feed data back into the runner threads
           BlueHydra::BtmonHandler.new(
@@ -645,11 +651,7 @@ module BlueHydra
     def restart_btmon_thread
       return unless self.command.to_s.start_with?("btmon")
       self.command = self.command.sub(/-i \S+/, "-i #{BlueHydra.config["bt_device"]}")
-      if self.btmon_thread
-        self.btmon_thread.kill
-        self.btmon_thread.join(5)
-      end
-      start_btmon_thread
+      start_btmon_thread(self.btmon_thread)
     end
 
     # The address and type LeConnect and the GATT bearer bind to; see
