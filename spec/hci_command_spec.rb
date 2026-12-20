@@ -191,6 +191,22 @@ describe "BlueHydra::HciCommand reopening its raw socket" do
     expect(BlueHydra.logger).to have_received(:error).with(/cannot open raw socket on hci0/).twice
   end
 
+  it "binds each new socket to the index its source gives at that open" do
+    current = 1
+    moving = BlueHydra::HciCommand.new(-> { current })
+    binds = []
+    sock = instance_double(Socket, setsockopt: nil)
+    allow(sock).to receive(:bind) { |addr| binds << addr.unpack("S!S!S!")[1] }
+    allow(Socket).to receive(:new).and_return(sock)
+
+    moving.send(:open_socket)
+    current = 0
+    moving.send(:open_socket)
+
+    expect(binds).to eq([1, 0])
+    expect(moving.device).to eq("hci0")
+  end
+
   it "logs nothing when the socket opens at the first attempt" do
     open_fails(0)
     expect(try_open).to be(pair[0])

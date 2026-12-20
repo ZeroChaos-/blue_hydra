@@ -460,6 +460,7 @@ require 'blue_hydra/mgmt'
 require 'blue_hydra/hci_command'
 require 'blue_hydra/l2ping'
 require 'blue_hydra/le_connect'
+require 'blue_hydra/controller_key'
 # GATT scanning. Ordered so each file's own requires are already satisfied:
 # gatt_walker needs mgmt and le_connect (above), gatt_scanner needs
 # gatt_tracker and gatt_walker. gatt_config is required at the top of this file

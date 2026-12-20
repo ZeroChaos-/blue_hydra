@@ -627,6 +627,29 @@ module BlueHydra
       BlueHydra.config["bt_device"][/\d+/].to_i
     end
 
+    # Once a cycle, on the discovery thread: follow a controller Mgmt found
+    # under another index. bt_device is what hcitool and the log lines use, and btmon was started
+    # with -i, so it is restarted on the new index.
+    def track_controller
+      index = mgmt.index
+      if index != mgmt_index
+        old = BlueHydra.config["bt_device"]
+        BlueHydra.config["bt_device"] = "hci#{index}"
+        BlueHydra.logger.warn("#{old} came back as hci#{index}, following it")
+        restart_btmon_thread
+      end
+    end
+
+    def restart_btmon_thread
+      return unless self.command.to_s.start_with?("btmon")
+      self.command = self.command.sub(/-i \S+/, "-i #{BlueHydra.config["bt_device"]}")
+      if self.btmon_thread
+        self.btmon_thread.kill
+        self.btmon_thread.join(5)
+      end
+      start_btmon_thread
+    end
+
     # Run a connect-based classic scan (the block returns the command's stderr,
     # or nil on success). Stage B of item 9: instead of power-cycling the
     # controller before every connect, we try once and only hci_reset + retry
@@ -1414,7 +1437,9 @@ module BlueHydra
           # and restored by Mgmt's presence watcher, while this thread's
           # commands are held. A wait that times out comes back here as the one
           # FATAL, from the watcher thread, wherever this thread is.
-          self.mgmt = BlueHydra::Mgmt.new(mgmt_index, wait_for_controller: true)
+          self.mgmt = BlueHydra::Mgmt.new(mgmt_index, wait_for_controller: true,
+                                          address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
+                                          identify: ->(index) { BlueHydra::ControllerKey.read(index) })
           self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
 
           # Dedicated raw-HCI reader that issues Read Remote Version Information
@@ -1422,7 +1447,7 @@ module BlueHydra
           # features but never the version). Its own thread keeps this as close
           # to real time as possible so the command lands inside the brief
           # connected window. Closed in #stop alongside mgmt.
-          self.hci = BlueHydra::HciCommand.new(mgmt_index)
+          self.hci = BlueHydra::HciCommand.new(-> { self.mgmt.index })
           self.hci.start
 
           # Native L2CAP reachability probe (replaces the external l2ping
@@ -1566,6 +1591,8 @@ module BlueHydra
 
               # hot loop avoidance, but run right before discovery to avoid any delay between discovery and info scan
               sleep 1
+
+              track_controller
 
               # run a discovery cycle via the kernel mgmt API (replaces the
               # external dbus test-discovery helper)

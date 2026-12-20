@@ -32,7 +32,7 @@ across.
 | chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
-| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets | |
+| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `bt_device` and the btmon restart when the controller moved index | |
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone` | read the control socket; touch Runner state (it tells the Runner through the generation and `on_controller_gone` only) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
@@ -150,8 +150,21 @@ detail.
   `ControllerAbsentError` without being sent. No discovery re-arm is sent from
   Index Removed until the restore has run. The index can change on return
   (`ida_alloc_max` picks the lowest free id, and the old one is freed only when
-  the last reference drops); a controller that comes back under another index
-  is never seen, so the wait times out.
+  the last reference drops; an MT7925 whose firmware setup timed out inside a
+  power-on reset itself from `hci_dev_open` and came back under a new one).
+  While waiting, `Mgmt#follow_moved_controller` looks for the controller's
+  address under the other indexes (woken by any index's Index Added) and moves
+  `Mgmt#index`; the confirming read also checks the address, since another
+  controller can take the old index. The address alone is not enough when it
+  is all-zero (controllers with no public address, such as LE-only dongles)
+  or shared (clones): the controller must then also have our sysfs device
+  path (`ControllerKey`, read for ours at startup), and exactly one may
+  match; otherwise nothing is followed and the wait ends in the FATAL. The Runner follows once a cycle
+  (`Runner#track_controller`): `bt_device`, which `hcitool` and log lines read,
+  and btmon, restarted on the new `-i`; `HciCommand` reads `Mgmt#index` at
+  each reopen. A command's INVALID_INDEX can arrive before Index Removed
+  (0.13 s on device); removals counted before the read that finds the
+  controller belong to the same absence (`Mgmt#absorb_removals`).
 - `Mgmt#exec_untracked`: without presence tracking (the load-time address
   read) INVALID_INDEX is handed back at once. rfkill-reset cannot bring back a
   controller that is not there, and blocking one still in setup makes the

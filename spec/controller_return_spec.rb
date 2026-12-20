@@ -57,8 +57,8 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
   end
 
   def receive_command
-    opcode, _index, params = BlueHydra::Mgmt.decode_packet(kernel.recv(4096))
-    @received << { opcode: opcode, params: params }
+    opcode, index, params = BlueHydra::Mgmt.decode_packet(kernel.recv(4096))
+    @received << { opcode: opcode, params: params, index: index }
     opcode
   end
 
@@ -195,7 +195,7 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
     @now   = 0.0
     @waits = []
     allow(mgmt).to receive(:monotonic_now) { @now }
-    allow(mgmt).to receive(:wait_for_index_added) do |_seen, remaining|
+    allow(mgmt).to receive(:wait_for_index_added) do |_seen, _others, remaining|
       raise "still waiting for Index Added after #{@waits.size} waits" if @waits.size >= 5
       before_each_wait&.call
       @waits << remaining
@@ -281,6 +281,169 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       expect(opcodes).to eq(short_restore_opcodes + short_restore_opcodes)
       expect(mgmt.controller_drop_count).to eq(2)
       expect(mgmt.controller_ready?).to be(true)
+    end
+
+    # Measured on an MT7925: a drop while it was hci1 brought it back as hci0
+    # (the lowest free index), and the wait for hci1 ended in the FATAL.
+    describe "under another index" do
+      let(:mgmt) { BlueHydra::Mgmt.new(1, socket: ours, wait_for_controller: true, address: "AA:BB:CC:DD:EE:FF") }
+
+      def index_list(*indexes)
+        [indexes.size].pack("v") + indexes.pack("v*")
+      end
+
+      it "follows it there by its address and restores it at the new index" do
+        start_tracking
+        run_kernel(send_index_removed(1),
+                   answer_absent,                    # the watcher's first read, hci1
+                   answer(success, index_list),      # Read Index List: nothing yet
+                   send_index_added(0),
+                   answer_absent,                    # hci1 again
+                   answer(success, index_list(0)),
+                   full_restore)                     # its read of hci0 confirms it
+
+        eventually { mgmt.controller_generation == 1 }
+
+        expect(opcodes).to eq([BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO, BlueHydra::Mgmt::CMD_READ_INDEX_LIST,
+                               BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO, BlueHydra::Mgmt::CMD_READ_INDEX_LIST] +
+                              full_restore_opcodes)
+        expect(@received.map { |r| r[:index] })
+          .to eq([1, BlueHydra::Mgmt::INDEX_NONE, 1, BlueHydra::Mgmt::INDEX_NONE] + [0] * full_restore_opcodes.size)
+        expect([mgmt.index, mgmt.index_move_count, mgmt.controller_drop_count]).to eq([0, 1, 1])
+        expect(mgmt.controller_ready?).to be(true)
+        expect(BlueHydra.logger).to have_received(:warn).with("mgmt: hci1 came back as hci0")
+      end
+
+      describe "when the address does not tell controllers apart" do
+        let(:zero)  { "00:00:00:00:00:00" }
+        # Mgmt reads its own key when it is built, which the file's before
+        # block does, so an example's keys come in as metadata.
+        let(:keys)  { |example| example.metadata.fetch(:keys, {}) }
+        let(:mgmt)  do
+          BlueHydra::Mgmt.new(1, socket: ours, wait_for_controller: true, address: address,
+                                 identify: ->(index) { keys[index] })
+        end
+        let(:address) { zero }
+
+        def key(path)
+          BlueHydra::ControllerKey::Key.new(path: path)
+        end
+
+        def info_for(addr)
+          BlueHydra::Mgmt.pack_address(addr) + ("\x00" * 14).b
+        end
+
+        # hci1 drops; the index list then shows +indexes+, each answering with
+        # +addr+; whatever is followed gets Set Powered.
+        def drop_and_list(addr, indexes)
+          [send_index_removed(1), answer_absent, answer(success, index_list(*indexes))] +
+            indexes.map { answer(success, info_for(addr)) }
+        end
+
+        before { skip_settings_reapply }
+
+        # LE-only dongles with no public address all report 00:00:00:00:00:00.
+        it "follows the one with its sysfs path among controllers with no public address",
+           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0"),
+                   0 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-6/3-6:1.0"),
+                   2 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0") } do
+          start_tracking
+          run_kernel(drop_and_list(zero, [0, 2]), answer(success)) # Set Powered on hci2
+
+          eventually { mgmt.controller_generation == 1 }
+          expect([mgmt.index, @received.last[:index]]).to eq([2, 2])
+        end
+
+        it "follows nobody when no path tells it apart, and waits at its own index" do
+          start_tracking
+          run_kernel(drop_and_list(zero, [0]), send_index_added(1),
+                     answer(success, info_for(zero)), answer(success)) # ours back at hci1
+
+          eventually { mgmt.controller_generation == 1 }
+          expect([mgmt.index, mgmt.index_move_count]).to eq([1, 0])
+          expect(BlueHydra.logger).to have_received(:debug).with(/1 controllers answer with hci1's address/)
+        end
+
+        it "does not take a zero-address controller on another path that got its old index",
+           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0"),
+                   2 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0") } do
+          mgmt
+          keys[1] = key("/usb3/3-6/3-6:1.0") # what now sits at hci1
+          start_tracking
+          run_kernel(send_index_removed(1),
+                     answer_absent,                       # hci1
+                     answer(success, index_list),
+                     send_index_added(1),
+                     answer(success, info_for(zero)),     # hci1: another dongle
+                     answer(success, index_list(1, 2)),
+                     answer(success, info_for(zero)),     # hci2: ours, by path
+                     answer(success))
+
+          eventually { mgmt.controller_generation == 1 }
+          expect(mgmt.index).to eq(2)
+        end
+
+        context "with a public address that clones share" do
+          let(:address) { "AA:BB:CC:DD:EE:FF" }
+
+          it "tells the clones apart by path",
+             keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0"),
+                     0 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-2/1-2:1.0"),
+                     2 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0") } do
+            start_tracking
+            run_kernel(drop_and_list(address, [0, 2]), answer(success))
+
+            eventually { mgmt.controller_generation == 1 }
+            expect(mgmt.index).to eq(2)
+          end
+
+          it "still follows a unique address to another port, as when it was replugged",
+             keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0"),
+                     0 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-4/1-4:1.0") } do
+            start_tracking
+            run_kernel(drop_and_list(address, [0]), answer(success))
+
+            eventually { mgmt.controller_generation == 1 }
+            expect(mgmt.index).to eq(0)
+          end
+        end
+      end
+
+      it "does not take another controller that got its old index for its own" do
+        skip_settings_reapply
+        other = BlueHydra::Mgmt.pack_address("02:00:00:00:00:99") + ("\x00" * 14).b
+        start_tracking
+        run_kernel(send_index_removed(1),
+                   answer_absent,                     # hci1
+                   answer(success, index_list),
+                   send_index_added(1),
+                   answer(success, other),            # hci1 is someone else now
+                   answer(success, index_list(1, 0)),
+                   short_restore)                     # its read of hci0 confirms it
+
+        eventually { mgmt.controller_generation == 1 }
+        expect([mgmt.index, mgmt.index_move_count]).to eq([0, 1])
+        expect(@received.last(2).map { |r| r[:index] }).to eq([0, 0])
+      end
+
+      it "does not follow another controller, and keeps waiting at its own index" do
+        skip_settings_reapply
+        other = BlueHydra::Mgmt.pack_address("02:00:00:00:00:99") + ("\x00" * 14).b
+        start_tracking
+        run_kernel(send_index_removed(1),
+                   answer_absent,                    # hci1
+                   answer(success, index_list(0)),
+                   answer(success, other),           # hci0 is someone else
+                   send_index_added(1),
+                   short_restore)
+
+        eventually { mgmt.controller_generation == 1 }
+        expect(@received.map { |r| [r[:opcode], r[:index]] }).to eq(
+          [[BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO, 1], [BlueHydra::Mgmt::CMD_READ_INDEX_LIST, BlueHydra::Mgmt::INDEX_NONE],
+           [BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO, 0]] + short_restore_opcodes.map { |o| [o, 1] }
+        )
+        expect([mgmt.index, mgmt.index_move_count]).to eq([1, 0])
+      end
     end
 
     it "clears the link-up set and records discovery off the moment the controller is removed" do
@@ -464,7 +627,7 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       @now   = 0.0
       @waits = []
       allow(mgmt).to receive(:monotonic_now) { @now }
-      allow(mgmt).to receive(:wait_for_index_added) do |_seen, remaining|
+      allow(mgmt).to receive(:wait_for_index_added) do |_seen, _others, remaining|
         @waits << remaining
         @now += 25.0
       end

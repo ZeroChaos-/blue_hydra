@@ -104,6 +104,21 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   the callback, and the Runner ignores BR/EDR events and any event queued
   before an entry's Add Device. connect_phase no longer clears the queue, so a
   Disconnected at the scan/connect boundary is applied instead of lost.
+- Controller drops validated on hardware, and the two bugs that found fixed
+  (was item 20). tools/hw-docker presence-check on an MT7925 (USB, kernel
+  7.3) drops it with tools/controller-drop in the discovery sleep, a scan
+  phase, a connect phase, while a dummy vhci controller takes its index, and
+  past the 60 s wait. A drop counted twice when a command's INVALID_INDEX came
+  0.13 s before Index Removed (Mgmt#absorb_removals now counts it once), and a
+  controller that came back under another index ended in the FATAL "did not
+  come back" (Mgmt#follow_moved_controller now finds it by address, and by
+  sysfs path when the address is all-zero or shared, the confirming read
+  checks the same, and Runner#track_controller moves
+  bt_device, btmon and the raw HCI socket over). Index moves are real on that
+  part: a power-on whose firmware setup timed out made btmtk reset the USB
+  device from inside hci_dev_open. After the fixes every short drop restored
+  once (drops = restored = 1, LE on, discovery re-armed, devices seen again
+  on the new index) and the long one gave one FATAL.
 
 
 ================================================================================
@@ -747,55 +762,25 @@ Open items
   subcategory; and map 0x2904 Unit UUIDs to names. Nordic stays the preferred source;
   SIG is the fallback.
 --------------------------------------------------------------------------------
-20. Validate the controller presence watcher on hardware
+20. Controller drops: what the hardware run left open
 --------------------------------------------------------------------------------
-- Specs cover the watcher against a scripted kernel; nothing has run it against
-  a real drop yet. With log_level debug, use tools/controller-drop to drop the
-  controller (a) during the 60 s sleep with info_scan off, (b) in a scan phase,
-  (c) in a connect phase, and (d) for longer than CONTROLLER_RETURN_TIMEOUT.
-  For (a)-(c) expect one "is absent" warning, one "came back after", the CUI
-  "Controller:" line at drops == restored, LE enabled again and discovery
-  re-armed by the watchdog, with no blue_hydra_start_discovery_failed. For (d)
-  expect exactly one FATAL and one blue_hydra_bluez_error.
-- Check whether the returning controller keeps its index. The kernel frees an
-  index only when the last reference to the old device drops
-  (hci_release_dev), and allocates the lowest free one, so a reference still
-  held (our HciCommand raw socket is bound to the index) could push it to hci1,
-  which the watcher never sees; the wait would then time out. If that happens,
-  close and reopen the raw HCI socket on Index Removed, or follow Index Added
-  for a controller with the same address.
-- Software check (item 22, spec/vhci/presence_spec.rb): a btvirt controller
-  killed and restarted came back under the same index, the watcher restored
-  power and LE and moved the generation, and one that stayed away gave
-  exactly one on_controller_gone. An emulated controller is not a USB radio
-  re-enumerating, so (a)-(d) above still need hardware.
 - A direct LE batch, l2ping probe or hcitool info that is already running when
   the controller drops is not held (only mgmt commands are). Its failure is
   counted and struck like any other; if the counters show that after real
   drops, compare the controller generation before and after the operation and
   record such outcomes in their own bucket.
-- Hardware run 2026-12-20 (MediaTek MT7925 on USB, kernel 7.3,
-  tools/hw-docker presence-check, reenumerate for 3 s, or 75 s for (d)):
-  - (b) scan phase: one "is absent", back after 3.5 s, drops 1 = restored 1,
-    LE enabled again, discovery on again (10 Discovering events), no
-    start-discovery failure. Passes.
-  - (d) 75 s: one FATAL at 60 s, exit 1. Passes.
-  - (c) connect phase: restored, but counted twice (drops 2, restored 2, two
-    restores). Stop Discovery got INVALID_INDEX 0.13 s before Index Removed
-    arrived, so next_absence took the command's report and marked the old
-    removal count handled; the Index Removed that came during the wait then
-    looked like a new drop once the first restore finished ("came back after
-    0.0s"). Fix: removals counted before the confirming read that finds the
-    controller belong to the absence being handled.
-  - (a) --no-info: the adapter was hci1 with index 0 free, came back as hci0,
-    and the wait for hci1 ended in the FATAL "did not come back" although it
-    had. Index moves are real on this part: a power-on whose firmware setup
-    timed out ("Execution of wmt command timed out", btmtk) reset the USB
-    device inside hci_dev_open and it registered as hci1 while hci0 was
-    still held. btusb MediaTek setup runs on every power-on, and hci_reset
-    powers the controller off and on every cycle, so a long run can hit it.
-    Fix: on Index Added, read the new index's address and follow it when it
-    is LOCAL_ADAPTER_ADDRESS.
+- The Runner follows a moved controller once a cycle (Runner#track_controller),
+  so btmon read the old index for 28 s after Mgmt had moved (hardware
+  scenario m). Following from the scan-phase tick as well would shorten that,
+  at the cost of an extra Mgmt call per tick.
+- The MT7925 firmware setup that timed out ("Execution of wmt command timed
+  out") runs on every power-on, and hci_reset powers the controller off and on
+  every cycle. A long run on such an adapter should show whether that costs
+  more than the occasional index move, which is now followed.
+- Following controllers by path (all-zero or shared addresses) is covered by
+  specs only: the laptop has one adapter with a public address. Two LE-only
+  dongles without public addresses, one dropped, would check it.
+- tools/hw-docker presence-check reruns all of it; results land in hw-out/.
 --------------------------------------------------------------------------------
 21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
 --------------------------------------------------------------------------------

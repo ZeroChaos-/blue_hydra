@@ -3,7 +3,7 @@
 # from a container instead of as root on the host.
 #
 #   tools/hw-docker bind-check [SECONDS]       TODO item 26 (default 150 s a run)
-#   tools/hw-docker presence-check [SCENARIO...]  TODO item 20 (default a b c d)
+#   tools/hw-docker presence-check [SCENARIO...]  TODO item 20 (default a b c m d)
 #
 # Stop bluetoothd on the host first. Output goes to hw-out/<test>-<time>/
 # (ignored by git): summary.txt with addresses replaced, plus btmon captures,
@@ -16,7 +16,8 @@
 # never --privileged or /dev. bind-check also gets debugfs, read-write, for
 # hciN/identity and force_static_address; presence-check gets the adapter's own
 # USB device directory and the btusb driver directory, read-write, for
-# tools/controller-drop. Nothing else in /sys is writable.
+# tools/controller-drop, and /dev/vhci alone when it exists. Nothing else in
+# /sys is writable.
 set -eu
 
 usage() {
@@ -59,6 +60,8 @@ presence-check)
 	[ -f "$usbdev/authorized" ] || { echo "hw-docker: $hci is not a USB controller" >&2; exit 1; }
 	driver=$(readlink -f "/sys/class/bluetooth/$hci/device/driver")
 	extra="--mount type=bind,src=$usbdev,dst=$usbdev --mount type=bind,src=$driver,dst=$driver"
+	# scenario m: a dummy vhci controller takes the index while ours is away
+	[ -c /dev/vhci ] && extra="$extra --device /dev/vhci"
 	;;
 esac
 

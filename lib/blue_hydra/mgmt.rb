@@ -35,6 +35,12 @@ module BlueHydra
     HCI_CHANNEL_CONTROL = 3
 
     # commands we issue
+    CMD_READ_INDEX_LIST      = 0x0003
+    # MGMT_INDEX_NONE: the index of commands about no one controller
+    INDEX_NONE = 0xFFFF
+
+    # What a controller with no public address reports as its address.
+    NO_ADDRESS = "00:00:00:00:00:00".freeze
     CMD_READ_CONTROLLER_INFO = 0x0004
     CMD_SET_POWERED          = 0x0005
     CMD_SET_BONDABLE         = 0x0009
@@ -278,6 +284,12 @@ module BlueHydra
     # == Parameters
     #   hci_index :: controller index (the N in hciN), e.g. 0 for hci0
     #   socket    :: optional pre-opened socket, primarily for testing
+    #   address   :: the controller's address, for finding it when it comes
+    #                back under another index; read from the controller
+    #                when not given
+    #   identify  :: callable(index) returning a ControllerKey::Key, for
+    #                telling controllers apart when the address does not
+    #                (see same_controller?); read for ours at construction
     #   wait_for_controller :: track the controller's presence on a watcher
     #                thread: restore it when it comes back, and hold commands
     #                while it is absent (up to CONTROLLER_RETURN_TIMEOUT)
@@ -288,8 +300,11 @@ module BlueHydra
     # reopened if it is ever found closed); the reader thread is started at the
     # same time. A single Mgmt instance is meant to be held open for the life of
     # the process and reused across many commands.
-    def initialize(hci_index, socket: nil, wait_for_controller: false)
+    def initialize(hci_index, socket: nil, wait_for_controller: false, address: nil, identify: nil)
       @index          = hci_index
+      @address        = address
+      @identify       = identify
+      @own_key        = read_key(hci_index)
       @sock           = socket
       @io_mutex       = Mutex.new           # guards @sock (re)open/close
       @cmd_lock       = Mutex.new           # serializes commands (one in flight)
@@ -367,6 +382,9 @@ module BlueHydra
       @index_added_count   = 0
       @index_removed_count = 0
       @index_removed_at    = nil
+      # Index Added for any other index: a controller that comes back under
+      # another index announces itself only there.
+      @other_index_added_count = 0
       # Absences a command found for itself (INVALID_INDEX, or rfkill-reset
       # exiting 187) as [controller_generation, monotonic time]: the kernel
       # sends no Index Removed for a controller that never finished setup, or
@@ -381,6 +399,7 @@ module BlueHydra
       # apart from the new one's.
       @presence              = :present
       @absent_since          = nil
+      @index_move_count      = 0
       @handled_removal_count = 0
       @controller_generation = 0
       @controller_drop_count = 0
@@ -403,6 +422,26 @@ module BlueHydra
 
     def controller_generation
       @index_mutex.synchronize { @controller_generation }
+    end
+
+    # The controller index this Mgmt talks to. The presence watcher moves it
+    # when the controller comes back under another index (follow_moved_controller).
+    def index
+      @index_mutex.synchronize { @index }
+    end
+
+    def index_move_count
+      @index_mutex.synchronize { @index_move_count }
+    end
+
+    # Every configured controller's index (Read Index List), or nil when the
+    # read fails. Sent straight to the socket: it is about no one controller,
+    # so it is never held for this one.
+    def controller_indexes
+      list = send_and_wait(CMD_READ_INDEX_LIST, "", index: INDEX_NONE)
+      return nil unless status_of(list) == STATUS_SUCCESS && list.bytesize >= 5
+      count = list[3, 2].unpack1("v")
+      list.byteslice(5, count * 2).unpack("v*")
     end
 
     # A callable taking the ControllerAbsentError of a wait for the controller
@@ -481,7 +520,7 @@ module BlueHydra
       response = exec_command(CMD_READ_CONTROLLER_INFO)
       _command, status = self.class.command_result(response)
       return nil unless status == STATUS_SUCCESS
-      self.class.parse_address(response[3, 6])
+      @address ||= self.class.parse_address(response[3, 6])
     end
 
     # [supported_settings, current_settings] from Read Controller Information, or
@@ -494,6 +533,7 @@ module BlueHydra
       _command, status = self.class.command_result(response)
       return nil unless status == STATUS_SUCCESS
       return nil unless response.bytesize >= 20
+      @address ||= self.class.parse_address(response[3, 6])
       [response[12, 4].unpack1("V"), response[16, 4].unpack1("V")]
     end
 
@@ -1069,8 +1109,10 @@ module BlueHydra
       end
       loop do
         return nil unless @running
-        seen, removals = @index_mutex.synchronize { [@index_added_count, @index_removed_count] }
-        present = controller_present?
+        seen, others, removals = @index_mutex.synchronize do
+          [@index_added_count, @other_index_added_count, @index_removed_count]
+        end
+        present = controller_present? || follow_moved_controller
         now     = monotonic_now
         if present
           absorb_removals(removals)
@@ -1080,7 +1122,7 @@ module BlueHydra
         end
         remaining = deadline - now
         raise ControllerAbsentError.new(now - started) if remaining <= 0
-        wait_for_index_added(seen, remaining)
+        wait_for_index_added(seen, others, remaining)
       end
     end
 
@@ -1094,20 +1136,96 @@ module BlueHydra
       end
     end
 
-    # Wait up to +remaining+ seconds for the Index Added count to move past
-    # +seen+, or for the Mgmt to close. Returns at once if it already has.
-    def wait_for_index_added(seen, remaining)
+    # Wait up to +remaining+ seconds for an Index Added, for this index past
+    # +seen+ or for another past +others+, or for the Mgmt to close. Returns at
+    # once if one has already arrived.
+    def wait_for_index_added(seen, others, remaining)
       @index_mutex.synchronize do
-        @index_cv.wait(@index_mutex, remaining) if @index_added_count == seen && @running
+        if @index_added_count == seen && @other_index_added_count == others && @running
+          @index_cv.wait(@index_mutex, remaining)
+        end
       end
+    end
+
+    # Our controller's path, read at construction; nil without
+    # an identify callable or when it fails.
+    def read_key(index)
+      @identify&.call(index)
+    rescue => e
+      BlueHydra.logger.debug("mgmt: reading hci#{index}'s path failed: #{e.class}: #{e.message}")
+      nil
+    end
+
+    def comparable?
+      !@own_key.nil? && !@own_key.path.nil?
+    end
+
+    # Does the controller at +index+ have our sysfs path? The address alone
+    # does not tell controllers with no public address apart (all
+    # 00:00:00:00:00:00), nor clones that share one.
+    def same_controller?(index)
+      return false unless comparable?
+      key = read_key(index)
+      !key.nil? && key.path == @own_key.path
+    end
+
+    # Find the controller under another index by its address and move this
+    # Mgmt to it. The index changes when the old one is still referenced as
+    # the controller re-registers: measured on an MT7925 whose firmware setup
+    # timed out inside a power-on (btmtk resets the USB device from
+    # hci_dev_open), and whenever it was not on the lowest free index.
+    def follow_moved_controller
+      return false unless @address
+      matches = (controller_indexes || []).reject { |candidate| candidate == @index }.select do |candidate|
+        info = send_and_wait(CMD_READ_CONTROLLER_INFO, "", index: candidate)
+        status_of(info) == STATUS_SUCCESS && self.class.parse_address(info[3, 6]) == @address
+      end
+      pick =
+        if matches.size == 1 && @address != NO_ADDRESS
+          matches.first
+        else
+          told_apart = matches.select { |candidate| same_controller?(candidate) }
+          told_apart.first if told_apart.size == 1
+        end
+      unless pick
+        unless matches.empty?
+          BlueHydra.logger.debug(
+            "mgmt: #{matches.size} controllers answer with #{device}'s address and nothing tells " \
+            "one of them apart as #{device}; not following"
+          )
+        end
+        return false
+      end
+      old = device
+      @index_mutex.synchronize do
+        @index = pick
+        @index_move_count += 1
+      end
+      BlueHydra.logger.warn("mgmt: #{old} came back as #{device}")
+      true
+    rescue => e
+      BlueHydra.logger.debug("mgmt: looking for #{device} under another index failed: #{e.class}: #{e.message}")
+      false
     end
 
     # Does the controller answer at this index? Sent directly rather than
     # through exec_command, which would treat INVALID_INDEX as not-ready. A
     # read that fails some other way counts as no answer; the next Index Added
-    # or the deadline ends the wait.
+    # or the deadline ends the wait. Another controller can take the index
+    # while ours is away (ours then comes back under another one), so an
+    # answer with a different address is not ours, and neither is one with
+    # the all-zero address that its path says is another.
     def controller_present?
-      status_of(send_and_wait(CMD_READ_CONTROLLER_INFO, "")) != STATUS_INVALID_INDEX
+      response = send_and_wait(CMD_READ_CONTROLLER_INFO, "")
+      status = status_of(response)
+      return false if status == STATUS_INVALID_INDEX
+      return true unless status == STATUS_SUCCESS && @address
+      answered = self.class.parse_address(response[3, 6])
+      if answered == @address
+        return true if @address != NO_ADDRESS || !comparable? || same_controller?(@index)
+      end
+      BlueHydra.logger.debug("mgmt: #{device} is now another controller")
+      false
     rescue => e
       BlueHydra.logger.debug("mgmt: presence read on #{device} failed: #{e.class}: #{e.message}")
       false
@@ -1158,11 +1276,11 @@ module BlueHydra
     # Ensure the socket/reader are up, send the command, and block until the
     # reader thread delivers the matching completion. On a socket error, reopen
     # once and retry; a second failure emits one event and raises.
-    def send_and_wait(opcode, params)
+    def send_and_wait(opcode, params, index: @index)
       attempts = 0
       begin
         ensure_running
-        deliver_command(opcode, params)
+        deliver_command(opcode, params, index)
       rescue IOError, SystemCallError => e
         attempts += 1
         if attempts > 1
@@ -1182,7 +1300,7 @@ module BlueHydra
     # Send +opcode+ and wait (up to DEFAULT_TIMEOUT) for the reader thread to
     # hand back the matching Command Complete/Status params. Only one command is
     # in flight at a time (@cmd_lock).
-    def deliver_command(opcode, params)
+    def deliver_command(opcode, params, index = @index)
       @cmd_lock.synchronize do
         @resp_mutex.synchronize do
           @pending_opcode = opcode
@@ -1190,7 +1308,7 @@ module BlueHydra
         end
 
         begin
-          send_command(opcode, params)
+          send_command(opcode, params, index)
 
           deadline = Time.now + DEFAULT_TIMEOUT
           result   = nil
@@ -1367,6 +1485,7 @@ module BlueHydra
     # dropped here. Command replies go only to the issuing socket
     # (mgmt_cmd_complete), so handle_packet needs no index check for them.
     def dispatch_event(event, params, index)
+      record_other_index_added if event == EV_INDEX_ADDED && index != @index
       return unless index == @index
 
       case event
@@ -1458,6 +1577,13 @@ module BlueHydra
       @index_mutex.synchronize do
         @index_added_count += 1
         @index_removed_at = nil
+        @index_cv.broadcast
+      end
+    end
+
+    def record_other_index_added
+      @index_mutex.synchronize do
+        @other_index_added_count += 1
         @index_cv.broadcast
       end
     end
@@ -1721,10 +1847,10 @@ module BlueHydra
       sock
     end
 
-    def send_command(opcode, params)
+    def send_command(opcode, params, index = @index)
       sock = @sock
       raise IOError, "mgmt control socket not open" if sock.nil? || sock.closed?
-      sock.send(self.class.encode_packet(opcode, @index, params), 0)
+      sock.send(self.class.encode_packet(opcode, index, params), 0)
     end
 
     # hciN device name for this controller index (used by rfkill).

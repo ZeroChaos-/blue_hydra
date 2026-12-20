@@ -59,10 +59,13 @@ module BlueHydra
     REOPEN_BACKOFF = 0.5
 
     # == Parameters
-    #   hci_index :: controller index (the N in hciN), e.g. 0 for hci0
+    #   hci_index :: controller index (the N in hciN), e.g. 0 for hci0, or a
+    #                callable returning it, read at every (re)open so the
+    #                socket follows a controller that came back under another
+    #                index (Mgmt#index)
     #   socket    :: optional pre-opened socket, primarily for testing
     def initialize(hci_index, socket: nil)
-      @index         = hci_index
+      @index_source  = hci_index.respond_to?(:call) ? hci_index : -> { hci_index }
       @sock          = socket
       @io_mutex      = Mutex.new
       @running       = false
@@ -118,7 +121,11 @@ module BlueHydra
 
     # hciN device name for this controller index.
     def device
-      "hci#{@index}"
+      "hci#{index}"
+    end
+
+    def index
+      @index_source.call
     end
 
     # Encode a raw HCI command packet: packet-type byte + opcode(__le16) +
@@ -235,7 +242,7 @@ module BlueHydra
       # bound to the RAW channel; setting it on an unbound socket returns EINVAL.
       # struct sockaddr_hci { __u16 family; __u16 dev; __u16 channel; }
       begin
-        sock.bind([AF_BLUETOOTH, @index, HCI_CHANNEL_RAW].pack("S!S!S!"))
+        sock.bind([AF_BLUETOOTH, index, HCI_CHANNEL_RAW].pack("S!S!S!"))
       rescue => e
         sock.close rescue nil
         raise "bind(#{device}, RAW) failed: #{e.class}: #{e.message}"

@@ -814,7 +814,63 @@ describe "BlueHydra::Runner GATT integration" do
     it "builds the discovery thread's Mgmt so it waits for an absent controller to come back" do
       run_discovery_thread
 
-      expect(BlueHydra::Mgmt).to have_received(:new).with(0, wait_for_controller: true)
+      expect(BlueHydra::Mgmt).to have_received(:new)
+        .with(0, wait_for_controller: true, address: BlueHydra::LOCAL_ADAPTER_ADDRESS, identify: kind_of(Proc))
+    end
+  end
+
+  #############################################################################
+  # Following a controller that came back under another index (TODO item 20)
+  #############################################################################
+  describe "#track_controller" do
+    let(:mgmt) { instance_double(BlueHydra::Mgmt, index: 0) }
+
+    before do
+      runner.mgmt = mgmt
+      allow(runner).to receive(:restart_btmon_thread)
+    end
+
+    it "follows Mgmt to a new index: bt_device and btmon" do
+      allow(mgmt).to receive(:index).and_return(1)
+
+      runner.track_controller
+
+      expect(BlueHydra.config["bt_device"]).to eq("hci1")
+      expect(runner).to have_received(:restart_btmon_thread).once
+      expect(logs(:warn)).to include("hci0 came back as hci1, following it")
+    end
+
+    it "does nothing while the index stands" do
+      runner.track_controller
+
+      expect(BlueHydra.config["bt_device"]).to eq("hci0")
+      expect(runner).not_to have_received(:restart_btmon_thread)
+    end
+  end
+
+  describe "#restart_btmon_thread" do
+    it "restarts btmon on the current bt_device" do
+      runner.command = "btmon --columns 170 -T -i hci0"
+      old = Thread.new { sleep }
+      runner.btmon_thread = old
+      allow(runner).to receive(:start_btmon_thread)
+      BlueHydra.config["bt_device"] = "hci1"
+
+      runner.restart_btmon_thread
+
+      expect(runner.command).to eq("btmon --columns 170 -T -i hci1")
+      expect(old.join(1)).not_to be_nil
+      expect(runner).to have_received(:start_btmon_thread).once
+    end
+
+    it "leaves a file replay alone" do
+      runner.command = "cat capture.log"
+      allow(runner).to receive(:start_btmon_thread)
+
+      runner.restart_btmon_thread
+
+      expect(runner.command).to eq("cat capture.log")
+      expect(runner).not_to have_received(:start_btmon_thread)
     end
   end
 

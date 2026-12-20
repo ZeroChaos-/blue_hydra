@@ -7,6 +7,8 @@
 #   b  dropped for 3 s in a scan phase (8 s after a Start Discovery)
 #   c  dropped for 3 s in a connect phase (just after the Stop Discovery that
 #      follows an Add Device); skipped if none comes within 5 minutes
+#   m  dropped for 6 s while a dummy vhci controller (no emulator behind it)
+#      takes its index, so it comes back under another one; needs /dev/vhci
 #   d  dropped for 75 s, past CONTROLLER_RETURN_TIMEOUT: expect one FATAL
 # Drop times come from a live btmon, so the scenario names are what the
 # kernel saw, not a guess from our logs.
@@ -77,7 +79,27 @@ def wait_for_scan_phase(watch, started)
   watch.since(started, :start).first || Hw.wait_until(120) { watch.since(started, :start).first }
 end
 
-def scenario(name, watch, args: [], seconds: 3, fatal: false)
+# A vhci controller holds the lowest free index for as long as the file is
+# open. Nothing answers its HCI commands, so it never finishes setup and mgmt
+# answers INVALID_INDEX for it. The old index is freed only when the last
+# reference to the removed controller drops, some time after Index Removed,
+# so this retries until the dummy gets +wanted+ or +seconds+ run out.
+def occupy_index_with_vhci(wanted, seconds)
+  deadline = Hw.mono + seconds
+  loop do
+    vhci = File.open("/dev/vhci", File::RDWR)
+    vhci.syswrite([0xff, 0x00].pack("CC"))
+    _pkt, _opcode, index = vhci.sysread(4).unpack("CCv")
+    if index == wanted || Hw.mono > deadline
+      Hw.log("dummy vhci controller registered as hci#{index}")
+      return vhci
+    end
+    vhci.close
+    sleep 0.2
+  end
+end
+
+def scenario(name, watch, args: [], seconds: 3, fatal: false, during_drop: nil)
   Hw.follow_adapter
   before = Hw.hci
   run = Hw::BlueHydraRun.new("scenario_#{name}", { "gatt_scan" => true }, args: args).start
@@ -92,8 +114,11 @@ def scenario(name, watch, args: [], seconds: 3, fatal: false)
 
   dropped_at = Hw.mono
   Hw.log(format("%s: drop at %.0fs into the run", name, dropped_at - started))
-  drop(seconds)
+  dropper = Thread.new { drop(seconds) }
+  held = during_drop&.call(dropped_at)
+  dropper.join
   returned_at = Hw.mono
+  returned_wall = Time.now.to_i
   if fatal
     Hw.wait_until(RETURN_TIMEOUT + 60, step: 0.5) { run.exited? }
   else
@@ -101,7 +126,10 @@ def scenario(name, watch, args: [], seconds: 3, fatal: false)
     sleep AFTER_RETURN
   end
   run.stop
+  held&.close
   report(name, run, watch, before, dropped_at, returned_at)
+  seen_after = run.devices.count { |r| r["last_seen"].to_i > returned_wall + 5 }
+  Hw.log("#{name}: devices seen more than 5 s after the return: #{seen_after}")
   run.cleanup
 end
 
@@ -118,7 +146,8 @@ def report(name, run, watch, before, dropped_at, returned_at)
   end
   Hw.log("#{name}: exit #{run.status&.exitstatus.inspect}; index #{before} -> #{Hw.hci}")
   Hw.log("#{name}: 'is absent' x#{absent.size}, 'came back after' x#{back.size}, FATAL lines x#{fatal.size}")
-  (absent + back + fatal).first(8).each { |l| Hw.log("#{name}:   #{l.strip[0, 220]}") }
+  moved = pick.(/came back as|following it/)
+  (absent + back + moved + fatal).first(10).each { |l| Hw.log("#{name}:   #{l.strip[0, 220]}") }
   Hw.log("#{name}: #{run.counter_line('Controller')}")
   Hw.log("#{name}: #{run.counter_line('Discovery re-arm')}") if run.counters["Discovery re-arm"]
   Hw.log("#{name}: start-discovery failures in log: " \
@@ -133,7 +162,7 @@ end
 Hw.setup(ARGV.fetch(0))
 abort "no #{Hw.hci} (BH_HW_HCI)" unless Hw.adapter_address
 picked = ARGV.drop(1)
-picked = %w[a b c d] if picked.empty?
+picked = (File.exist?("/dev/vhci") ? %w[a b c m d] : %w[a b c d]) if picked.empty?
 watch = MgmtWatch.new
 begin
   picked.each do |name|
@@ -158,6 +187,16 @@ begin
         end
         next "no connect phase within #{CONNECT_PHASE_WAIT} s" unless hit
         sleep 0.3
+      end
+    when "m"
+      occupy = lambda do |dropped_at|
+        wanted = Hw.index
+        Hw.wait_until(10) { watch.since(dropped_at, :index_removed).any? } or Hw.log("m: no Index Removed seen")
+        occupy_index_with_vhci(wanted, 4)
+      end
+      scenario("m", watch, seconds: 6, during_drop: occupy) do |_run, started|
+        start = wait_for_scan_phase(watch, started) or next "no Start Discovery within 120 s"
+        sleep [start.at + 8 - Hw.mono, 0].max
       end
     when "d"
       scenario("d", watch, seconds: 75, fatal: true) do |_run, started|

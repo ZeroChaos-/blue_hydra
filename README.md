@@ -212,7 +212,7 @@ Stop `bluetoothd` first: it would enable and power the controller itself.
 
 ```
 tools/hw-docker bind-check [SECONDS]          # TODO item 26: a phone with its screen on, nearby
-tools/hw-docker presence-check [a b c d]      # TODO item 20: drops the controller off USB
+tools/hw-docker presence-check [a b c m d]    # TODO item 20: drops the controller off USB
 ```
 
 `bind-check` probes and runs blue_hydra (`gatt_scan` on, `SECONDS` each,
@@ -220,7 +220,8 @@ default 150) with the adapter's public identity, then with a static random one
 (`btmgmt static-addr` plus debugfs `force_static_address`), and always puts the
 public one back. `presence-check` drops the controller with
 `tools/controller-drop` during the discovery sleep, a scan phase, a connect
-phase and once past the 60 s wait, timed from a live btmon. The adapter is
+phase, while a dummy vhci controller takes its index (`m`, when `/dev/vhci`
+exists) and once past the 60 s wait, timed from a live btmon. The adapter is
 followed by its address, since a reset can bring it back under another index;
 `BH_HW_HCI` picks it when there is more than one. Results go to
 `hw-out/<test>-<time>/` (ignored by git): `summary.txt` with addresses
