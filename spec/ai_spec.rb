@@ -1643,6 +1643,7 @@ describe "BlueHydra::Runner helpers" do
     runner = BlueHydra::Runner.new
     fake_mgmt, _events = fake_mgmt_with_events
     runner.mgmt = fake_mgmt
+    allow(runner).to receive(:refresh_le_identity_if_restored)
     runner.auto_connect_list = {}
     runner.le_info_scan_queue = Queue.new
     runner.le_pending = {
@@ -1730,6 +1731,7 @@ describe "BlueHydra::Runner helpers" do
       stub_const("BlueHydra::Runner::CONNECT_PENDING_LIMIT", 1)
       runner = runner_with(mgmt_timing_out_on(slow_addr).first)
       runner.le_pending = { slow_addr => "Public", next_addr => "Public" }
+      allow(runner).to receive(:refresh_le_identity_if_restored)
 
       expect { runner.scan_phase(5) }.not_to raise_error
 

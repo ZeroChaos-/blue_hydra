@@ -113,8 +113,8 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   controller that came back under another index ended in the FATAL "did not
   come back" (Mgmt#follow_moved_controller now finds it by address, and by
   sysfs path or debugfs identity when the address is all-zero or shared, the
-  confirming read checks the same, and Runner#track_controller moves
-  bt_device, btmon and the raw HCI socket over). Index moves are real on that
+  confirming read checks the same, and the Runner moves bt_device, btmon
+  and the raw HCI socket over). Index moves are real on that
   part: a power-on whose firmware setup timed out made btmtk reset the USB
   device from inside hci_dev_open. After the fixes every short drop restored
   once (drops = restored = 1, LE on, discovery re-armed, devices seen again
@@ -780,10 +780,12 @@ Open items
   counted and struck like any other; if the counters show that after real
   drops, compare the controller generation before and after the operation and
   record such outcomes in their own bucket.
-- The Runner follows a moved controller once a cycle (Runner#track_controller),
-  so btmon read the old index for 28 s after Mgmt had moved (hardware
-  scenario m). Following from the scan-phase tick as well would shorten that,
-  at the cost of an extra Mgmt call per tick.
+- The Runner followed a moved controller once a cycle, so btmon read the
+  old index for 28 s after Mgmt had moved (hardware scenario m). It now
+  follows from Mgmt#on_controller_restored at the restore
+  (Runner#follow_controller) and re-resolves the LE identity at the next scan
+  tick; presence-check's report prints the gap ("followed N s after Mgmt
+  did"). Not yet rerun on hardware.
 - The MT7925 firmware setup that timed out ("Execution of wmt command timed
   out") runs on every power-on, and hci_reset powers the controller off and on
   every cycle. A long run on such an adapter should show whether that costs

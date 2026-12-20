@@ -267,6 +267,21 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       expect(BlueHydra.logger).to have_received(:warn).with(/hci0 is absent, waiting up to 60s/)
     end
 
+    it "keeps watching when on_controller_restored raises" do
+      skip_settings_reapply
+      mgmt.on_controller_restored = ->(_index) { raise "callback broke" }
+      kernel_event(BlueHydra::Mgmt::EV_INDEX_REMOVED)
+      run_kernel(short_restore, short_restore)
+      start_tracking
+
+      eventually { mgmt.controller_generation == 1 }
+      kernel_event(BlueHydra::Mgmt::EV_INDEX_REMOVED)
+
+      eventually { mgmt.controller_generation == 2 }
+      expect(BlueHydra.logger).to have_received(:error)
+        .with("mgmt: on_controller_restored callback raised RuntimeError: callback broke").twice
+    end
+
     it "is restored again when it drops during its restore, with a second wait" do
       skip_settings_reapply
       removals = 0
@@ -312,6 +327,20 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         expect([mgmt.index, mgmt.index_move_count, mgmt.controller_drop_count]).to eq([0, 1, 1])
         expect(mgmt.controller_ready?).to be(true)
         expect(BlueHydra.logger).to have_received(:warn).with("mgmt: hci1 came back as hci0")
+      end
+
+      it "tells on_controller_restored the new index once the controller is ready" do
+        calls = []
+        mgmt.on_controller_restored = ->(index) { calls << [index, mgmt.controller_ready?, mgmt.controller_generation] }
+        start_tracking
+        run_kernel(send_index_removed(1),
+                   answer_absent,
+                   answer(success, index_list(0)),
+                   full_restore)
+
+        eventually { calls.any? }
+
+        expect(calls).to eq([[0, true, 1]])
       end
 
       describe "when the address does not tell controllers apart" do

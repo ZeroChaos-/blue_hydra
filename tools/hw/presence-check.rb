@@ -12,6 +12,7 @@
 #   d  dropped for 75 s, past CONTROLLER_RETURN_TIMEOUT: expect one FATAL
 # Drop times come from a live btmon, so the scenario names are what the
 # kernel saw, not a guess from our logs.
+require "time"
 require_relative "lib"
 
 DROP_MODE = ENV.fetch("BH_HW_DROP_MODE", "reenumerate")
@@ -148,6 +149,12 @@ def report(name, run, watch, before, dropped_at, returned_at)
   Hw.log("#{name}: 'is absent' x#{absent.size}, 'came back after' x#{back.size}, FATAL lines x#{fatal.size}")
   moved = pick.(/came back as|following it/)
   (absent + back + moved + fatal).first(10).each { |l| Hw.log("#{name}:   #{l.strip[0, 220]}") }
+  stamp = ->(line) { line && line[/\[(\d{4}-\d\d-\d\dT[\d:.]+)/, 1]&.then { |t| Time.strptime(t, "%Y-%m-%dT%H:%M:%S.%N") } }
+  mgmt_moved = stamp.(log.grep(/mgmt: hci\d+ came back as/).first)
+  runner_moved = stamp.(log.grep(/following it/).first)
+  if mgmt_moved && runner_moved
+    Hw.log(format("%s: bt_device and btmon followed %.1fs after Mgmt did", name, runner_moved - mgmt_moved))
+  end
   Hw.log("#{name}: #{run.counter_line('Controller')}")
   Hw.log("#{name}: #{run.counter_line('Discovery re-arm')}") if run.counters["Discovery re-arm"]
   Hw.log("#{name}: start-discovery failures in log: " \

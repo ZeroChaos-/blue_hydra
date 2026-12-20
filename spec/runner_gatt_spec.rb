@@ -822,6 +822,15 @@ describe "BlueHydra::Runner GATT integration" do
       expect(BlueHydra::Mgmt).to have_received(:new)
         .with(0, wait_for_controller: true, address: BlueHydra::LOCAL_ADAPTER_ADDRESS, identify: kind_of(Proc))
     end
+
+    it "has the Mgmt follow a restored controller through follow_controller" do
+      allow(runner).to receive(:follow_controller)
+      run_discovery_thread
+
+      mgmt.on_controller_restored.call(1)
+
+      expect(runner).to have_received(:follow_controller).with(1)
+    end
   end
 
   #############################################################################
@@ -887,34 +896,53 @@ describe "BlueHydra::Runner GATT integration" do
       expect(logs(:fatal).first).to include("the probe connect found no controller")
     end
 
-    describe "#track_controller" do
-      before { allow(runner).to receive(:restart_btmon_thread) }
-
-      it "follows Mgmt to a new index: bt_device, btmon, and the identity after the restore" do
+    describe "#refresh_le_identity_if_restored" do
+      it "re-resolves the identity once the controller generation moves, and only then" do
         runner.refresh_le_identity
-        allow(mgmt).to receive(:index).and_return(1)
-        allow(mgmt).to receive(:controller_generation).and_return(1)
-        allow(mgmt).to receive(:controller_indexes).and_return([1])
         allow(runner).to receive(:refresh_le_identity).and_call_original
 
-        runner.track_controller
-
-        expect(BlueHydra.config["bt_device"]).to eq("hci1")
-        expect(runner).to have_received(:restart_btmon_thread).once
-        expect(runner).to have_received(:refresh_le_identity).once
-        expect(logs(:warn)).to include("hci0 came back as hci1, following it")
-      end
-
-      it "does nothing while the index and generation stand" do
-        runner.refresh_le_identity
-        allow(runner).to receive(:refresh_le_identity)
-
-        runner.track_controller
-
-        expect(BlueHydra.config["bt_device"]).to eq("hci0")
-        expect(runner).not_to have_received(:restart_btmon_thread)
+        runner.refresh_le_identity_if_restored
         expect(runner).not_to have_received(:refresh_le_identity)
+
+        allow(mgmt).to receive(:controller_generation).and_return(1)
+        2.times { runner.refresh_le_identity_if_restored }
+        expect(runner).to have_received(:refresh_le_identity).once
       end
+
+      it "runs at every scan-phase tick" do
+        runner.auto_connect_list = {}
+        allow(runner).to receive(:service_le_info_scans)
+        allow(runner).to receive(:process_connection_events)
+        allow(runner).to receive(:fill_auto_connect)
+        ticks = 0
+        allow(runner).to receive(:refresh_le_identity_if_restored) { ticks += 1 }
+        allow(runner).to receive(:sleep) { |_s| runner.auto_connect_list = { "x" => {} } if ticks == 2 }
+        stub_const("BlueHydra::Runner::CONNECT_PENDING_LIMIT", 1)
+
+        runner.scan_phase(60)
+
+        expect(runner).to have_received(:sleep).exactly(3).times
+        expect(ticks).to eq(3)
+      end
+    end
+  end
+
+  describe "#follow_controller" do
+    before { allow(runner).to receive(:restart_btmon_thread) }
+
+    it "moves bt_device and btmon to the index Mgmt followed the controller to" do
+      runner.follow_controller(1)
+
+      expect(BlueHydra.config["bt_device"]).to eq("hci1")
+      expect(runner).to have_received(:restart_btmon_thread).once
+      expect(logs(:warn)).to include("hci0 came back as hci1, following it")
+    end
+
+    it "does nothing after a restore under the same index" do
+      runner.follow_controller(0)
+
+      expect(BlueHydra.config["bt_device"]).to eq("hci0")
+      expect(runner).not_to have_received(:restart_btmon_thread)
     end
   end
 
@@ -956,6 +984,16 @@ describe "BlueHydra::Runner GATT integration" do
       expect(seen).not_to include(false, nil)
     ensure
       runner.btmon_thread&.kill&.join(1)
+    end
+
+    it "starts no btmon once the Runner is stopping" do
+      runner.command = "btmon --columns 170 -T -i hci0"
+      runner.instance_variable_set(:@stopping, true)
+      allow(runner).to receive(:start_btmon_thread)
+
+      runner.restart_btmon_thread
+
+      expect(runner).not_to have_received(:start_btmon_thread)
     end
 
     it "leaves a file replay alone" do

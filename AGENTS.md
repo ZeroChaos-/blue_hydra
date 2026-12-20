@@ -32,9 +32,9 @@ across.
 | chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
-| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`; `bt_device` and the btmon restart when the controller moved index | |
+| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore at the next scan tick or phase | |
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
-| `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone` | read the control socket; touch Runner state (it tells the Runner through the generation and `on_controller_gone` only) |
+| `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight`, `oldest_walk_age` and `walk_cost` |
@@ -172,10 +172,11 @@ detail.
   or shared (clones): the controller must then also have our sysfs device
   path or, failing that, our debugfs identity (`ControllerKey`, read for ours
   at startup), and exactly one may match; otherwise nothing is followed and
-  the wait ends in the FATAL. The Runner follows once a cycle
-  (`Runner#track_controller`): `bt_device`, which `hcitool` and log lines read,
-  and btmon, restarted on the new `-i`; `HciCommand` reads `Mgmt#index` at
-  each reopen. A command's INVALID_INDEX can arrive before Index Removed
+  the wait ends in the FATAL. The Runner follows at the restore
+  (`Runner#follow_controller`, from `Mgmt#on_controller_restored`):
+  `bt_device`, which `hcitool` and log lines read, and btmon, restarted on the
+  new `-i`; `HciCommand` reads `Mgmt#index` at each reopen. The LE identity is
+  re-resolved by the discovery thread (`refresh_le_identity_if_restored`). A command's INVALID_INDEX can arrive before Index Removed
   (0.13 s on device); removals counted before the read that finds the
   controller belong to the same absence (`Mgmt#absorb_removals`).
 - `Mgmt#exec_untracked`: without presence tracking (the load-time address

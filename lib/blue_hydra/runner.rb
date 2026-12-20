@@ -72,6 +72,9 @@ module BlueHydra
       # answer.
       @auto_connect_mirror       = {}
       @auto_connect_mirror_mutex = Mutex.new
+      # Serialises btmon restarts (follow_controller, on the Mgmt presence
+      # watcher) with stop, so a restore during shutdown starts no new btmon.
+      @btmon_mutex = Mutex.new
     end
 
     # Start the runner after being initialized
@@ -355,14 +358,16 @@ module BlueHydra
       self.mgmt.stopping!         if self.mgmt
       self.hci.stopping!          if self.hci
       self.gatt_scanner.stopping! if self.gatt_scanner
-      if self.btmon_thread
-        self.btmon_thread.kill # stop this first thread so data stops flowing ...
-        # ...then wait for it to actually finish unwinding. Its ensure closes
-        # the btmon gzip log(s), which writes the gzip trailer; without joining
-        # here that close races with process teardown and can leave a truncated
-        # ("unexpected end of file") log. Bounded so a wedged thread can't hang
-        # shutdown.
-        self.btmon_thread.join(5)
+      @btmon_mutex.synchronize do
+        if self.btmon_thread
+          self.btmon_thread.kill # stop this first thread so data stops flowing ...
+          # ...then wait for it to actually finish unwinding. Its ensure closes
+          # the btmon gzip log(s), which writes the gzip trailer; without joining
+          # here that close races with process teardown and can leave a truncated
+          # ("unexpected end of file") log. Bounded so a wedged thread can't hang
+          # shutdown.
+          self.btmon_thread.join(5)
+        end
       end
       unless BlueHydra.config["file"] #then stop doing anything if we are doing anything
         # Kill both, then WAIT for them to unwind, for the same reason the btmon
@@ -469,16 +474,13 @@ module BlueHydra
     end
 
     # Start the thread which runs the specified command
-    # replacing is a btmon thread to stop first, from the new thread, so
-    # btmon_thread is never a dead thread: bin/blue_hydra exits on one.
+    # replacing is a btmon thread being stopped, waited for before the new
+    # btmon starts so the two never both read.
     def start_btmon_thread(replacing = nil)
       BlueHydra.logger.info("Btmon thread starting")
       self.btmon_thread = Thread.new do
         begin
-          if replacing
-            replacing.kill
-            replacing.join(5)
-          end
+          replacing&.join(5)
           # spawn the handler for btmon and pass in the shared raw queue as a
           # param so that it can feed data back into the runner threads
           BlueHydra::BtmonHandler.new(
@@ -557,11 +559,13 @@ module BlueHydra
       # SCAN phase (discovery on): populate the auto-connect list. Then, only if
       # we queued anything, a CONNECT phase to let those devices connect.
       scan_phase(discovery_time)
+      refresh_le_identity_if_restored
       connect_phase unless auto_connect_list.empty?
 
       # Then the devices the kernel list could not take. Deliberately after the
       # auto-connect phase: those adds are already in the kernel and cost us
       # nothing to wait on, whereas these are active connects we pay for.
+      refresh_le_identity_if_restored
       le_direct_connect_phase unless le_direct_pending.empty?
     end
 
@@ -573,6 +577,7 @@ module BlueHydra
       deadline = Time.now + seconds
       while Time.now < deadline
         sleep 1
+        refresh_le_identity_if_restored
         service_le_info_scans
 
         # Prune devices that have finished their connect/interrogate/disconnect
@@ -633,25 +638,37 @@ module BlueHydra
       BlueHydra.config["bt_device"][/\d+/].to_i
     end
 
-    # Once a cycle, on the discovery thread: follow a controller Mgmt found
-    # under another index, and re-resolve the LE identity after a restore.
-    # bt_device is what hcitool and the log lines use, and btmon was started
-    # with -i, so it is restarted on the new index.
-    def track_controller
-      index = mgmt.index
-      if index != mgmt_index
-        old = BlueHydra.config["bt_device"]
-        BlueHydra.config["bt_device"] = "hci#{index}"
-        BlueHydra.logger.warn("#{old} came back as hci#{index}, following it")
-        restart_btmon_thread
-      end
-      refresh_le_identity if mgmt.controller_generation != @le_identity_generation
+    # Mgmt#on_controller_restored, on the presence watcher thread, after every
+    # restore: bt_device, which hcitool and the log lines read, and btmon,
+    # started with -i, follow a controller that came back under another index.
+    # Must not block; the LE identity, which needs mgmt commands, is
+    # refreshed by the discovery thread (refresh_le_identity_if_restored).
+    def follow_controller(index)
+      return if index == mgmt_index
+      old = BlueHydra.config["bt_device"]
+      BlueHydra.config["bt_device"] = "hci#{index}"
+      BlueHydra.logger.warn("#{old} came back as hci#{index}, following it")
+      restart_btmon_thread
     end
 
+    # The new thread is assigned before the old one is killed: bin/blue_hydra
+    # exits when btmon_thread is a dead thread.
     def restart_btmon_thread
-      return unless self.command.to_s.start_with?("btmon")
-      self.command = self.command.sub(/-i \S+/, "-i #{BlueHydra.config["bt_device"]}")
-      start_btmon_thread(self.btmon_thread)
+      @btmon_mutex.synchronize do
+        return if @stopping
+        return unless self.command.to_s.start_with?("btmon")
+        self.command = self.command.sub(/-i \S+/, "-i #{BlueHydra.config["bt_device"]}")
+        old = self.btmon_thread
+        start_btmon_thread(old)
+        old&.kill
+      end
+    end
+
+    # On the discovery thread, at cycle start, every scan tick and before each
+    # connect phase, so walks and connects bind to the restored controller's
+    # identity soon after a restore.
+    def refresh_le_identity_if_restored
+      refresh_le_identity if mgmt.controller_generation != @le_identity_generation
     end
 
     # The address and type LeConnect and the GATT bearer bind to; see
@@ -1497,6 +1514,7 @@ module BlueHydra
                                           address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
                                           identify: ->(index) { BlueHydra::ControllerKey.read(index) })
           self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
+          self.mgmt.on_controller_restored = ->(index) { follow_controller(index) }
 
           # Dedicated raw-HCI reader that issues Read Remote Version Information
           # for each LE connection the kernel opens (the kernel auto-reads LE
@@ -1651,7 +1669,7 @@ module BlueHydra
               # hot loop avoidance, but run right before discovery to avoid any delay between discovery and info scan
               sleep 1
 
-              track_controller
+              refresh_le_identity_if_restored
 
               # run a discovery cycle via the kernel mgmt API (replaces the
               # external dbus test-discovery helper)

@@ -411,6 +411,7 @@ module BlueHydra
       # Called once, on the presence watcher thread, with the
       # ControllerAbsentError of a wait that timed out; see on_controller_gone.
       @on_controller_gone    = nil
+      @on_controller_restored = nil
     end
 
     attr_reader :rearm_count, :rearm_skipped_count, :rearm_watchdog_count,
@@ -454,6 +455,12 @@ module BlueHydra
     # its FATAL here, which exits, so the process ends through this one path
     # wherever the discovery thread happens to be.
     attr_accessor :on_controller_gone
+
+    # A callable taking the controller's index, run on the presence watcher
+    # thread after every restore, once held commands are released. It must not
+    # block or issue a mgmt command: a command held by a new absence would
+    # wait for this thread, which is the one that ends absences.
+    attr_accessor :on_controller_restored
 
     # Is the controller present, restored after any absence, and has no
     # command reported an absence the presence watcher has yet to look at?
@@ -1077,11 +1084,13 @@ module BlueHydra
     def handle_absence(since, announced)
       return false unless wait_for_controller_return(since, announced)
       restore_controller_after_return
-      @index_mutex.synchronize do
+      index = @index_mutex.synchronize do
         @controller_generation += 1
         @presence = :present
         @index_cv.broadcast
+        @index
       end
+      controller_restored(index)
       true
     rescue ControllerAbsentError => e
       controller_gone(e)
@@ -1253,6 +1262,12 @@ module BlueHydra
         @presence = :gone
         @index_cv.broadcast
       end
+    end
+
+    def controller_restored(index)
+      @on_controller_restored&.call(index)
+    rescue => e
+      BlueHydra.logger.error("mgmt: on_controller_restored callback raised #{e.class}: #{e.message}")
     end
 
     def monotonic_now
