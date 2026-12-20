@@ -13,6 +13,44 @@ tools. Much of the code exists because of a specific kernel behaviour measured
 on a device; the comment at each such site says which, and the sections below
 list the ones that are easiest to break.
 
+## Event-driven first
+
+blue_hydra's design ideal is to react to events wherever it can:
+- mgmt and HCI events;
+- btmon output;
+- a socket becoming readable or failing;
+- a queue push, a condition-variable signal, or a callback from the thread
+  that saw the change.
+
+Timers are allowed but strongly disfavoured when they can be avoided. That
+covers polling loops, fixed sleeps, periodic checks, and work deferred to the
+next cycle.
+
+- **Look for an event before adding a timer.** Search kernel source if need
+  be. Most state blue_hydra cares about already has one: Index Added and Index
+  Removed, Discovering, Device Connected and Disconnected, Command Complete and
+  Status, socket readiness or an error.
+- **Act when the event arrives,** within the ownership rules below.
+  - If the thread that sees the event must not do the work, it hands the work
+    on through a queue, a condition variable or a generation. The owning thread
+    picks it up at its next point of action, not its next cycle.
+  - Example: a once-a-cycle check left btmon on a moved controller's old index
+    for 28 s on device. `Mgmt#on_controller_restored` follows the move at the
+    restore instead.
+- **Give a wait a deadline only when the event may never come,** such as a
+  reply that never arrives or a controller that never returns. That timeout is
+  a backstop, not a poll.
+  - Wait so that the event ends the wait early: `ConditionVariable#wait` with a
+    timeout, `IO.select` with a timeout, or `Queue#pop(timeout:)`.
+  - Don't use a sleep loop that checks a flag.
+- **Use a timer when the kernel gives no event,** and say at the site which
+  event is missing and where in the source. Existing cases:
+  - `rearm_watchdog`: a refused discovery re-arm is dropped with no event.
+  - `LeConnect#wait_for_connect`: a suspended channel never reports
+    `EPOLLOUT`, so link-up is read between select slices.
+- **A backstop timer never replaces the event path.** The event handles the
+  normal case, and specs drive the event rather than wait for the timer.
+
 ## Threads and ownership
 
 One direction, one thread per stage, queues between them. `Runner#start` wires
