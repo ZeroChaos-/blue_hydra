@@ -349,6 +349,26 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       expect(BlueHydra.logger).to have_received(:warn).with(/hci0 is absent, waiting up to 60s/)
     end
 
+    # Measured on an MT7925 dropped in a connect phase: Stop Discovery got
+    # INVALID_INDEX 0.13 s before Index Removed, and that removal was counted
+    # as a second drop with a second restore once the first had finished.
+    it "counts an Index Removed that arrives after a command's report as the same drop" do
+      skip_settings_reapply
+      run_kernel(answer_absent,      # Start Discovery
+                 answer_absent,      # the watcher's first read
+                 send_index_removed,
+                 send_index_added,
+                 short_restore,
+                 answer(success))    # Start Discovery retry
+
+      expect(within_three_seconds { mgmt.start_discovery }).to eq(success)
+      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO] +
+                            short_restore_opcodes + [BlueHydra::Mgmt::CMD_START_DISCOVERY])
+      sleep 0.3
+      expect([mgmt.controller_drop_count, mgmt.controller_generation]).to eq([1, 1])
+      expect(mgmt.controller_ready?).to be(true)
+    end
+
     it "does not miss an Index Added that arrives while the confirming read is in flight" do
       skip_settings_reapply
       run_kernel(answer_absent,                    # Start Discovery

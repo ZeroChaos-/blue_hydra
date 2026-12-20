@@ -1069,10 +1069,11 @@ module BlueHydra
       end
       loop do
         return nil unless @running
-        seen    = @index_mutex.synchronize { @index_added_count }
+        seen, removals = @index_mutex.synchronize { [@index_added_count, @index_removed_count] }
         present = controller_present?
         now     = monotonic_now
         if present
+          absorb_removals(removals)
           waited = now - started
           BlueHydra.logger.info(format("mgmt: %s came back after %.1fs, powering it on", device, waited))
           return waited
@@ -1080,6 +1081,16 @@ module BlueHydra
         remaining = deadline - now
         raise ControllerAbsentError.new(now - started) if remaining <= 0
         wait_for_index_added(seen, remaining)
+      end
+    end
+
+    # Removals counted before a read that found the controller belong to the
+    # absence being handled: a command's INVALID_INDEX can arrive before the
+    # kernel's Index Removed (measured 0.13 s on an MT7925), and that removal
+    # would otherwise start a second absence right after this restore.
+    def absorb_removals(removals)
+      @index_mutex.synchronize do
+        @handled_removal_count = removals if removals > @handled_removal_count
       end
     end
 
