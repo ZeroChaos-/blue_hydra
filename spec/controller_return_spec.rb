@@ -325,8 +325,8 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         end
         let(:address) { zero }
 
-        def key(path)
-          BlueHydra::ControllerKey::Key.new(path: path)
+        def key(path, identity = nil)
+          BlueHydra::ControllerKey::Key.new(path: path, identity: identity)
         end
 
         def info_for(addr)
@@ -344,9 +344,9 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
 
         # LE-only dongles with no public address all report 00:00:00:00:00:00.
         it "follows the one with its sysfs path among controllers with no public address",
-           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0"),
-                   0 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-6/3-6:1.0"),
-                   2 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0") } do
+           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0", identity: nil),
+                   0 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-6/3-6:1.0", identity: nil),
+                   2 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0", identity: nil) } do
           start_tracking
           run_kernel(drop_and_list(zero, [0, 2]), answer(success)) # Set Powered on hci2
 
@@ -354,7 +354,18 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
           expect([mgmt.index, @received.last[:index]]).to eq([2, 2])
         end
 
-        it "follows nobody when no path tells it apart, and waits at its own index" do
+        it "falls back to the debugfs identity when the path cannot be read",
+           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: nil, identity: ["C0:00:00:00:00:01", 2]),
+                   0 => BlueHydra::ControllerKey::Key.new(path: nil, identity: ["C0:00:00:00:00:02", 2]),
+                   2 => BlueHydra::ControllerKey::Key.new(path: nil, identity: ["C0:00:00:00:00:01", 2]) } do
+          start_tracking
+          run_kernel(drop_and_list(zero, [0, 2]), answer(success))
+
+          eventually { mgmt.controller_generation == 1 }
+          expect(mgmt.index).to eq(2)
+        end
+
+        it "follows nobody when neither path nor identity tells it apart, and waits at its own index" do
           start_tracking
           run_kernel(drop_and_list(zero, [0]), send_index_added(1),
                      answer(success, info_for(zero)), answer(success)) # ours back at hci1
@@ -365,8 +376,8 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         end
 
         it "does not take a zero-address controller on another path that got its old index",
-           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0"),
-                   2 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0") } do
+           keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0", identity: nil),
+                   2 => BlueHydra::ControllerKey::Key.new(path: "/usb3/3-5/3-5:1.0", identity: nil) } do
           mgmt
           keys[1] = key("/usb3/3-6/3-6:1.0") # what now sits at hci1
           start_tracking
@@ -387,9 +398,9 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
           let(:address) { "AA:BB:CC:DD:EE:FF" }
 
           it "tells the clones apart by path",
-             keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0"),
-                     0 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-2/1-2:1.0"),
-                     2 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0") } do
+             keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0", identity: nil),
+                     0 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-2/1-2:1.0", identity: nil),
+                     2 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0", identity: nil) } do
             start_tracking
             run_kernel(drop_and_list(address, [0, 2]), answer(success))
 
@@ -398,8 +409,8 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
           end
 
           it "still follows a unique address to another port, as when it was replugged",
-             keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0"),
-                     0 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-4/1-4:1.0") } do
+             keys: { 1 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-1/1-1:1.0", identity: nil),
+                     0 => BlueHydra::ControllerKey::Key.new(path: "/usb1/1-4/1-4:1.0", identity: nil) } do
             start_tracking
             run_kernel(drop_and_list(address, [0]), answer(success))
 

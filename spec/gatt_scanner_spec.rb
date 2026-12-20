@@ -224,6 +224,7 @@ describe BlueHydra::GattScanner do
   let(:other)        { "4C:11:22:33:44:55" }
   let(:third)        { "C0:FF:EE:00:00:01" }
   let(:local)        { "02:00:15:00:00:41" }
+  let(:local_type)   { BlueHydra::Mgmt::LE_PUBLIC }
   let(:rate)         { 300 }                 # info_scan_rate, seconds
   let(:walk_timeout) { 10 }                  # Walk_Bound, seconds
   let(:t0)           { 1_000.0 }             # the fake clock at the start of every example
@@ -300,7 +301,7 @@ describe BlueHydra::GattScanner do
   end
 
   def new_scanner(**overrides)
-    described_class.new(hci_index: 0, result_queue: results, link_up: link_up, local_address: local,
+    described_class.new(hci_index: 0, result_queue: results, link_up: link_up, local_identity: -> { [local, local_type] },
                         walk_parallel: 2, walk_timeout: walk_timeout, read_all: true, info_scan_rate: rate,
                         tracker: tracker, walker_class: walkers, clock: clock, **overrides)
                    .tap { |s| @scanners << s }
@@ -428,6 +429,39 @@ describe BlueHydra::GattScanner do
       expect(scanner.counters).to eq(zero.merge(attempted: 1, complete: 1))
     end
 
+    # Measured on an MT7925 with force_static_address: the bearer bound to the
+    # public address failed 21 of 21 connects with EHOSTUNREACH, because
+    # hci_get_route matches an LE bind against the static random identity.
+    it "gives the walker the identity's address and type, resolved once for each Walk" do
+      calls = 0
+      scanner = new_scanner(local_identity: -> { calls += 1; ["C0:11:22:33:44:55", BlueHydra::Mgmt::LE_RANDOM] })
+
+      walker = start_walk(mac, le_random, source: :direct, on: scanner)
+
+      expect(walker.keywords).to include(local_address: "C0:11:22:33:44:55", local_type: BlueHydra::Mgmt::LE_RANDOM)
+      expect(calls).to eq(1)
+    end
+
+    it "binds the bearer to BDADDR_ANY as LE public when there is no local identity" do
+      scanner = new_scanner(local_identity: -> { nil })
+
+      walker = start_walk(mac, le_random, source: :direct, on: scanner)
+
+      expect(walker.keywords).to include(local_address: "00:00:00:00:00:00", local_type: BlueHydra::Mgmt::LE_PUBLIC)
+    end
+
+    it "defaults to the adapter's public address as LE public" do
+      scanner = described_class.new(hci_index: 0, result_queue: results, link_up: link_up, walk_parallel: 2,
+                                    walk_timeout: walk_timeout, read_all: true, info_scan_rate: rate,
+                                    tracker: tracker, walker_class: walkers, clock: clock)
+      @scanners << scanner
+
+      walker = start_walk(mac, le_random, source: :direct, on: scanner)
+
+      expect(walker.keywords).to include(local_address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
+                                         local_type: BlueHydra::Mgmt::LE_PUBLIC)
+    end
+
     it "builds the walker with GattWalker's keywords: the handoff, the plan, Walk_Bound from the handoff " \
        "time, and the shared callables and clock (3.4)" do
       walker = start_walk(mac, le_random, source: :direct)
@@ -435,7 +469,7 @@ describe BlueHydra::GattScanner do
 
       expect(keywords.keys).to match_array(gatt_walker_keywords)
       expect(keywords).to include(address: mac, address_type: le_random, hci_index: 0, local_address: local,
-                                  read_all: true)
+                                  local_type: local_type, read_all: true)
       expect(keywords[:plan]).to eq(plan.full)
       expect(keywords[:deadline]).to eq(t0 + walk_timeout)
       expect(keywords[:link_up]).to be(link_up)

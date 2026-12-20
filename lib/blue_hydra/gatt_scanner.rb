@@ -111,6 +111,11 @@ module BlueHydra
     COUNTERS = %i[attempted in-flight complete partial protected unchanged refreshed hash-retry busy timeout
                   disconnected error skipped deferred resumed peer-req reset-deferred].freeze
 
+    # The bearer's source when there is no local identity: hci_get_route's use_src
+    # is off for BDADDR_ANY, and the CID 4 bind that makes it an ATT bearer still
+    # happens.
+    ANY_ADDRESS = "00:00:00:00:00:00".freeze
+
     # What the CUI renders when gatt_scan is false and no scanner exists.
     ZERO_COUNTERS = COUNTERS.to_h { |counter| [counter, 0] }.freeze
 
@@ -171,7 +176,11 @@ module BlueHydra
     #                   thread drains this queue between chunks.
     #   link_up         callable(address) -> monotonic time the Link came up, or
     #                   nil when it is down; ->(a) { mgmt.link_up?(a) }
-    #   local_address   the controller's identity address, the bearer's source
+    #   local_identity  callable returning the controller's [address, mgmt LE
+    #                   address type], the bearer's source, or nil for none
+    #                   (BlueHydra::LocalIdentity); called once per Walk. With
+    #                   none the bearer binds CID 4 to BDADDR_ANY, so
+    #                   hci_get_route picks the controller.
     #   walk_parallel   gatt_walk_parallel: Walks in flight at most
     #   walk_timeout    gatt_walk_timeout: Walk_Bound in seconds
     #   read_all        gatt_read_all
@@ -180,7 +189,7 @@ module BlueHydra
     #   walker_class    builds one walker per Walk with GattWalker's keywords
     #   clock           see Clocks in the class comment
     def initialize(hci_index:, result_queue:, link_up:, cui_name_queue: nil,
-                   local_address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
+                   local_identity: -> { [BlueHydra::LOCAL_ADAPTER_ADDRESS, BlueHydra::Mgmt::LE_PUBLIC] },
                    walk_parallel: BlueHydra.config["gatt_walk_parallel"],
                    walk_timeout: BlueHydra.config["gatt_walk_timeout"],
                    read_all: BlueHydra.config["gatt_read_all"],
@@ -199,7 +208,7 @@ module BlueHydra
       @result_queue   = result_queue
       @cui_name_queue = cui_name_queue
       @link_up        = link_up
-      @local_address  = local_address
+      @local_identity = local_identity
       @walk_parallel  = walk_parallel
       @walk_timeout   = walk_timeout
       @read_all       = read_all
@@ -487,9 +496,10 @@ module BlueHydra
       walker = nil
       report = nil
       begin
+        local_address, local_type = @local_identity.call || [ANY_ADDRESS, BlueHydra::Mgmt::LE_PUBLIC]
         walker = @walker_class.new(
           address: walk.address, address_type: walk.address_type, hci_index: @hci_index,
-          local_address: @local_address, plan: walker_plan(walk.plan),
+          local_address: local_address, local_type: local_type, plan: walker_plan(walk.plan),
           deadline: walk.started_at + @walk_timeout, read_all: @read_all,
           link_up: @link_up, stopping: @stopping_check, on_peer_request: @peer_request_counter,
           clock: @clock

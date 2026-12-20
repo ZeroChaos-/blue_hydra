@@ -31,13 +31,22 @@ module BlueHydra
   # later, so every device was reported failed despite having answered. RAW skips
   # the PSM validity check and attempts no channel signalling at all.
   #
-  # The socket is bound to the local adapter (LE public, no PSM, no CID) before
+  # The socket is bound to the local adapter's identity (see LocalIdentity: the
+  # address and LE type hci_get_route matches, no PSM, no CID) before
   # connecting. Unbound, l2cap_chan_connect takes hci_get_route's pick, the
   # newest up controller whose address is not the target: against emulated
   # controllers that was a peer's, which scanned for and connected the device
   # in our place. A CID cannot pin it instead: LE accepts only CID 4, which
   # makes the socket a fixed ATT channel, and the GATT bearer's own CID 4
   # connect on the same Link would then answer EBUSY.
+  #
+  # A bind that matches no controller (the public address when the identity is
+  # a static random one) makes connect fail at once with EHOSTUNREACH, from
+  # hci_get_route returning NULL in l2cap_chan_connect. That is the only place
+  # the kernel raises it: bt_to_errno never returns it, so it cannot arrive
+  # later through SO_ERROR for a connect that went unanswered. It is a local
+  # error, never an unanswered device. When the identity cannot be determined
+  # the socket is not bound at all, which routes on a one-adapter host.
   #
   # The bind has a cost that shapes #wait_for_connect. With no PSM, bind takes
   # l2cap_add_psm, which allocates a dynamic LE PSM, and bind and
@@ -46,7 +55,10 @@ module BlueHydra
   # at link-up l2cap_le_start finds no PSM and calls l2cap_chan_ready, which
   # suspends a flow-control channel holding no credits (BT_SK_SUSPEND).
   # bt_sock_poll never reports a suspended socket writable: a bound connect that
-  # succeeds never wakes select, only one that fails does (EPOLLERR).
+  # succeeds never wakes select, only one that fails does (EPOLLERR). An unbound
+  # socket never calls l2cap_add_psm, keeps the PSM 0 and L2CAP_MODE_BASIC and
+  # is not suspended, so select wakes on its link-up; #wait_for_connect serves
+  # both.
   #
   # Connects are issued concurrently (see #connect_batch), but be clear about
   # what that does and does not buy. The controller can only have ONE LE
@@ -137,10 +149,15 @@ module BlueHydra
     # nothing else). Surfacing it and matching it to the in-flight connect by
     # address would give the real code instead of this approximation.
     UNREACHABLE_ERRORS = [
-      Errno::EHOSTDOWN, Errno::EHOSTUNREACH, Errno::ETIMEDOUT,
+      Errno::EHOSTDOWN, Errno::ETIMEDOUT,
       Errno::ECONNABORTED, Errno::ENETUNREACH, Errno::ECONNRESET,
       Errno::ENOSYS
     ].freeze
+
+    # connect itself found no controller for the bound identity (hci_get_route
+    # returned NULL); see the class comment. Never a statement about the device,
+    # so it is :error, and not in UNREACHABLE_ERRORS.
+    NO_ROUTE_ERRORS = [Errno::EHOSTUNREACH].freeze
 
     # Errors that mean the LOCAL controller refused the connect because it has no
     # connection slot left, which says nothing about the device.
@@ -174,15 +191,17 @@ module BlueHydra
     #   link_hold       :: how long to hold a live link open
     #   gatt_scanner    :: a BlueHydra::GattScanner to hand each raised Link to,
     #                      or nil (gatt_scan false) for no handoff at all
-    #   local_address   :: the adapter to connect from (bt_device's address)
+    #   local_identity  :: callable returning the [address, mgmt LE address type]
+    #                      to bind to before each connect, or nil to connect
+    #                      unbound (BlueHydra::LocalIdentity)
     def initialize(hci_index, connect_timeout: DEFAULT_CONNECT_TIMEOUT,
                    link_hold: DEFAULT_LINK_HOLD, gatt_scanner: nil,
-                   local_address: BlueHydra::LOCAL_ADAPTER_ADDRESS)
+                   local_identity: -> { [BlueHydra::LOCAL_ADAPTER_ADDRESS, BlueHydra::Mgmt::LE_PUBLIC] })
       @index           = hci_index
       @connect_timeout = connect_timeout
       @link_hold       = link_hold
       @gatt_scanner    = gatt_scanner
-      @local_address   = local_address
+      @local_identity  = local_identity
     end
 
     # Connect to every device in +entries+ (an address => mgmt address_type map),
@@ -291,7 +310,8 @@ module BlueHydra
     # never lengthens the batch.
     def connect(address, address_type)
       sock = open_socket
-      sock.bind(sockaddr(@local_address, BlueHydra::Mgmt::LE_PUBLIC))
+      identity = @local_identity.call
+      sock.bind(sockaddr(*identity)) if identity
       outcome = attempt_connect(sock, sockaddr(address, address_type))
       if outcome == :connected
         handoff_to_gatt(address, address_type)
@@ -330,6 +350,11 @@ module BlueHydra
       wait_for_connect(sock)
     rescue *CONNECTED_ERRORS
       :connected
+    rescue *NO_ROUTE_ERRORS => e
+      BlueHydra.logger.error(
+        "le_connect: no local controller matched the bind (identity address?): #{e.class}"
+      )
+      :error
     rescue *UNREACHABLE_ERRORS
       :unreachable
     rescue *CONN_LIMIT_ERRORS

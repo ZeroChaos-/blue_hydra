@@ -2,9 +2,10 @@ require 'spec_helper'
 
 describe BlueHydra::LeConnect do
   # link_hold 0 so tests never actually sleep holding a fake link
-  let(:connector) { BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0, local_address: local) }
+  let(:connector) { BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0, local_identity: identity) }
   let(:sock)      { instance_double("Socket") }
   let(:local)     { "00:AA:01:00:00:00" }
+  let(:identity)  { -> { [local, BlueHydra::Mgmt::LE_PUBLIC] } }
   let(:conninfo)  { [BlueHydra::LeConnect::SOL_L2CAP, BlueHydra::LeConnect::L2CAP_CONNINFO] }
 
   before do
@@ -44,7 +45,7 @@ describe BlueHydra::LeConnect do
     end
 
     it "reports :unreachable when the device never answers" do
-      [Errno::EHOSTDOWN, Errno::ETIMEDOUT, Errno::EHOSTUNREACH].each do |error|
+      [Errno::EHOSTDOWN, Errno::ETIMEDOUT].each do |error|
         allow(sock).to receive(:connect_nonblock).and_raise(error)
         expect(connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:unreachable)
       end
@@ -76,7 +77,7 @@ describe BlueHydra::LeConnect do
       expect(sock).not_to have_received(:getsockopt).with(Socket::SOL_SOCKET, Socket::SO_ERROR)
     end
 
-    it "binds to the local adapter, LE public with no PSM and no CID, before connecting" do
+    it "binds to the local identity, with no PSM and no CID, before connecting" do
       order = []
       bound = nil
       allow(sock).to receive(:bind) { |addr| order << :bind; bound = addr }
@@ -88,6 +89,83 @@ describe BlueHydra::LeConnect do
       family, psm, bdaddr, cid, type = bound.unpack("S!S!a6S!C")
       expect([family, psm, cid, type]).to eq([BlueHydra::Mgmt::AF_BLUETOOTH, 0, 0, BlueHydra::Mgmt::LE_PUBLIC])
       expect(bdaddr).to eq(BlueHydra::Mgmt.pack_address(local))
+    end
+
+    # Measured on an MT7925 with force_static_address, where the identity is a
+    # static random address: 16 direct connects bound to the public address
+    # failed with EHOSTUNREACH; bound with the identity's own type they routed.
+    it "binds the address and type the identity callable returns" do
+      bound = nil
+      allow(sock).to receive(:bind) { |addr| bound = addr }
+      allow(sock).to receive(:connect_nonblock).and_return(0)
+      static = BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0,
+                                        local_identity: -> { ["C0:AA:BB:CC:DD:EE", BlueHydra::Mgmt::LE_RANDOM] })
+      allow(static).to receive(:open_socket).and_return(sock)
+
+      static.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)
+
+      _family, _psm, bdaddr, _cid, type = bound.unpack("S!S!a6S!C")
+      expect(bdaddr).to eq(BlueHydra::Mgmt.pack_address("C0:AA:BB:CC:DD:EE"))
+      expect(type).to eq(BlueHydra::Mgmt::LE_RANDOM)
+    end
+
+    it "asks the callable on every connect" do
+      answers = [["00:AA:01:00:00:00", BlueHydra::Mgmt::LE_PUBLIC], ["C0:AA:BB:CC:DD:EE", BlueHydra::Mgmt::LE_RANDOM]]
+      bound = []
+      allow(sock).to receive(:bind) { |addr| bound << addr.unpack("S!S!a6S!C")[4] }
+      allow(sock).to receive(:connect_nonblock).and_return(0)
+      varying = BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0, local_identity: -> { answers.shift })
+      allow(varying).to receive(:open_socket).and_return(sock)
+
+      2.times { varying.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM) }
+
+      expect(bound).to eq([BlueHydra::Mgmt::LE_PUBLIC, BlueHydra::Mgmt::LE_RANDOM])
+    end
+
+    it "connects without binding when there is no local identity" do
+      allow(sock).to receive(:connect_nonblock).and_return(0)
+      unbound = BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0, local_identity: -> { nil })
+      allow(unbound).to receive(:open_socket).and_return(sock)
+
+      expect(unbound.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:connected)
+      expect(sock).not_to have_received(:bind)
+    end
+
+    # An unbound channel never takes l2cap_add_psm, so it is not suspended at
+    # link-up and select reports it writable; the CONNINFO poll is not needed.
+    it "reads an unbound connect's link-up from SO_ERROR when select wakes" do
+      allow(sock).to receive(:connect_nonblock).and_raise(wait_writable_error)
+      allow(sock).to receive(:getsockopt).with(Socket::SOL_SOCKET, Socket::SO_ERROR).and_return(so_error(0))
+      unbound = BlueHydra::LeConnect.new(0, connect_timeout: 1, link_hold: 0, local_identity: -> { nil })
+      allow(unbound).to receive(:open_socket).and_return(sock)
+      allow(unbound).to receive(:wait_writable).and_return(true)
+
+      expect(unbound.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:connected)
+    end
+
+    # hci_get_route found no controller for the bound address and type, so
+    # l2cap_chan_connect failed before asking anything of the device. The
+    # kernel raises it nowhere else, and bt_to_errno never returns it.
+    it "reports :error, not :unreachable, when connect finds no controller for the bind (EHOSTUNREACH)" do
+      allow(sock).to receive(:connect_nonblock).and_raise(Errno::EHOSTUNREACH)
+      allow(BlueHydra.logger).to receive(:error)
+
+      expect(connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:error)
+      expect(BlueHydra.logger).to have_received(:error)
+        .with(/no local controller matched the bind \(identity address\?\)/).once
+      expect(sock).to have_received(:connect_nonblock).once
+    end
+
+    it "does not hold a link or hand off to the GATT scanner after EHOSTUNREACH" do
+      allow(sock).to receive(:connect_nonblock).and_raise(Errno::EHOSTUNREACH)
+      allow(BlueHydra.logger).to receive(:error)
+      expect(connector).not_to receive(:hold_link)
+
+      connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)
+    end
+
+    it "keeps EHOSTUNREACH out of the unreachable errnos" do
+      expect(BlueHydra::LeConnect::UNREACHABLE_ERRORS).not_to include(Errno::EHOSTUNREACH)
     end
 
     # Once select says the socket is writable the attempt has resolved, and the

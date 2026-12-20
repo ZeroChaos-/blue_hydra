@@ -92,9 +92,9 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   control and l2cap_chan_ready suspends it for want of credits, which is why
   the first bound attempt reported unreachable with the link up. The wait now
   reads link-up from L2CAP_CONNINFO between select slices.
-  spec/vhci/probes_spec.rb checks the link comes up on the scanner. Bind is LE
-  public, matched against the adapter's identity address; an adapter with only
-  a static random identity would not match (the GATT bearer shares this).
+  spec/vhci/probes_spec.rb checks the link comes up on the scanner. The bind
+  is matched against the adapter's identity address; see the identity bind
+  below for adapters whose identity is a static random address.
 - Connection events are matched by transport and age (was item 11). Mgmt
   dropped the event's address type, so a BR/EDR Connect Failed for a dual-mode
   device (the power cycle after an hcitool info scan sends one) struck and
@@ -112,13 +112,24 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   0.13 s before Index Removed (Mgmt#absorb_removals now counts it once), and a
   controller that came back under another index ended in the FATAL "did not
   come back" (Mgmt#follow_moved_controller now finds it by address, and by
-  sysfs path when the address is all-zero or shared, the confirming read
-  checks the same, and Runner#track_controller moves
+  sysfs path or debugfs identity when the address is all-zero or shared, the
+  confirming read checks the same, and Runner#track_controller moves
   bt_device, btmon and the raw HCI socket over). Index moves are real on that
   part: a power-on whose firmware setup timed out made btmtk reset the USB
   device from inside hci_dev_open. After the fixes every short drop restored
   once (drops = restored = 1, LE on, discovery re-armed, devices seen again
   on the new index) and the long one gave one FATAL.
+- LE connects and GATT walks bind to the controller's LE identity (was item
+  26, steps 1 and 2). Bound to the public address, an adapter whose identity
+  is a static random address failed every direct connect and bearer connect
+  with EHOSTUNREACH (MT7925 with force_static_address: 16 and 21, 0 walks
+  complete), and the bearer counted them disconnected. LocalIdentity takes
+  the public address, debugfs hciN/identity, or, when ours is the only
+  controller, the source the kernel gives a probe connect; anything else is
+  fatal at startup, never an unbound connect. EHOSTUNREACH is now an error.
+  On hardware, static identity with debugfs: Direct LE 2 connected, 13 walks
+  complete; without debugfs (from the probe): 3 connected, 9 complete; 0
+  EHOSTUNREACH in both.
 
 
 ================================================================================
@@ -777,9 +788,10 @@ Open items
   out") runs on every power-on, and hci_reset powers the controller off and on
   every cycle. A long run on such an adapter should show whether that costs
   more than the occasional index move, which is now followed.
-- Following controllers by path (all-zero or shared addresses) is covered by
-  specs only: the laptop has one adapter with a public address. Two LE-only
-  dongles without public addresses, one dropped, would check it.
+- Following controllers by path or identity (all-zero or shared addresses)
+  is covered by specs only: the laptop has one adapter with a public
+  address. Two LE-only dongles without public addresses, one dropped, would
+  check it.
 - tools/hw-docker presence-check reruns all of it; results land in hw-out/.
 --------------------------------------------------------------------------------
 21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
@@ -852,49 +864,17 @@ Open items
   disconnects such leftovers first (Vhci.drop_peer_links); a real peer drops
   them at its supervision timeout.
 --------------------------------------------------------------------------------
-26. Validate the bound LE connects on hardware (this laptop's adapter)
+26. Check the identity bind on an LE-only static-address dongle
 --------------------------------------------------------------------------------
-- LeConnect (item 24) and the GATT bearer bind to LOCAL_ADAPTER_ADDRESS as LE
-  public. hci_get_route matches an LE bind against the adapter's identity
-  address (hci_copy_identity_address), which is the static random address,
-  not the public one, when:
-  - the adapter has no public address. LOCAL_ADAPTER_ADDRESS then reads
-    00:00:00:00:00:00 and the bind acts as no bind, as before item 24: fine on
-    a one-adapter host, unpinned on a multi-adapter one;
-  - debugfs force_static_address is set;
-  - BR/EDR is disabled and a static address is configured, as on LE-only
-    controllers (Zephyr HCI firmware, e.g. nRF52840 dongles, usually have
-    only a static address).
-  In the last two cases the bind matches no adapter, and every direct connect
-  and GATT bearer connect fails as unreachable with nothing saying why.
-- The vhci tier cannot show this: every emulated controller has a public
-  address and BR/EDR on.
-- Check on this laptop's built-in adapter (MediaTek, public address, supports
-  static-addr), as root, with bluetoothd stopped:
-  1. normal case: run blue_hydra with gatt_scan on near a phone with privacy
-     on; Direct LE connected > 0, its walks complete, and btmon shows the LE
-     Create Connection on hci0;
-  2. static identity: power off, set a static address (btmgmt static-addr
-     C0:xx:xx:xx:xx:xx, top two bits set), echo Y >
-     /sys/kernel/debug/bluetooth/hci0/force_static_address, power on, repeat
-     step 1. Expected today: Direct LE all unreachable. Then undo both.
-  3. an LE-only dongle, if one is at hand.
-- If step 2 fails as expected: a bind that matches no adapter makes connect
-  fail at once with EHOSTUNREACH (hci_get_route returns NULL), which LeConnect
-  files as unreachable. Detect that and retry unbound, or bind the identity
-  the kernel uses (debugfs hci0/identity shows it; no mgmt command reads back
-  a static address). The GATT bearer needs the same. Keep the script in tools/
-  with how to run it, next to item 20's.
-- Hardware run 2026-12-20 (tools/hw-docker bind-check 180, MT7925, a privacy
-  phone nearby, 31 LE devices in range):
-  - probe connect, bound to the public address: routed with the public
-    identity, EHOSTUNREACH at once with a static one. Unbound, or bound to
-    the debugfs identity with its type, it routed in both.
-  - public identity: Direct LE connected 3, unreachable 7; GATT complete 6,
-    8 devices with GATT data; 0 EHOSTUNREACH.
-  - static identity: Direct LE connected 0, unreachable 16; GATT complete 0,
-    all 21 attempts counted disconnected, 0 devices with GATT data; 21
-    EHOSTUNREACH in the log. Auto-connect itself was unaffected (20 of 24).
-  - The bearer files EHOSTUNREACH as disconnected, which hid the cause; it
-    needs its own outcome or the error bucket once the bind is fixed.
-  - Still open: step 3 (an LE-only dongle with only a static address).
+- Steps 1 and 2 (public and forced static identity on the laptop's MT7925)
+  are done; see Completed. Still to run: an LE-only controller with only a
+  static address (Zephyr HCI firmware, e.g. an nRF52840 dongle), through
+  tools/hw-docker bind-check's no-debugfs step or a plain run: the log should
+  say "LE connects bind to hciN's static random identity (from probe)" and
+  Direct LE should connect.
+- Not exercised on hardware: the FATAL for a static identity with no debugfs
+  and another controller present (unit specs cover it).
+- Read Local OOB Extended Data (mgmt 0x003B) reports the identity too, but
+  answers NOT_SUPPORTED without SSP, which those dongles lack, and with Secure
+  Connections on it generates and stores SMP OOB data as a side effect; it is
+  not used.

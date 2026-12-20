@@ -36,8 +36,9 @@ describe BlueHydra::GattWalker do
 
   # Requirement 5.4's errnos for disconnected: ENOTCONN and
   # LeConnect::UNREACHABLE_ERRORS, listed here as the requirement names them.
+  # EHOSTUNREACH is not among them: it is a local failure, see below.
   disconnect_errnos = [
-    Errno::ENOTCONN, Errno::EHOSTDOWN, Errno::EHOSTUNREACH, Errno::ETIMEDOUT,
+    Errno::ENOTCONN, Errno::EHOSTDOWN, Errno::ETIMEDOUT,
     Errno::ECONNABORTED, Errno::ENETUNREACH, Errno::ECONNRESET, Errno::ENOSYS
   ]
 
@@ -238,6 +239,27 @@ describe BlueHydra::GattWalker do
       expect(socket_call(:connect_nonblock).args.first.unpack1("H*")).to eq("1f000000010000eeffc0040001")
     end
 
+    # Measured on an MT7925 with force_static_address, where the identity is a
+    # static random address: bound as public, every connect failed with
+    # EHOSTUNREACH; bound with the identity's own type, it routed.
+    it "binds the identity's address and LE random type on CID 0x0004 when the identity is a static address" do
+      walker = peer.build_walker(local_address: "C0:AA:BB:CC:DD:EE", local_type: BlueHydra::Mgmt::LE_RANDOM,
+                                 plan: through_exchange_plan)
+      walker.run
+
+      expect(peer.bound_sockaddr).to eq(family: 31, psm: 0, address: "C0:AA:BB:CC:DD:EE", cid: 0x0004,
+                                        address_type: 0x02)
+    end
+
+    it "binds CID 0x0004 with BDADDR_ANY as LE public when there is no identity, so hci_get_route picks" do
+      walker = peer.build_walker(local_address: "00:00:00:00:00:00", plan: through_exchange_plan)
+      walker.run
+
+      expect(call_names).to eq(%i[open bind connect_nonblock send close])
+      expect(peer.bound_sockaddr).to eq(family: 31, psm: 0, address: "00:00:00:00:00:00", cid: 0x0004,
+                                        address_type: 0x01)
+    end
+
     it "reads a pending connect's result from SO_ERROR once, without connecting again" do
       peer.connect_outcome(:pending, after: 0.999)
       walker = peer.build_walker(plan: through_exchange_plan)
@@ -310,6 +332,28 @@ describe BlueHydra::GattWalker do
         expect(call_names).to eq(%i[open bind connect_nonblock getsockopt close])
         expect_ended_before_any_pdu(walker, report, :disconnected)
       end
+    end
+
+    # Measured on an MT7925 with force_static_address: 21 bearer connects bound
+    # to the public address failed with EHOSTUNREACH (hci_get_route matched no
+    # controller) and were counted disconnected, which hid the cause.
+    it "records error, not disconnected, when connect raises EHOSTUNREACH: no controller matched the bind" do
+      peer.connect_outcome(Errno::EHOSTUNREACH)
+      walker = peer.build_walker
+      report = walker.run
+
+      expect(call_names).to eq(%i[open bind connect_nonblock close])
+      expect_ended_before_any_pdu(walker, report, :error)
+      expect(logged(:debug).join("\n")).to include("no local controller matched the bind")
+    end
+
+    it "records error when SO_ERROR reads EHOSTUNREACH" do
+      peer.connect_outcome(:pending, after: 0.05, so_error: Errno::EHOSTUNREACH)
+      walker = peer.build_walker
+      report = walker.run
+
+      expect(call_names).to eq(%i[open bind connect_nonblock getsockopt close])
+      expect_ended_before_any_pdu(walker, report, :error)
     end
 
     it "records disconnected when the connect has not completed within 1 s" do

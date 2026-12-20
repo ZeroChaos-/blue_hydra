@@ -46,7 +46,7 @@ describe "GATT value re-reads while the Database Hash matches" do
   let(:scanner) do
     now = clock
     BlueHydra::GattScanner.new(hci_index: 0, result_queue: results, cui_name_queue: cui_name_queue,
-                               link_up: ->(_address) { now.now }, local_address: "02:00:15:00:00:41",
+                               link_up: ->(_address) { now.now }, local_identity: -> { ["02:00:15:00:00:41", BlueHydra::Mgmt::LE_PUBLIC] },
                                walk_parallel: 1, walk_timeout: 10, read_all: read_all, info_scan_rate: rate,
                                tracker: tracker, walker_class: walkers, clock: clock)
   end

@@ -1,21 +1,26 @@
-# TODO item 26: do LeConnect and the GATT bearer still connect when the
-# adapter's identity address is a static random one? Run through
-# tools/hw-docker (README, "Hardware tests"); usage there.
+# TODO item 26: do LeConnect and the GATT bearer connect when the adapter's
+# identity address is a static random one? Run through tools/hw-docker
+# (README, "Hardware tests"), which runs these steps in separate containers:
 #
-# 1. Probe: one LE connect each unbound, bound to the public address (what
-#    LeConnect does) and bound to the debugfs identity, to an address nobody
-#    has; prints whether hci_get_route routed it.
-# 2. blue_hydra with gatt_scan for SECONDS near a phone with privacy on.
-# 3. Power off, set a static address and debugfs force_static_address, power
-#    on, and repeat 1 and 2.
-# 4. Always (Ctrl-C included): power off, clear both, power back on, probe.
+#   bind-check.rb OUT all SECONDS     (debugfs) probes and a blue_hydra run with
+#                                     the public identity, then with a static
+#                                     one; always puts the public one back
+#   bind-check.rb OUT static-on       (debugfs) set a static identity and leave it
+#   bind-check.rb OUT run LABEL SECONDS  (no debugfs) a blue_hydra run, which has
+#                                     to find the identity without debugfs
+#   bind-check.rb OUT static-off      (debugfs) put the public identity back
+#
+# The probes are one LE connect each unbound, bound to the public address and
+# bound to the debugfs identity, to an address nobody has: whether
+# hci_get_route routed them. blue_hydra runs with gatt_scan near a phone with
+# privacy on.
 require_relative "lib"
 
 out = ARGV.fetch(0)
-seconds = Integer(ARGV.fetch(1, "150"))
+mode = ARGV.fetch(1, "all")
 PROBE_TARGET = "C0:DE:00:00:00:01".freeze
 
-Hw.setup(out)
+Hw.setup(out, tag: [mode, ARGV[2]].compact.join("-").tr("^A-Za-z0-9-", ""))
 
 def identity_text
   id = Hw.identity
@@ -51,6 +56,7 @@ def run_blue_hydra(label, seconds)
   Hw.log("#{label}: #{run.counter_line('GATT')}")
   Hw.log("#{label}: LE create-connection commands in btmon: #{creates}, " \
          "EHOSTUNREACH in log: #{run.log_count(/EHOSTUNREACH|No route to host/)}")
+  run.log_text.lines.grep(/LE connects bind|FATAL/).first(3).each { |l| Hw.log("#{label}:   #{l.strip[0, 240]}") }
   run.cleanup
   Hw.follow_adapter
 end
@@ -64,34 +70,61 @@ def power(on)
   Hw.wait_until(15) { Hw.settings.include?("powered") == on } or Hw.log("power #{on ? 'on' : 'off'} did not take")
 end
 
-abort "no #{Hw.hci} (BH_HW_HCI)" unless Hw.adapter_address
-was_powered = Hw.settings.include?("powered")
-static_set = false
-begin
-  power(true)
-  probe("public")
-  Hw.log("PHONE: screen on from now")
-  run_blue_hydra("public", seconds)
-
+def static_on
   power(false)
   static = format("%02X:%02X:%02X:%02X:%02X:%02X", 0xC0 | rand(0x40), *Array.new(5) { rand(256) })
-  static_set = true
   Hw.log("static: #{Hw.btmgmt('static-addr', static).lines.last.to_s.strip}")
   File.write(Hw.debugfs("force_static_address"), "Y")
   power(true)
-  probe("static")
-  run_blue_hydra("static", seconds)
-  Hw.log("PHONE: screen may turn off")
+end
+
+# EALREADY: the flag is already off, as on a controller that re-registered
+# since (debugfs flags belong to the kernel device).
+def static_off
+  power(false)
+  begin
+    File.write(Hw.debugfs("force_static_address"), "N")
+  rescue Errno::EALREADY
+    nil
+  end
+  Hw.btmgmt("static-addr", "00:00:00:00:00:00")
+  power(true)
+  probe("restored")
+end
+
+abort "no #{Hw.hci} (BH_HW_HCI)" unless Hw.adapter_address
+begin
+  case mode
+  when "all"
+    seconds = Integer(ARGV.fetch(2, "150"))
+    was_powered = Hw.settings.include?("powered")
+    static_set = false
+    begin
+      power(true)
+      probe("public")
+      Hw.log("PHONE: screen on from now")
+      run_blue_hydra("public", seconds)
+      static_set = true
+      static_on
+      probe("static")
+      run_blue_hydra("static", seconds)
+    ensure
+      static_off if static_set
+      power(was_powered)
+    end
+  when "static-on"
+    static_on
+    Hw.log("static-on: identity #{identity_text}")
+  when "run"
+    label = ARGV.fetch(2)
+    run_blue_hydra(label, Integer(ARGV.fetch(3, "150")))
+  when "static-off"
+    static_off
+  else
+    abort "unknown mode #{mode}"
+  end
 rescue Interrupt
   Hw.log("interrupted")
 ensure
-  if static_set
-    power(false)
-    File.write(Hw.debugfs("force_static_address"), "N")
-    Hw.btmgmt("static-addr", "00:00:00:00:00:00")
-    power(true)
-    probe("restored")
-  end
-  power(was_powered)
   Hw.finish
 end

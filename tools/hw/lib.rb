@@ -26,12 +26,14 @@ module Hw
   class << self
     attr_reader :out
 
-    def setup(out)
+    # +tag+ names this step's whole-run capture, btmon_<tag>.snoop.gz, when a
+    # test runs in more than one container.
+    def setup(out, tag: "all")
       @out = out
+      @snoop = File.join(out, "btmon_#{tag}.snoop")
       FileUtils.mkdir_p(out)
       %w[INT TERM].each { |sig| trap(sig) { raise Interrupt } }
-      @btmon = spawn({ "PATH" => PATH }, "btmon", "-w", File.join(out, "btmon_all.snoop"),
-                     out: File::NULL, err: File::NULL)
+      @btmon = spawn({ "PATH" => PATH }, "btmon", "-w", @snoop, out: File::NULL, err: File::NULL)
       sleep 1
     end
 
@@ -39,7 +41,7 @@ module Hw
       if @btmon
         Process.kill("INT", @btmon) rescue nil
         Process.wait(@btmon) rescue nil
-        snoop = File.join(out, "btmon_all.snoop")
+        snoop = @snoop
         if File.exist?(snoop)
           Zlib::GzipWriter.open("#{snoop}.gz") { |gz| gz.write(File.binread(snoop)) }
           File.delete(snoop)

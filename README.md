@@ -217,11 +217,12 @@ tools/hw-docker presence-check [a b c m d]    # TODO item 20: drops the controll
 
 `bind-check` probes and runs blue_hydra (`gatt_scan` on, `SECONDS` each,
 default 150) with the adapter's public identity, then with a static random one
-(`btmgmt static-addr` plus debugfs `force_static_address`), and always puts the
-public one back. `presence-check` drops the controller with
-`tools/controller-drop` during the discovery sleep, a scan phase, a connect
-phase, while a dummy vhci controller takes its index (`m`, when `/dev/vhci`
-exists) and once past the 60 s wait, timed from a live btmon. The adapter is
+(`btmgmt static-addr` plus debugfs `force_static_address`), then again with the
+static one from a container without debugfs, and always puts the public one
+back. `presence-check` drops the controller with `tools/controller-drop` during
+the discovery sleep, a scan phase, a connect phase, while a dummy vhci
+controller takes its index (`m`, when `/dev/vhci` exists) and once past the
+60 s wait, timed from a live btmon. The adapter is
 followed by its address, since a reset can bring it back under another index;
 `BH_HW_HCI` picks it when there is more than one. Results go to
 `hw-out/<test>-<time>/` (ignored by git): `summary.txt` with addresses
@@ -291,6 +292,19 @@ ones (the emulator's address prefix and manufacturer) are ever configured. Do
 not run it that way on a machine with a real adapter you care about.
 
 ## Troubleshooting
+
+### `uses a static random identity address that blue_hydra cannot determine`
+
+LE connects and GATT walks are bound to the adapter's LE identity address so
+they always leave from `bt_device`. When the identity is a static random
+address (an adapter with no public address, such as many LE-only dongles, or
+`force_static_address` set) blue_hydra reads it from debugfs
+(`/sys/kernel/debug/bluetooth/hciN/identity`), or, when this is the only
+adapter, asks the kernel through a probe connect. With neither (debugfs not
+mounted or not readable, and other adapters present) it stops at startup
+rather than connect from the wrong adapter: mount debugfs (in a container,
+`--mount type=bind,src=/sys/kernel/debug,dst=/sys/kernel/debug`) or detach
+the other adapters.
 
 ### `Parser thread "\xC3" on US-ASCII` 
 

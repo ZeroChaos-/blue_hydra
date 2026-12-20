@@ -32,7 +32,7 @@ across.
 | chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
-| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `bt_device` and the btmon restart when the controller moved index | |
+| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`; `bt_device` and the btmon restart when the controller moved index | |
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone` | read the control socket; touch Runner state (it tells the Runner through the generation and `on_controller_gone` only) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
@@ -80,13 +80,25 @@ detail.
   Runner applies an event to an auto-connect entry only if it is LE and was
   queued after the entry's Add Device (`Runner#applies_to_entry?`, against the
   `connection_event_seq` read before the send), so the queue is never cleared.
-- `L2Ping` (PSM 0, BR/EDR) and `LeConnect` (no PSM, no CID, LE public) bind to
-  `LOCAL_ADAPTER_ADDRESS` before connecting. Unbound, `l2cap_chan_connect`
-  takes `hci_get_route`'s pick: the first up controller whose address is not
-  the target, newest first (`hci_dev_list` is head-inserted), which against
+- `L2Ping` (PSM 0, BR/EDR) binds to `LOCAL_ADAPTER_ADDRESS`; `LeConnect` (no
+  PSM, no CID) and the GATT bearer (CID 4) bind to the controller's LE
+  identity, `Runner#le_identity`. Unbound, `l2cap_chan_connect` takes
+  `hci_get_route`'s pick: the first up controller whose address is not the
+  target, newest first (`hci_dev_list` is head-inserted), which against
   emulated controllers was a peer's. For LE, `hci_get_route` matches the bind
-  against the identity address, so an adapter whose identity is a static
-  random address would not match (the GATT bearer has the same assumption).
+  against `hci_copy_identity_address`, the static random address when it is
+  the identity (current settings bit `STATIC_ADDRESS`); a bind to the public
+  address then fails at once with EHOSTUNREACH, which nothing else raises and
+  is counted as an error, never as an unanswered device (measured: all 16
+  direct and 21 bearer connects on an MT7925 with `force_static_address`).
+  `LocalIdentity.resolve` takes the public address unless that bit is set,
+  then debugfs `hciN/identity`, then, only when ours is the only controller,
+  the source address the kernel gives an unbound probe connect (an LE link's
+  local address is the identity, `hci_conn_add`, copied into the socket by
+  `l2cap_chan_connect`). Anything else is the Runner's FATAL at startup or
+  after a restore: never connect unbound, which can leave from another
+  adapter. Read Local OOB Extended Data also reports the identity but needs
+  SSP, which LE-only static-address controllers lack.
 - A bound `LeConnect` socket that connects is never writable: the PSM-0 bind
   allocates a dynamic LE PSM (`l2cap_add_psm`), which puts the channel in LE
   flow control; `l2cap_chan_connect` zeroes the PSM but not the mode, so at
@@ -158,8 +170,9 @@ detail.
   controller can take the old index. The address alone is not enough when it
   is all-zero (controllers with no public address, such as LE-only dongles)
   or shared (clones): the controller must then also have our sysfs device
-  path (`ControllerKey`, read for ours at startup), and exactly one may
-  match; otherwise nothing is followed and the wait ends in the FATAL. The Runner follows once a cycle
+  path or, failing that, our debugfs identity (`ControllerKey`, read for ours
+  at startup), and exactly one may match; otherwise nothing is followed and
+  the wait ends in the FATAL. The Runner follows once a cycle
   (`Runner#track_controller`): `bt_device`, which `hcitool` and log lines read,
   and btmon, restarted on the new `-i`; `HciCommand` reads `Mgmt#index` at
   each reopen. A command's INVALID_INDEX can arrive before Index Removed

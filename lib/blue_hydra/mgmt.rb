@@ -111,6 +111,10 @@ module BlueHydra
     SETTING_POWERED = 0x00000001
     SETTING_BREDR   = 0x00000080
     SETTING_LE      = 0x00000200
+    # Set when the static random address is the controller's identity
+    # (get_current_settings: force_static_address, BR/EDR off, or no public
+    # address, and a static address configured).
+    SETTING_STATIC_ADDRESS = 0x00008000
 
     # Every settings bit the kernel defines (mgmt.h MGMT_SETTING_*, bits 0-25),
     # so a logged mask is decoded in full.
@@ -1147,26 +1151,28 @@ module BlueHydra
       end
     end
 
-    # Our controller's path, read at construction; nil without
+    # Our controller's path and identity, read at construction; nil without
     # an identify callable or when it fails.
     def read_key(index)
       @identify&.call(index)
     rescue => e
-      BlueHydra.logger.debug("mgmt: reading hci#{index}'s path failed: #{e.class}: #{e.message}")
+      BlueHydra.logger.debug("mgmt: reading hci#{index}'s path and identity failed: #{e.class}: #{e.message}")
       nil
     end
 
     def comparable?
-      !@own_key.nil? && !@own_key.path.nil?
+      !@own_key.nil? && !(@own_key.path.nil? && @own_key.identity.nil?)
     end
 
-    # Does the controller at +index+ have our sysfs path? The address alone
-    # does not tell controllers with no public address apart (all
-    # 00:00:00:00:00:00), nor clones that share one.
+    # Does the controller at +index+ have our sysfs path or our debugfs
+    # identity? The address alone does not tell controllers with no public
+    # address apart (all 00:00:00:00:00:00), nor clones that share one.
     def same_controller?(index)
       return false unless comparable?
       key = read_key(index)
-      !key.nil? && key.path == @own_key.path
+      return false unless key
+      return true if @own_key.path && key.path == @own_key.path
+      !@own_key.identity.nil? && key.identity == @own_key.identity
     end
 
     # Find the controller under another index by its address and move this
@@ -1214,7 +1220,7 @@ module BlueHydra
     # or the deadline ends the wait. Another controller can take the index
     # while ours is away (ours then comes back under another one), so an
     # answer with a different address is not ours, and neither is one with
-    # the all-zero address that its path says is another.
+    # the all-zero address that its path or identity says is another.
     def controller_present?
       response = send_and_wait(CMD_READ_CONTROLLER_INFO, "")
       status = status_of(response)

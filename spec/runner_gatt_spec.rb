@@ -716,7 +716,7 @@ describe "BlueHydra::Runner GATT integration" do
       expect(scanner).to be_a(BlueHydra::GattScanner)
       expect(BlueHydra::GattScanner).to have_received(:new)
         .with(hci_index: runner.mgmt_index, result_queue: runner.result_queue, cui_name_queue: nil,
-              link_up: kind_of(Proc)).once
+              link_up: kind_of(Proc), local_identity: kind_of(Proc)).once
       expect(scanner.instance_variable_get(:@hci_index)).to eq(runner.mgmt_index)
       expect(scanner.instance_variable_get(:@result_queue)).to equal(runner.result_queue)
       expect(scanner.instance_variable_get(:@cui_name_queue)).to be_nil
@@ -744,9 +744,14 @@ describe "BlueHydra::Runner GATT integration" do
       expect(link_up.call("AA:BB:CC:DD:EE:01")).to be_nil
       expect(replacement).to have_received(:link_up?).with("AA:BB:CC:DD:EE:01").once
 
-      expect(le_connect_calls).to eq([[[runner.mgmt_index],
-                                       { connect_timeout: BlueHydra::Runner::L2CAP_CONNECT_TIMEOUT,
-                                         gatt_scanner: scanner }]])
+      expect(le_connect_calls).to match([[[runner.mgmt_index],
+                                          { connect_timeout: BlueHydra::Runner::L2CAP_CONNECT_TIMEOUT,
+                                            gatt_scanner: scanner, local_identity: kind_of(Proc) }]])
+
+      # both bind to whatever identity the Runner resolved last
+      runner.instance_variable_set(:@le_identity, ["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM].freeze)
+      expect(scanner.instance_variable_get(:@local_identity).call).to eq(["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM])
+      expect(le_connect_calls[0][1][:local_identity].call).to eq(["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM])
       expect(runner.le_connect).to be(le_connect)
       expect(scanner.counters).to eq(zero)
     end
@@ -783,9 +788,9 @@ describe "BlueHydra::Runner GATT integration" do
 
       expect(BlueHydra::GattScanner).not_to have_received(:new)
       expect(runner.gatt_scanner).to be_nil
-      expect(le_connect_calls).to eq([[[runner.mgmt_index],
-                                       { connect_timeout: BlueHydra::Runner::L2CAP_CONNECT_TIMEOUT,
-                                         gatt_scanner: nil }]])
+      expect(le_connect_calls).to match([[[runner.mgmt_index],
+                                          { connect_timeout: BlueHydra::Runner::L2CAP_CONNECT_TIMEOUT,
+                                            gatt_scanner: nil, local_identity: kind_of(Proc) }]])
       expect(mgmt.on_device_connected).to be_nil
 
       # what CliUserInterface#render_cui reads for the GATT line
@@ -820,31 +825,96 @@ describe "BlueHydra::Runner GATT integration" do
   end
 
   #############################################################################
-  # Following a controller that came back under another index (TODO item 20)
+  # The LE identity LeConnect and the bearer bind to (TODO item 26), and
+  # following a controller that came back under another index (item 20)
   #############################################################################
-  describe "#track_controller" do
-    let(:mgmt) { instance_double(BlueHydra::Mgmt, index: 0) }
+  describe "#refresh_le_identity" do
+    let(:static) { BlueHydra::Mgmt::SETTING_STATIC_ADDRESS | BlueHydra::Mgmt::SETTING_POWERED }
+    let(:mgmt) do
+      instance_double(BlueHydra::Mgmt, controller_generation: 0, index: 0, controller_indexes: [0],
+                                       read_settings: [0, BlueHydra::Mgmt::SETTING_POWERED])
+    end
+    let(:no_debugfs) do
+      BlueHydra::LocalIdentity::Identity.new(address: nil, type: nil, source: :unknown,
+                                             detail: "/sys/kernel/debug/bluetooth/hci0/identity: No such file")
+    end
 
     before do
       runner.mgmt = mgmt
-      allow(runner).to receive(:restart_btmon_thread)
+      allow(BlueHydra).to receive(:send_event)
+      allow(BlueHydra::LocalIdentity).to receive(:from_debugfs).and_return(no_debugfs)
+      allow(BlueHydra::LocalIdentity).to receive(:probe).and_return(["C0:11:22:33:44:55", BlueHydra::Mgmt::LE_RANDOM])
     end
 
-    it "follows Mgmt to a new index: bt_device and btmon" do
-      allow(mgmt).to receive(:index).and_return(1)
+    it "binds to the public address when the static address is not the identity, and says so once" do
+      2.times { runner.refresh_le_identity }
 
-      runner.track_controller
-
-      expect(BlueHydra.config["bt_device"]).to eq("hci1")
-      expect(runner).to have_received(:restart_btmon_thread).once
-      expect(logs(:warn)).to include("hci0 came back as hci1, following it")
+      expect(runner.le_identity).to eq([BlueHydra::LOCAL_ADAPTER_ADDRESS, BlueHydra::Mgmt::LE_PUBLIC])
+      expect(BlueHydra::LocalIdentity).not_to have_received(:probe)
+      expect(logs(:info).grep(/LE connects bind/)).to eq(["LE connects bind to hci0's public identity (from public)"])
     end
 
-    it "does nothing while the index stands" do
-      runner.track_controller
+    # Measured on an MT7925 with force_static_address, in a container with no
+    # debugfs: the probe is what finds the static identity there.
+    it "probes for a static identity debugfs cannot give when the controller is the only one" do
+      allow(mgmt).to receive(:read_settings).and_return([0, static])
 
-      expect(BlueHydra.config["bt_device"]).to eq("hci0")
-      expect(runner).not_to have_received(:restart_btmon_thread)
+      runner.refresh_le_identity
+
+      expect(runner.le_identity).to eq(["C0:11:22:33:44:55", BlueHydra::Mgmt::LE_RANDOM])
+      expect(logs(:info)).to include("LE connects bind to hci0's static random identity (from probe)")
+    end
+
+    it "is fatal, before anything connects, for a static identity it cannot find with other controllers present" do
+      allow(mgmt).to receive(:read_settings).and_return([0, static])
+      allow(mgmt).to receive(:controller_indexes).and_return([0, 1])
+
+      expect { runner.refresh_le_identity }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+
+      expect(BlueHydra::LocalIdentity).not_to have_received(:probe)
+      expect(runner.le_identity).to be_nil
+      expect(logs(:fatal).first).to include("hci0 uses a static random identity address")
+        .and include("other controllers present (hci0 hci1)").and include("Mount debugfs")
+      expect(BlueHydra).to have_received(:send_event)
+        .with('blue_hydra', hash_including(key: 'blue_hydra_le_identity_error', severity: 'FATAL'))
+    end
+
+    it "is fatal when the only controller's probe finds nothing" do
+      allow(mgmt).to receive(:read_settings).and_return([0, static])
+      allow(BlueHydra::LocalIdentity).to receive(:probe).and_return(nil)
+
+      expect { runner.refresh_le_identity }.to raise_error(SystemExit)
+      expect(logs(:fatal).first).to include("the probe connect found no controller")
+    end
+
+    describe "#track_controller" do
+      before { allow(runner).to receive(:restart_btmon_thread) }
+
+      it "follows Mgmt to a new index: bt_device, btmon, and the identity after the restore" do
+        runner.refresh_le_identity
+        allow(mgmt).to receive(:index).and_return(1)
+        allow(mgmt).to receive(:controller_generation).and_return(1)
+        allow(mgmt).to receive(:controller_indexes).and_return([1])
+        allow(runner).to receive(:refresh_le_identity).and_call_original
+
+        runner.track_controller
+
+        expect(BlueHydra.config["bt_device"]).to eq("hci1")
+        expect(runner).to have_received(:restart_btmon_thread).once
+        expect(runner).to have_received(:refresh_le_identity).once
+        expect(logs(:warn)).to include("hci0 came back as hci1, following it")
+      end
+
+      it "does nothing while the index and generation stand" do
+        runner.refresh_le_identity
+        allow(runner).to receive(:refresh_le_identity)
+
+        runner.track_controller
+
+        expect(BlueHydra.config["bt_device"]).to eq("hci0")
+        expect(runner).not_to have_received(:restart_btmon_thread)
+        expect(runner).not_to have_received(:refresh_le_identity)
+      end
     end
   end
 

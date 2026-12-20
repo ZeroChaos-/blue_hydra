@@ -628,7 +628,8 @@ module BlueHydra
     end
 
     # Once a cycle, on the discovery thread: follow a controller Mgmt found
-    # under another index. bt_device is what hcitool and the log lines use, and btmon was started
+    # under another index, and re-resolve the LE identity after a restore.
+    # bt_device is what hcitool and the log lines use, and btmon was started
     # with -i, so it is restarted on the new index.
     def track_controller
       index = mgmt.index
@@ -638,6 +639,7 @@ module BlueHydra
         BlueHydra.logger.warn("#{old} came back as hci#{index}, following it")
         restart_btmon_thread
       end
+      refresh_le_identity if mgmt.controller_generation != @le_identity_generation
     end
 
     def restart_btmon_thread
@@ -648,6 +650,58 @@ module BlueHydra
         self.btmon_thread.join(5)
       end
       start_btmon_thread
+    end
+
+    # The address and type LeConnect and the GATT bearer bind to; see
+    # LocalIdentity. Read by walk threads, so it is replaced whole.
+    def le_identity
+      @le_identity
+    end
+
+    # Resolve the LE identity at startup and after every restore (a controller
+    # that comes back is a new kernel device, and a static address or
+    # force_static_address set on the old one may be gone). An identity that
+    # cannot be determined is fatal: connecting unbound could leave from
+    # another adapter.
+    def refresh_le_identity
+      @le_identity_generation = mgmt.controller_generation
+      _supported, current = mgmt.read_settings
+      indexes = mgmt.controller_indexes
+      alone = indexes == [mgmt.index]
+      identity = BlueHydra::LocalIdentity.resolve(
+        public_address: BlueHydra::LOCAL_ADAPTER_ADDRESS, current_settings: current, index: mgmt.index,
+        probe: alone ? -> { BlueHydra::LocalIdentity.probe } : nil
+      )
+      unless identity.address
+        others = alone ? "" : "; other controllers present (#{(indexes || []).map { |i| "hci#{i}" }.join(' ')})"
+        le_identity_fatal("#{identity.detail}#{others}")
+      end
+      @le_identity = identity.to_pair.freeze
+      summary = [identity.source, identity.type]
+      return if summary == @le_identity_summary
+      @le_identity_summary = summary
+      device = BlueHydra.config["bt_device"]
+      kind = identity.type == BlueHydra::Mgmt::LE_RANDOM ? "static random" : "public"
+      BlueHydra.logger.info("LE connects bind to #{device}'s #{kind} identity (from #{identity.source})")
+    end
+
+    def le_identity_fatal(detail)
+      device = BlueHydra.config["bt_device"]
+      message = "#{device} uses a static random identity address that blue_hydra cannot determine " \
+                "(#{detail}). Mount debugfs (/sys/kernel/debug, readable as root) or run with only " \
+                "this adapter attached; connecting without it could leave from another adapter"
+      unless BlueHydra.daemon_mode
+        self.cui_thread.kill if self.cui_thread
+        puts message
+      end
+      BlueHydra.logger.fatal(message)
+      BlueHydra.send_event('blue_hydra',
+        {key: 'blue_hydra_le_identity_error',
+        title: 'Blue Hydra Cannot Determine The Adapter LE Identity',
+        message: message,
+        severity: 'FATAL'
+        })
+      exit 1
     end
 
     # Run a connect-based classic scan (the block returns the command's stderr,
@@ -1473,7 +1527,8 @@ module BlueHydra
               hci_index:      mgmt_index,
               result_queue:   self.result_queue,
               cui_name_queue: (BlueHydra.daemon_mode && !BlueHydra.file_api) ? nil : self.cui_name_queue,
-              link_up:        ->(address) { self.mgmt.link_up?(address) }
+              link_up:        ->(address) { self.mgmt.link_up?(address) },
+              local_identity: -> { le_identity }
             )
           end
 
@@ -1490,7 +1545,8 @@ module BlueHydra
           # gatt_scan is off).
           self.le_connect = BlueHydra::LeConnect.new(
             mgmt_index, connect_timeout: L2CAP_CONNECT_TIMEOUT,
-            gatt_scanner: self.gatt_scanner
+            gatt_scanner: self.gatt_scanner,
+            local_identity: -> { le_identity }
           )
 
           # Turn on every transport the controller supports but has switched off,
@@ -1507,6 +1563,7 @@ module BlueHydra
           # don't create bonds or trigger PIN/passkey prompts (the mgmt reader
           # also auto-rejects any pairing-request events). Best effort.
           mgmt.configure_no_pairing
+          refresh_le_identity
 
           clear_stale_auto_connect
 

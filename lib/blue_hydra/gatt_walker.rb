@@ -622,11 +622,23 @@ module BlueHydra
       ENOSYS_HINT = ", kernel: unmapped HCI status (bt_to_errno fallback), " \
                     "typically 0x3E Connection Failed to be Established"
 
+      # Appended when the errno is EHOSTUNREACH: l2cap_chan_connect
+      # (net/bluetooth/l2cap_core.c) raises it only when hci_get_route finds no
+      # up controller for the bound address and type, never for a Link that
+      # fails. Measured on an MT7925 with force_static_address: 21 bearer
+      # connects bound to the public address failed with it.
+      NO_ROUTE_HINT = ", kernel: no local controller matched the bind (identity address?)"
+
       # One debug line per bearer failure, naming the device address and the
       # errno (Requirement 5.5). The outcome is decided before this is called
       # and the hint changes nothing about it.
       def self.log_failure(address, step, outcome, error)
-        hint = error.errno == Errno::ENOSYS::Errno ? ENOSYS_HINT : ""
+        hint =
+          case error.errno
+          when Errno::ENOSYS::Errno then ENOSYS_HINT
+          when Errno::EHOSTUNREACH::Errno then NO_ROUTE_HINT
+          else ""
+          end
         BlueHydra.logger.debug(
           "gatt: #{address} bearer #{step} #{outcome}: #{error.class} (errno #{error.errno})#{hint}"
         )
@@ -658,10 +670,11 @@ module BlueHydra
       #   connect).
       #
       # The address and type must be the controller's identity address
-      # exactly. connect finds the controller through hci_get_route
-      # (net/bluetooth/hci_conn.c), which matches the bound address and type
-      # against hci_copy_identity_address, and a mismatch fails the connect with
-      # EHOSTUNREACH, which reads as disconnected.
+      # exactly (BlueHydra::LocalIdentity), or BDADDR_ANY, which makes
+      # hci_get_route take the first up controller. connect finds the controller
+      # through hci_get_route (net/bluetooth/hci_conn.c), which matches the
+      # bound address and type against hci_copy_identity_address, and a
+      # mismatch fails the connect with EHOSTUNREACH, which is outcome error.
       def bind
         @socket.bind(sockaddr(@local_address, @local_type))
       end
@@ -816,9 +829,10 @@ module BlueHydra
       # (net/bluetooth/lib.c) maps 0x08 -> ETIMEDOUT, 0x13..0x15 -> ECONNRESET,
       # 0x16 -> ECONNABORTED, 0x04 and 0x3C -> EHOSTDOWN, and anything it has no
       # case for (0x3E among them) -> ENOSYS, all in
-      # LeConnect::UNREACHABLE_ERRORS, which also has hci_get_route's
-      # EHOSTUNREACH: no up controller with the bound identity address.
-      # ENOTCONN is bt_to_errno's 0x02 Unknown Connection Identifier.
+      # LeConnect::UNREACHABLE_ERRORS. EHOSTUNREACH is not one of them: it is
+      # hci_get_route finding no up controller with the bound identity address,
+      # a local failure, so it goes to error. ENOTCONN is bt_to_errno's 0x02
+      # Unknown Connection Identifier.
       #
       # bt_to_errno maps 0x09 Connection Limit Exceeded (and 0x0A) to EMLINK.
       # That needs a new connection, which this connect never makes, so here
@@ -855,8 +869,8 @@ module BlueHydra
     # == Parameters
     #   address, address_type  the handed-off device and its mgmt LE address type
     #   hci_index              controller index (the N in hciN)
-    #   local_address          the controller's identity address, bound as the
-    #                          bearer's source
+    #   local_address, local_type  the controller's identity address and its
+    #                          LE address type, bound as the bearer's source
     #   plan                   a Plan
     #   deadline               clock reading at which Walk_Bound expires (the
     #                          Gatt_Scanner's attempted time + gatt_walk_timeout)
@@ -864,11 +878,13 @@ module BlueHydra
     #                          just the Identity_Set
     #   link_up, stopping, on_peer_request, clock  see the class comment
     def initialize(address:, address_type:, hci_index:, local_address:, plan:, deadline:,
-                   read_all:, link_up:, stopping:, on_peer_request:, clock: MONOTONIC)
+                   read_all:, link_up:, stopping:, on_peer_request:, clock: MONOTONIC,
+                   local_type: BlueHydra::Mgmt::LE_PUBLIC)
       @address         = address
       @address_type    = address_type
       @hci_index       = hci_index
       @local_address   = local_address
+      @local_type      = local_type
       @plan            = plan
       @deadline        = deadline
       @read_all        = read_all
@@ -975,7 +991,7 @@ module BlueHydra
           Bearer.log_failure(@address, "open", :error, e)
           return :error
         end
-      att_bearer = Bearer.new(socket, local_address: @local_address)
+      att_bearer = Bearer.new(socket, local_address: @local_address, local_type: @local_type)
       return :disconnected unless install_bearer(att_bearer)
 
       # Requirement 5.10. A connect with no Link up does not fail: it creates

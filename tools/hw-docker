@@ -2,26 +2,27 @@
 # Run a hardware test from tools/hw/ against this host's Bluetooth adapter,
 # from a container instead of as root on the host.
 #
-#   tools/hw-docker bind-check [SECONDS]       TODO item 26 (default 150 s a run)
+#   tools/hw-docker bind-check [SECONDS]          TODO item 26 (default 150 s a run)
 #   tools/hw-docker presence-check [SCENARIO...]  TODO item 20 (default a b c m d)
 #
 # Stop bluetoothd on the host first. Output goes to hw-out/<test>-<time>/
 # (ignored by git): summary.txt with addresses replaced, plus btmon captures,
-# logs and databases that keep them. Environment: BH_HW_HCI (default: the only hciN),
-# BH_HW_IMAGE (default blue-hydra-vhci-ubuntu-26.04, built by
+# logs and databases that keep them. Environment: BH_HW_HCI (default: the
+# only hciN), BH_HW_IMAGE (default blue-hydra-vhci-ubuntu-26.04, built by
 # tools/ci-docker --vhci).
 #
-# The container gets host networking (Bluetooth sockets exist only in the
+# Each container gets host networking (Bluetooth sockets exist only in the
 # initial network namespace) and NET_ADMIN and NET_RAW (mgmt and raw HCI),
-# never --privileged or /dev. bind-check also gets debugfs, read-write, for
-# hciN/identity and force_static_address; presence-check gets the adapter's own
-# USB device directory and the btusb driver directory, read-write, for
+# never --privileged or a /dev mount. bind-check's setup steps also get
+# debugfs, read-write, for hciN/identity and force_static_address, and its last
+# blue_hydra run gets none; presence-check gets the adapter's own USB device
+# directory and the btusb driver directory, read-write, for
 # tools/controller-drop, and /dev/vhci alone when it exists. Nothing else in
 # /sys is writable.
 set -eu
 
 usage() {
-	sed -n '2,20s/^# \{0,1\}//p' "$0" >&2
+	sed -n '2,23s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 }
 
@@ -30,13 +31,20 @@ test=$1
 shift
 tree=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$tree/tools/hw/$test.rb" ] || usage
-hci=${BH_HW_HCI:-}
-if [ -z "$hci" ]; then
+# The index can move between steps (a firmware reset re-registers the
+# controller), so it is looked up again for each container.
+current_hci() {
+	if [ -n "${BH_HW_HCI:-}" ]; then
+		echo "$BH_HW_HCI"
+		return
+	fi
 	# shellcheck disable=SC2012 # hciN names only
-	hci=$(ls /sys/class/bluetooth | grep -E '^hci[0-9]+$' || true)
-	[ "$(echo "$hci" | wc -w)" -eq 1 ] ||
-		{ echo "hw-docker: set BH_HW_HCI to one of: $(echo $hci)" >&2; exit 1; }
-fi
+	found=$(ls /sys/class/bluetooth | grep -E '^hci[0-9]+$' || true)
+	[ "$(echo "$found" | wc -w)" -eq 1 ] ||
+		{ echo "hw-docker: set BH_HW_HCI to one of: $(echo $found)" >&2; exit 1; }
+	echo "$found"
+}
+hci=$(current_hci)
 image=${BH_HW_IMAGE:-blue-hydra-vhci-ubuntu-26.04}
 
 if pgrep -x bluetoothd >/dev/null; then
@@ -49,11 +57,39 @@ docker image inspect "$image" >/dev/null 2>&1 ||
 
 out="$tree/hw-out/$test-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
+echo "hw-docker: output in $out"
 
-extra=
+debugfs="--mount type=bind,src=/sys/kernel/debug,dst=/sys/kernel/debug"
+
+# run_step "EXTRA OPTIONS" ARGS...: one container running tools/hw/$test.rb
+run_step() {
+	step_extra=$1
+	shift
+	# shellcheck disable=SC2086 # $step_extra is a list of options
+	docker run --rm --init --network host --cap-add NET_ADMIN --cap-add NET_RAW \
+		--mount "type=bind,src=$tree,dst=/src,readonly" \
+		--mount "type=bind,src=$out,dst=/out" \
+		$step_extra \
+		-e BH_HW_HCI="$(current_hci)" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+		-e LANG=C.UTF-8 -e LC_ALL=C.UTF-8 \
+		-w /app --entrypoint bundle "$image" \
+		exec ruby "/src/tools/hw/$test.rb" /out "$@"
+}
+
 case $test in
 bind-check)
-	extra="--mount type=bind,src=/sys/kernel/debug,dst=/sys/kernel/debug"
+	seconds=${1:-150}
+	echo "hw-docker: PHONE: keep its screen on until this says it may turn off"
+	run_step "$debugfs" all "$seconds"
+	# The same static identity, with blue_hydra in a container without
+	# debugfs: it has to find the identity by itself.
+	trap 'run_step "$debugfs" static-off' EXIT
+	trap 'exit 130' INT TERM HUP
+	run_step "$debugfs" static-on
+	run_step "" run static-nodebugfs "$seconds"
+	trap - EXIT
+	run_step "$debugfs" static-off
+	echo "hw-docker: PHONE: its screen may turn off"
 	;;
 presence-check)
 	usbdev=$(dirname "$(readlink -f "/sys/class/bluetooth/$hci/device")")
@@ -62,16 +98,6 @@ presence-check)
 	extra="--mount type=bind,src=$usbdev,dst=$usbdev --mount type=bind,src=$driver,dst=$driver"
 	# scenario m: a dummy vhci controller takes the index while ours is away
 	[ -c /dev/vhci ] && extra="$extra --device /dev/vhci"
+	run_step "$extra" "$@"
 	;;
 esac
-
-echo "hw-docker: output in $out"
-# shellcheck disable=SC2086 # $extra is a list of options
-exec docker run --rm --init --network host --cap-add NET_ADMIN --cap-add NET_RAW \
-	--mount "type=bind,src=$tree,dst=/src,readonly" \
-	--mount "type=bind,src=$out,dst=/out" \
-	$extra \
-	-e BH_HW_HCI="$hci" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-	-e LANG=C.UTF-8 -e LC_ALL=C.UTF-8 \
-	-w /app --entrypoint bundle "$image" \
-	exec ruby "/src/tools/hw/$test.rb" /out "$@"
