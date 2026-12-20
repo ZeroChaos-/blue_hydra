@@ -298,7 +298,9 @@ not run it that way on a machine with a real adapter you care about.
 LE connects and GATT walks are bound to the adapter's LE identity address so
 they always leave from `bt_device`. When the identity is a static random
 address (an adapter with no public address, such as many LE-only dongles, or
-`force_static_address` set) blue_hydra reads it from debugfs
+`force_static_address` set) blue_hydra uses the static address it set itself
+when the adapter had none (it logs `set static random address`; without
+bluetoothd such an adapter cannot power on otherwise), or reads it from debugfs
 (`/sys/kernel/debug/bluetooth/hciN/identity`), or, when this is the only
 adapter, asks the kernel through a probe connect. With neither (debugfs not
 mounted or not readable, and other adapters present) it stops at startup

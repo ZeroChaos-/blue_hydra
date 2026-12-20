@@ -1,6 +1,7 @@
 require 'socket'
 require 'timeout'
 require 'thread'
+require 'securerandom'
 
 module BlueHydra
   # Minimal client for the Linux Bluetooth Management (mgmt) API - the same
@@ -46,6 +47,7 @@ module BlueHydra
     CMD_SET_BONDABLE         = 0x0009
     CMD_SET_LE               = 0x000D
     CMD_SET_BREDR            = 0x002A
+    CMD_SET_STATIC_ADDRESS   = 0x002B
     CMD_SET_IO_CAPABILITY    = 0x0018
     CMD_PIN_CODE_NEG_REPLY   = 0x0017
     CMD_USER_CONFIRM_NEG_REPLY = 0x001D
@@ -156,6 +158,7 @@ module BlueHydra
 
     # a subset of mgmt status codes (see mgmt.h).
     STATUS_SUCCESS       = 0x00
+    STATUS_FAILED        = 0x03
     STATUS_BUSY          = 0x0a
     STATUS_REJECTED      = 0x0b
     STATUS_NOT_POWERED   = 0x0f
@@ -412,6 +415,8 @@ module BlueHydra
       # ControllerAbsentError of a wait that timed out; see on_controller_gone.
       @on_controller_gone    = nil
       @on_controller_restored = nil
+      @static_address            = nil
+      @static_address_generation = nil
     end
 
     attr_reader :rearm_count, :rearm_skipped_count, :rearm_watchdog_count,
@@ -692,9 +697,33 @@ module BlueHydra
     # `disconnected` outcome; a stale one would let a Walk connect with no Link
     # up, which asks the kernel to create one (see link_up?).
     def set_powered(powered)
-      status_of(exec_command(CMD_SET_POWERED, [powered ? 0x01 : 0x00].pack("C")))
+      status = status_of(exec_command(CMD_SET_POWERED, [powered ? 0x01 : 0x00].pack("C")))
+      if powered && status == STATUS_FAILED && @address == NO_ADDRESS
+        status = power_on_with_static_address
+      end
+      status
     ensure
       @link_mutex.synchronize { @link_up.clear } unless powered
+    end
+
+    # The static random address this Mgmt set because the controller had no
+    # address (see power_on_with_static_address), or nil when it set none on
+    # the current kernel device: a controller that comes back is a new one,
+    # and bluetoothd may have given it its own address before the restore.
+    def assigned_static_address
+      @index_mutex.synchronize { @static_address if @static_address_generation == @controller_generation }
+    end
+
+    # A random static address: the two most significant bits set, and the
+    # other 46 bits neither all 0 nor all 1 (Core Vol 6 Part B 1.3.2.1).
+    def self.random_static_address
+      loop do
+        bytes = SecureRandom.random_bytes(6).bytes
+        bytes[0] |= 0xC0
+        rest = [bytes[0] & 0x3F, *bytes[1..]]
+        next if rest.all?(&:zero?) || (rest[0] == 0x3F && rest[1..].all? { |b| b == 0xFF })
+        return bytes.map { |b| format("%02X", b) }.join(":")
+      end
     end
 
     # Monotonic time (Process::CLOCK_MONOTONIC, the clock GattWalker measures
@@ -1262,6 +1291,33 @@ module BlueHydra
         @presence = :gone
         @index_cv.broadcast
       end
+    end
+
+    # hci_dev_open_sync refuses to power on a controller with neither a public
+    # nor a static address (EADDRNOTAVAIL, which mgmt reports as FAILED). That
+    # is every LE-only controller without a public address (Zephyr HCI
+    # firmware) until something sets a static one: bluetoothd does, and a
+    # controller that comes back has lost it. Set Static Address needs the
+    # controller off, as a failed power-on leaves it. One address per process,
+    # so the identity stays the same across restores. During a restore the
+    # address belongs to the generation the restore is about to start.
+    def power_on_with_static_address
+      generation = @index_mutex.synchronize do
+        @static_address ||= self.class.random_static_address
+        @presence == :absent ? @controller_generation + 1 : @controller_generation
+      end
+      set = status_of(exec_command(CMD_SET_STATIC_ADDRESS, self.class.pack_address(@static_address)))
+      unless set == STATUS_SUCCESS
+        BlueHydra.logger.warn(
+          "mgmt: #{device} has no address and setting a static one failed (status #{self.class.status_label(set)})"
+        )
+        return STATUS_FAILED
+      end
+      @index_mutex.synchronize { @static_address_generation = generation }
+      BlueHydra.logger.info(
+        "mgmt: #{device} has no public or static address; set static random address #{@static_address}"
+      )
+      status_of(exec_command(CMD_SET_POWERED, [0x01].pack("C")))
     end
 
     def controller_restored(index)

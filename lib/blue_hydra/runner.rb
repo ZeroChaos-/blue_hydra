@@ -689,7 +689,7 @@ module BlueHydra
       alone = indexes == [mgmt.index]
       identity = BlueHydra::LocalIdentity.resolve(
         public_address: BlueHydra::LOCAL_ADAPTER_ADDRESS, current_settings: current, index: mgmt.index,
-        probe: alone ? -> { BlueHydra::LocalIdentity.probe } : nil
+        probe: alone ? -> { BlueHydra::LocalIdentity.probe } : nil, assigned: mgmt.assigned_static_address
       )
       unless identity.address
         others = alone ? "" : "; other controllers present (#{(indexes || []).map { |i| "hci#{i}" }.join(' ')})"
@@ -702,6 +702,21 @@ module BlueHydra
       device = BlueHydra.config["bt_device"]
       kind = identity.type == BlueHydra::Mgmt::LE_RANDOM ? "static random" : "public"
       BlueHydra.logger.info("LE connects bind to #{device}'s #{kind} identity (from #{identity.source})")
+    end
+
+    # The identity is resolved before the first cycle's hci_reset powers the
+    # controller, but a controller with no address has none until Mgmt's
+    # power-on sets a static one, and the probe needs it up. Best effort: a
+    # failure is logged and the identity check reports what it then finds.
+    def power_on_for_identity
+      _supported, current = mgmt.read_settings
+      return if current && (current & BlueHydra::Mgmt::SETTING_POWERED) != 0
+      status = mgmt.set_powered(true)
+      return if status == BlueHydra::Mgmt::STATUS_SUCCESS
+      BlueHydra.logger.warn("mgmt: powering on #{BlueHydra.config["bt_device"]} failed " \
+                            "(status #{BlueHydra::Mgmt.status_label(status)})")
+    rescue => e
+      BlueHydra.logger.warn("mgmt: powering on #{BlueHydra.config["bt_device"]} failed: #{e.message}")
     end
 
     def le_identity_fatal(detail)
@@ -1583,6 +1598,7 @@ module BlueHydra
           # don't create bonds or trigger PIN/passkey prompts (the mgmt reader
           # also auto-rejects any pairing-request events). Best effort.
           mgmt.configure_no_pairing
+          power_on_for_identity
           refresh_le_identity
 
           clear_stale_auto_connect

@@ -823,6 +823,21 @@ describe "BlueHydra::Runner GATT integration" do
         .with(0, wait_for_controller: true, address: BlueHydra::LOCAL_ADAPTER_ADDRESS, identify: kind_of(Proc))
     end
 
+    # A controller with no address has no identity until a power-on sets its
+    # static address, and the first cycle's hci_reset comes later.
+    it "powers the controller on before resolving the LE identity at startup" do
+      order = []
+      allow(mgmt).to receive(:ensure_transports_enabled)
+      allow(mgmt).to receive(:configure_no_pairing)
+      allow(runner).to receive(:power_on_for_identity) { order << :power }
+      allow(runner).to receive(:refresh_le_identity) { order << :identity; raise "harness: stop here" }
+
+      runner.start_discovery_thread
+      runner.discovery_thread.join(5)
+
+      expect(order).to eq([:power, :identity])
+    end
+
     it "has the Mgmt follow a restored controller through follow_controller" do
       allow(runner).to receive(:follow_controller)
       run_discovery_thread
@@ -841,7 +856,8 @@ describe "BlueHydra::Runner GATT integration" do
     let(:static) { BlueHydra::Mgmt::SETTING_STATIC_ADDRESS | BlueHydra::Mgmt::SETTING_POWERED }
     let(:mgmt) do
       instance_double(BlueHydra::Mgmt, controller_generation: 0, index: 0, controller_indexes: [0],
-                                       read_settings: [0, BlueHydra::Mgmt::SETTING_POWERED])
+                                       read_settings: [0, BlueHydra::Mgmt::SETTING_POWERED],
+                                       assigned_static_address: nil)
     end
     let(:no_debugfs) do
       BlueHydra::LocalIdentity::Identity.new(address: nil, type: nil, source: :unknown,
@@ -886,6 +902,45 @@ describe "BlueHydra::Runner GATT integration" do
         .and include("other controllers present (hci0 hci1)").and include("Mount debugfs")
       expect(BlueHydra).to have_received(:send_event)
         .with('blue_hydra', hash_including(key: 'blue_hydra_le_identity_error', severity: 'FATAL'))
+    end
+
+    it "binds to the static address Mgmt set on a controller with no address, with other controllers present" do
+      stub_const("BlueHydra::LOCAL_ADAPTER_ADDRESS", "00:00:00:00:00:00")
+      allow(mgmt).to receive(:read_settings).and_return([0, static])
+      allow(mgmt).to receive(:controller_indexes).and_return([0, 1])
+      allow(mgmt).to receive(:assigned_static_address).and_return("C0:FF:EE:00:00:01")
+
+      runner.refresh_le_identity
+
+      expect(runner.le_identity).to eq(["C0:FF:EE:00:00:01", BlueHydra::Mgmt::LE_RANDOM])
+      expect(logs(:info)).to include("LE connects bind to hci0's static random identity (from assigned)")
+    end
+
+    describe "#power_on_for_identity" do
+      it "powers on a controller that is off" do
+        allow(mgmt).to receive(:read_settings).and_return([0, 0])
+        allow(mgmt).to receive(:set_powered).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
+
+        runner.power_on_for_identity
+
+        expect(mgmt).to have_received(:set_powered).with(true)
+      end
+
+      it "leaves a powered controller alone" do
+        allow(mgmt).to receive(:set_powered)
+
+        runner.power_on_for_identity
+
+        expect(mgmt).not_to have_received(:set_powered)
+      end
+
+      it "logs a failed power-on and carries on" do
+        allow(mgmt).to receive(:read_settings).and_return([0, 0])
+        allow(mgmt).to receive(:set_powered).and_return(BlueHydra::Mgmt::STATUS_FAILED)
+
+        expect { runner.power_on_for_identity }.not_to raise_error
+        expect(logs(:warn)).to include("mgmt: powering on hci0 failed (status 0x03 (FAILED))")
+      end
     end
 
     it "is fatal when the only controller's probe finds nothing" do

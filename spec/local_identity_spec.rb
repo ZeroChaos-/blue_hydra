@@ -127,6 +127,35 @@ describe BlueHydra::LocalIdentity do
       expect(identity.detail).to include("hci0/identity").and include("the probe connect found no controller")
     end
 
+    it "takes the static address Mgmt assigned when there is no public address, before debugfs or the probe" do
+      probe = -> { raise "probe called" }
+      write_identity(0, "C0:AA:BB:CC:DD:EE (type 1) 00 00:00:00:00:00:00\n")
+
+      identity = resolve(public_address: "00:00:00:00:00:00", current_settings: static, probe: probe,
+                         assigned: "C0:FF:EE:00:00:01")
+
+      expect(identity.to_pair).to eq(["C0:FF:EE:00:00:01", BlueHydra::Mgmt::LE_RANDOM])
+      expect(identity.source).to eq(:assigned)
+    end
+
+    it "ignores an assigned address when the controller has a public address" do
+      expect(resolve(current_settings: 0, assigned: "C0:FF:EE:00:00:01").source).to eq(:public)
+    end
+
+    # A controller with no public address and no static address yet: its
+    # identity file reads all zeros, which is no address to bind to.
+    it "does not take an all-zero debugfs identity, and goes on to the probe" do
+      write_identity(0, "00:00:00:00:00:00 (type 1) 00 00:00:00:00:00:00\n")
+
+      identity = resolve(public_address: "00:00:00:00:00:00", current_settings: static,
+                         probe: -> { ["C0:11:22:33:44:55", BlueHydra::Mgmt::LE_RANDOM] })
+      expect(identity.source).to eq(:probe)
+
+      identity = resolve(public_address: "00:00:00:00:00:00", current_settings: static)
+      expect(identity.to_pair).to be_nil
+      expect(identity.detail).to include("no identity address")
+    end
+
     it "asks the probe only when neither the public address nor debugfs answers" do
       probe = -> { raise "probe called" }
       write_identity(0, "C0:AA:BB:CC:DD:EE (type 1) 00 00:00:00:00:00:00\n")

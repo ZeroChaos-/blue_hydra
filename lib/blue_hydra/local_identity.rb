@@ -23,10 +23,11 @@ module BlueHydra
     AF_BLUETOOTH  = 31
     BTPROTO_L2CAP = 0
 
-    # source is :public (the adapter's public address), :debugfs (the identity
-    # the kernel reports there), :probe (the source the kernel gave a probe
-    # connect) or :unknown (none of those: the caller cannot bind correctly).
-    # detail says why for :unknown and is nil otherwise.
+    # source is :public (the adapter's public address), :assigned (a static
+    # address Mgmt set), :debugfs (the identity the kernel reports there),
+    # :probe (the source the kernel gave a probe connect) or :unknown (none of
+    # those: the caller cannot bind correctly). detail says why for :unknown
+    # and is nil otherwise.
     Identity = Data.define(:address, :type, :source, :detail) do
       # [address, mgmt address type], or nil when unknown; the contract of the
       # local_identity callables LeConnect and GattScanner take.
@@ -42,12 +43,19 @@ module BlueHydra
     # static identity comes from debugfs hci<index>/identity when it is
     # mounted, else from +probe+, a callable returning [address, type] or nil.
     # The caller passes a probe only when it can trust it (see .probe).
-    def self.resolve(public_address:, current_settings:, index:, probe: nil,
+    #
+    # +assigned+ is the static address Mgmt set itself on a controller with no
+    # public address (Mgmt#assigned_static_address); with bdaddr zero the
+    # kernel's identity is always the static address, so no lookup is needed.
+    def self.resolve(public_address:, current_settings:, index:, probe: nil, assigned: nil,
                      debugfs_root: "/sys/kernel/debug/bluetooth")
       static = current_settings && (current_settings & BlueHydra::Mgmt::SETTING_STATIC_ADDRESS) != 0
       has_public = public_address && public_address != NO_ADDRESS
       if !static && has_public
         return Identity.new(address: public_address, type: BlueHydra::Mgmt::LE_PUBLIC, source: :public, detail: nil)
+      end
+      if !has_public && assigned
+        return Identity.new(address: assigned, type: BlueHydra::Mgmt::LE_RANDOM, source: :assigned, detail: nil)
       end
 
       identity = from_debugfs(File.join(debugfs_root, "hci#{index}", "identity"))
@@ -66,6 +74,7 @@ module BlueHydra
 
       type = address_type(match[2].to_i)
       return unknown("#{path}: unknown address type #{match[2]}") unless type
+      return unknown("#{path}: no identity address (#{NO_ADDRESS})") if match[1] == NO_ADDRESS
 
       Identity.new(address: match[1].upcase, type: type, source: :debugfs, detail: nil)
     rescue SystemCallError, IOError => e

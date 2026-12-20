@@ -869,11 +869,14 @@ Open items
 26. Check the identity bind on an LE-only static-address dongle
 --------------------------------------------------------------------------------
 - Steps 1 and 2 (public and forced static identity on the laptop's MT7925)
-  are done; see Completed. Still to run: an LE-only controller with only a
-  static address (Zephyr HCI firmware, e.g. an nRF52840 dongle), through
-  tools/hw-docker bind-check's no-debugfs step or a plain run: the log should
-  say "LE connects bind to hciN's static random identity (from probe)" and
-  Direct LE should connect.
+  are done; see Completed. Still to run: an LE-only controller with no
+  public address (Zephyr HCI firmware, e.g. an nRF52840 dongle). Without
+  bluetoothd the kernel refuses to power it on until a static address is
+  set (hci_dev_open_sync, EADDRNOTAVAIL), so Mgmt now sets one itself: the
+  log should say "set static random address" and "LE connects bind to hciN's
+  static random identity (from assigned)", and Direct LE should connect.
+  With bluetoothd's own static address instead, the identity comes from
+  debugfs or the probe.
 - Not exercised on hardware: the FATAL for a static identity with no debugfs
   and another controller present (unit specs cover it).
 - Read Local OOB Extended Data (mgmt 0x003B) reports the identity too, but

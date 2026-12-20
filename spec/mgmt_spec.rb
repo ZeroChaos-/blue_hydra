@@ -100,6 +100,95 @@ describe BlueHydra::Mgmt do
       expect(mgmt.set_powered(true)).to eq(BlueHydra::Mgmt::STATUS_SUCCESS)
     end
 
+    # hci_dev_open_sync (net/bluetooth/hci_sync.c) refuses to power on a
+    # controller with neither a public nor a static address: EADDRNOTAVAIL,
+    # which mgmt_errno_status reports as FAILED.
+    describe "set_powered on a controller with no address" do
+      let(:mgmt)    { BlueHydra::Mgmt.new(0, socket: ours, address: BlueHydra::Mgmt::NO_ADDRESS) }
+      let(:failed)  { { status: BlueHydra::Mgmt::STATUS_FAILED } }
+      let(:success) { { status: BlueHydra::Mgmt::STATUS_SUCCESS } }
+
+      before do
+        allow(BlueHydra.logger).to receive(:info)
+        allow(BlueHydra.logger).to receive(:warn)
+      end
+
+      def sent
+        @kernel_thread.join(2)
+        @received.map { |r| [r[:opcode], r[:params]] }
+      end
+
+      def static_from(params)
+        BlueHydra::Mgmt.parse_address(params)
+      end
+
+      it "sets a static random address and powers on again" do
+        serve(failed, success, success)
+
+        expect(mgmt.set_powered(true)).to eq(BlueHydra::Mgmt::STATUS_SUCCESS)
+
+        opcodes = sent.map(&:first)
+        expect(opcodes).to eq([BlueHydra::Mgmt::CMD_SET_POWERED, BlueHydra::Mgmt::CMD_SET_STATIC_ADDRESS,
+                               BlueHydra::Mgmt::CMD_SET_POWERED])
+        address = static_from(sent[1][1])
+        expect(address.split(":").first.to_i(16) & 0xC0).to eq(0xC0)
+        expect(mgmt.assigned_static_address).to eq(address)
+        expect(BlueHydra.logger).to have_received(:info)
+          .with("mgmt: hci0 has no public or static address; set static random address #{address}")
+      end
+
+      it "sets the same address again on the controller that comes back" do
+        serve(failed, success, success, failed, success, success)
+
+        2.times { mgmt.set_powered(true) }
+
+        statics = sent.select { |op, _| op == BlueHydra::Mgmt::CMD_SET_STATIC_ADDRESS }.map { |_, params| params }
+        expect(statics.size).to eq(2)
+        expect(statics.uniq.size).to eq(1)
+      end
+
+      it "sets nothing when the power-on succeeds" do
+        serve(success)
+
+        expect(mgmt.set_powered(true)).to eq(BlueHydra::Mgmt::STATUS_SUCCESS)
+        expect(sent.map(&:first)).to eq([BlueHydra::Mgmt::CMD_SET_POWERED])
+        expect(mgmt.assigned_static_address).to be_nil
+      end
+
+      it "sets nothing on a controller with an address, whose failed power-on is its own" do
+        addressed = BlueHydra::Mgmt.new(0, socket: ours, address: "AA:BB:CC:DD:EE:FF")
+        serve(failed)
+
+        expect(addressed.set_powered(true)).to eq(BlueHydra::Mgmt::STATUS_FAILED)
+        expect(sent.map(&:first)).to eq([BlueHydra::Mgmt::CMD_SET_POWERED])
+      ensure
+        addressed&.close
+      end
+
+      it "reports the failure, with no address assigned, when the kernel refuses the static address" do
+        serve(failed, { status: BlueHydra::Mgmt::STATUS_REJECTED })
+
+        expect(mgmt.set_powered(true)).to eq(BlueHydra::Mgmt::STATUS_FAILED)
+        expect(mgmt.assigned_static_address).to be_nil
+        expect(BlueHydra.logger).to have_received(:warn)
+          .with("mgmt: hci0 has no address and setting a static one failed (status 0x0b (REJECTED))")
+      end
+
+      it "assigns an address set during a restore to the generation the restore starts, and to no other" do
+        serve(failed, success, success)
+        mgmt.instance_variable_set(:@presence, :absent)
+
+        mgmt.set_powered(true)
+        expect(mgmt.assigned_static_address).to be_nil
+
+        mgmt.instance_variable_set(:@controller_generation, 1)
+        expect(mgmt.assigned_static_address).not_to be_nil
+
+        mgmt.instance_variable_set(:@controller_generation, 2)
+        expect(mgmt.assigned_static_address).to be_nil
+      end
+    end
+
     # Powering off drops every Link, so set_powered(false) empties the link-up
     # set link_up? answers from (see the link-up tracking block below for how
     # the reader thread fills it). It does so in an ensure: a stale entry would
@@ -1685,5 +1774,29 @@ describe BlueHydra::Mgmt, "events from another controller" do
 
       expect(mgmt).to have_received(:send_command).with(BlueHydra::Mgmt.const_get(cmd), conn)
     end
+  end
+end
+
+describe "BlueHydra::Mgmt.random_static_address" do
+  # Feature: controller-presence, Property 2: random static addresses are
+  # valid static addresses
+  #
+  # Every address has the two most significant bits set and its other 46
+  # bits neither all 0 nor all 1 (Core Vol 6 Part B 1.3.2.1), which is what
+  # the kernel's Set Static Address checks, and it round-trips through
+  # pack_address and parse_address. Each case is a fresh SecureRandom draw;
+  # a failing address is printed.
+  it "Property 2: always returns a valid static random address" do
+    property_of { range(0, 1) }.check(300) { |_|
+      address = BlueHydra::Mgmt.random_static_address
+      bytes = address.split(":").map { |b| b.to_i(16) }
+      rest = [bytes[0] & 0x3F, *bytes[1..]]
+
+      expect(address).to match(/\A\h\h(:\h\h){5}\z/), address
+      expect(bytes[0] & 0xC0).to eq(0xC0), address
+      expect(rest.all?(&:zero?)).to be(false), address
+      expect(rest == [0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).to be(false), address
+      expect(BlueHydra::Mgmt.parse_address(BlueHydra::Mgmt.pack_address(address))).to eq(address), address
+    }
   end
 end

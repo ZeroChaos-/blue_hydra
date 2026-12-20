@@ -92,13 +92,25 @@ detail.
   is counted as an error, never as an unanswered device (measured: all 16
   direct and 21 bearer connects on an MT7925 with `force_static_address`).
   `LocalIdentity.resolve` takes the public address unless that bit is set,
-  then debugfs `hciN/identity`, then, only when ours is the only controller,
+  then the static address `Mgmt` set itself (below), then debugfs
+  `hciN/identity` (all zeros counts as none), then, only when ours is the only controller,
   the source address the kernel gives an unbound probe connect (an LE link's
   local address is the identity, `hci_conn_add`, copied into the socket by
   `l2cap_chan_connect`). Anything else is the Runner's FATAL at startup or
   after a restore: never connect unbound, which can leave from another
   adapter. Read Local OOB Extended Data also reports the identity but needs
   SSP, which LE-only static-address controllers lack.
+- `Mgmt#power_on_with_static_address`: `hci_dev_open_sync` refuses to power
+  on a controller with neither a public nor a static address (EADDRNOTAVAIL,
+  reported by mgmt as FAILED). That is every LE-only controller without a
+  public address (Zephyr HCI firmware) until bluetoothd sets a static one,
+  and a controller that comes back has lost it. On that failure with a zero
+  address `set_powered` sets a random static address, one per process, and
+  powers on again; `Mgmt#assigned_static_address` is that address for the
+  kernel device it was set on only, since bluetoothd may set its own on a
+  returned device. The Runner powers on before resolving the identity at
+  startup (`Runner#power_on_for_identity`), because the first cycle's
+  `hci_reset` comes later.
 - A bound `LeConnect` socket that connects is never writable: the PSM-0 bind
   allocates a dynamic LE PSM (`l2cap_add_psm`), which puts the channel in LE
   flow control; `l2cap_chan_connect` zeroes the PSM but not the mode, so at
