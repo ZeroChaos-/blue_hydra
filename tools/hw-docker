@@ -4,6 +4,13 @@
 #
 #   tools/hw-docker bind-check [SECONDS]          TODO item 26 (default 150 s a run)
 #   tools/hw-docker presence-check [SCENARIO...]  TODO item 20 (default a b c m d)
+#   tools/hw-docker dongle-check [MODE...]        TODO items 20, 25, 26 on an
+#       LE-only no-address dongle (default: setup assigned static-nodebugfs
+#       static-debugfs twin-follow routing; twin-moved, manual, only when
+#       named). The dongle and its twin are the Zephyr controllers (USB vendor
+#       2fe3) in port order, or BH_HW_HCI and BH_HW_TWIN; the other adapter is
+#       BH_HW_OTHER or the lowest-numbered other controller. They are found
+#       again by USB port for each step, since their indexes move.
 #
 # Stop bluetoothd on the host first. Output goes to hw-out/<test>-<time>/
 # (ignored by git): summary.txt with addresses replaced, plus btmon captures,
@@ -22,7 +29,7 @@
 set -eu
 
 usage() {
-	sed -n '2,23s/^# \{0,1\}//p' "$0" >&2
+	sed -n '2,30s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 }
 
@@ -31,9 +38,52 @@ test=$1
 shift
 tree=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$tree/tools/hw/$test.rb" ] || usage
+usb_port() {
+	basename "$(dirname "$(readlink -f "/sys/class/bluetooth/$1/device")")"
+}
+hci_at_port() {
+	for h in /sys/class/bluetooth/hci*; do
+		[ "$(usb_port "$(basename "$h")")" = "$1" ] && { basename "$h"; return; }
+	done
+	true
+}
+
+if [ "$test" = dongle-check ]; then
+	ports=""
+	others=""
+	for h in /sys/class/bluetooth/hci*; do
+		n=$(basename "$h")
+		if [ "$(cat "$(dirname "$(readlink -f "$h/device")")/idVendor" 2>/dev/null)" = 2fe3 ]; then
+			ports="$ports $(usb_port "$n")"
+		else
+			others="$others ${n#hci}"
+		fi
+	done
+	ports=$(for p in $ports; do echo "$p"; done | sort)
+	if [ -n "${BH_HW_HCI:-}" ]; then
+		DONGLE_PORT=$(usb_port "$BH_HW_HCI")
+	else
+		DONGLE_PORT=$(echo "$ports" | head -n 1)
+	fi
+	if [ -n "${BH_HW_TWIN:-}" ]; then
+		TWIN_PORT=$(usb_port "$BH_HW_TWIN")
+	else
+		TWIN_PORT=$(echo "$ports" | grep -vx "$DONGLE_PORT" | head -n 1 || true)
+	fi
+	other=${BH_HW_OTHER:-hci$(for i in $others; do echo "$i"; done | sort -n | head -n 1)}
+	OTHER_PORT=$(usb_port "$other")
+	[ -n "$DONGLE_PORT" ] && [ -n "$(hci_at_port "$DONGLE_PORT")" ] ||
+		{ echo "hw-docker: no Zephyr dongle found; set BH_HW_HCI" >&2; exit 1; }
+	BH_HW_HCI=""
+fi
+
 # The index can move between steps (a firmware reset re-registers the
 # controller), so it is looked up again for each container.
 current_hci() {
+	if [ -n "${DONGLE_PORT:-}" ]; then
+		hci_at_port "$DONGLE_PORT"
+		return
+	fi
 	if [ -n "${BH_HW_HCI:-}" ]; then
 		echo "$BH_HW_HCI"
 		return
@@ -71,6 +121,8 @@ run_step() {
 		--mount "type=bind,src=$out,dst=/out" \
 		$step_extra \
 		-e BH_HW_HCI="$(current_hci)" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+		-e BH_HW_TWIN="${TWIN_PORT:+$(hci_at_port "$TWIN_PORT")}" \
+		-e BH_HW_OTHER="${OTHER_PORT:+$(hci_at_port "$OTHER_PORT")}" -e BH_HW_SECONDS="${BH_HW_SECONDS:-150}" \
 		-e LANG=C.UTF-8 -e LC_ALL=C.UTF-8 \
 		-w /app --entrypoint bundle "$image" \
 		exec ruby "/src/tools/hw/$test.rb" /out "$@"
@@ -99,5 +151,28 @@ presence-check)
 	# scenario m: a dummy vhci controller takes the index while ours is away
 	[ -c /dev/vhci ] && extra="$extra --device /dev/vhci"
 	run_step "$extra" "$@"
+	;;
+dongle-check)
+	driver=$(readlink -f "/sys/class/bluetooth/$hci/device/driver")
+	extra="--mount type=bind,src=$driver,dst=$driver"
+	for port in $DONGLE_PORT $TWIN_PORT; do
+		usbdev=$(dirname "$(readlink -f "/sys/class/bluetooth/$(hci_at_port "$port")/device")")
+		extra="$extra --mount type=bind,src=$usbdev,dst=$usbdev"
+	done
+	[ -c /dev/vhci ] && extra="$extra --device /dev/vhci"
+	echo "hw-docker: dongle at USB port $DONGLE_PORT, twin at ${TWIN_PORT:-(none)}, other adapter $other"
+	[ $# -gt 0 ] || set -- setup assigned static-nodebugfs static-debugfs twin-follow routing
+	trap 'run_step "$extra" cleanup || true' EXIT
+	trap 'exit 130' INT TERM HUP
+	for mode in "$@"; do
+		case $mode in
+		static-debugfs) run_step "$extra $debugfs" "$mode" ;;
+		twin-moved)
+			trap - EXIT
+			run_step "$extra" "$mode"
+			;;
+		*) run_step "$extra" "$mode" ;;
+		esac
+	done
 	;;
 esac

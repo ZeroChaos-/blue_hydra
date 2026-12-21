@@ -213,6 +213,7 @@ Stop `bluetoothd` first: it would enable and power the controller itself.
 ```
 tools/hw-docker bind-check [SECONDS]          # TODO item 26: a phone with its screen on, nearby
 tools/hw-docker presence-check [a b c m d]    # TODO item 20: drops the controller off USB
+tools/hw-docker dongle-check [MODE...]        # TODO items 20, 25, 26: two LE-only dongles
 ```
 
 `bind-check` probes and runs blue_hydra (`gatt_scan` on, `SECONDS` each,
@@ -224,7 +225,19 @@ the discovery sleep, a scan phase, a connect phase, while a dummy vhci
 controller takes its index (`m`, when `/dev/vhci` exists) and once past the
 60 s wait, timed from a live btmon. The adapter is
 followed by its address, since a reset can bring it back under another index;
-`BH_HW_HCI` picks it when there is more than one. Results go to
+`BH_HW_HCI` picks it when there is more than one. `dongle-check` needs two
+identical LE-only controllers with no public address and one other adapter;
+nRF52840 dongles running Zephyr's `hci_usb` sample are that (built from nRF
+Connect SDK v3.1.1 for the makerdiary nRF52840 MDK USB Dongle with
+`west build -b nrf52840_dongle zephyr/samples/bluetooth/hci_usb` and copied
+to the dongle's UF2 drive; Nordic's `ble_connectivity` firmware is not HCI).
+It runs blue_hydra on one dongle with the static address it sets itself,
+drops it, checks the FATAL for a static address bluetoothd would have set
+when debugfs is missing, moves the dongle to a new index next to its twin,
+and runs on the other adapter with the dongle up, counting LE connection
+attempts per controller in the capture. `dongle-check twin-moved` asks you to
+move the dongle to another USB port and expects the FATAL. The dongles are
+followed by USB port. Results go to
 `hw-out/<test>-<time>/` (ignored by git): `summary.txt` with addresses
 replaced, and the btmon captures, logs and databases, which keep them and are
 never committed.

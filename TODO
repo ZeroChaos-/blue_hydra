@@ -130,6 +130,31 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   On hardware, static identity with debugfs: Direct LE 2 connected, 13 walks
   complete; without debugfs (from the probe): 3 connected, 9 complete; 0
   EHOSTUNREACH in both.
+- Controllers with no address, and moved controllers, checked on hardware
+  (was item 26, and the open parts of item 20). tools/hw-docker dongle-check
+  on two nRF52840 dongles running Zephyr hci_usb (LE only, all-zero public
+  address, no bluetoothd) next to the laptop's MT7925, 2026-12-21:
+  - Mgmt set a static address itself and the bind came "from assigned"; a
+    re-enumeration 60 s in got the same address back. Direct LE 4 connected,
+    3 walks complete, all 20 LE creates in the capture on the dongle, 0
+    EHOSTUNREACH.
+  - The static address set beforehand, as bluetoothd would: without debugfs
+    the identity FATAL at startup (exit 1); with debugfs the bind came "from
+    debugfs", 15 creates on the dongle, no FATAL.
+  - Moved to a new index (a dummy vhci controller holding the old one) next
+    to its all-zero twin: followed by USB port to the new index, the twin
+    left untouched, btmon on the new index 0.06 s after Mgmt, the same static
+    address set again, devices seen after the return.
+  - Both dongles moved to other USB ports: neither followed, the FATAL after
+    60 s.
+  - blue_hydra on the MT7925 with the dongle up and newest in hci_get_route's
+    list: all 5 LE creates on the MT7925, none on the dongle.
+  - presence-check m on the MT7925: btmon followed the moved controller
+    0.02 s after Mgmt (28 s when the Runner followed once a cycle).
+  Read Local OOB Extended Data (mgmt 0x003B) reports the identity too, but
+  answers NOT_SUPPORTED without SSP, which those dongles lack, and with Secure
+  Connections on it generates and stores SMP OOB data as a side effect; it is
+  not used.
 
 
 ================================================================================
@@ -780,23 +805,21 @@ Open items
   counted and struck like any other; if the counters show that after real
   drops, compare the controller generation before and after the operation and
   record such outcomes in their own bucket.
-- The Runner followed a moved controller once a cycle, so btmon read the
-  old index for 28 s after Mgmt had moved (hardware scenario m). It now
-  follows from Mgmt#on_controller_restored at the restore
-  (Runner#follow_controller) and re-resolves the LE identity at the next scan
-  tick; presence-check's report prints the gap ("followed N s after Mgmt
-  did"). Not yet rerun on hardware.
 - The MT7925 firmware setup that timed out ("Execution of wmt command timed
   out") runs on every power-on, and hci_reset powers the controller off and on
   every cycle. A long run on such an adapter should show whether that costs
   more than the occasional index move, which is now followed.
-- Following controllers by path or identity (all-zero or shared addresses)
-  is covered by unit specs, and on vhci (spec/vhci/proxy_spec.rb, item 25)
-  for following by a unique address and for refusing two all-zero
-  controllers whose identities differ; the laptop has one adapter with a
-  public address. Two LE-only dongles without public addresses, one dropped,
-  would check the path match.
-- tools/hw-docker presence-check reruns all of it; results land in hw-out/.
+- Two all-zero controllers that swap USB ports are told apart by nothing
+  blue_hydra reads: the one now in our old port is followed, though it is the
+  other dongle. A per-chip identity would settle it; Zephyr controllers have
+  a vendor Read Static Addresses command (0xfc09) that reports one (untested
+  on the SoftDevice Controller build, manufacturer 89). Following by USB port
+  itself is done; see Completed.
+- A controller moved to another USB port ends in the FATAL "did not come
+  back", which suggests a replug; it could say the controller may have come
+  back elsewhere when another all-zero controller appeared meanwhile.
+- tools/hw-docker presence-check and dongle-check rerun all of it; results
+  land in hw-out/.
 --------------------------------------------------------------------------------
 21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
 --------------------------------------------------------------------------------
@@ -867,32 +890,13 @@ Open items
   a dummy holds the old one. spec/vhci/proxy_spec.rb covers a controller with
   no address (Mgmt's static address, debugfs identity, the LE identity bind,
   LE only), bin/blue_hydra following a moved controller, and two all-zero
-  controllers that are not followed. Following by sysfs path still needs
-  hardware: vhci controllers have no parent device, so ControllerKey's path
-  is nil for every one of them.
+  controllers that are not followed. vhci controllers have no parent device,
+  so ControllerKey's path is nil for every one of them; following by sysfs
+  path is checked on hardware instead (tools/hw-docker dongle-check, see
+  Completed).
 - btvirt has no supervision timeout. When the scanner drops a link without an
   HCI Disconnect (a power-off while the link is still being set up, as when
   a SIGINT lands during hcitool info), the peer keeps its side for good and
   never brings up the next link from the scanner. spec/vhci/probes_spec.rb
   disconnects such leftovers first (Vhci.drop_peer_links); a real peer drops
   them at its supervision timeout.
---------------------------------------------------------------------------------
-26. Check the identity bind on an LE-only static-address dongle
---------------------------------------------------------------------------------
-- Steps 1 and 2 (public and forced static identity on the laptop's MT7925)
-  are done; see Completed. Still to run: an LE-only controller with no
-  public address (Zephyr HCI firmware, e.g. an nRF52840 dongle). Without
-  bluetoothd the kernel refuses to power it on until a static address is
-  set (hci_dev_open_sync, EADDRNOTAVAIL), so Mgmt now sets one itself: the
-  log should say "set static random address" and "LE connects bind to hciN's
-  static random identity (from assigned)", and Direct LE should connect.
-  With bluetoothd's own static address instead, the identity comes from
-  debugfs or the probe. spec/vhci/proxy_spec.rb runs the Mgmt and LeConnect
-  side of this against an emulated LE-only controller with no address (item
-  25); the dongle run is still to do.
-- Not exercised on hardware: the FATAL for a static identity with no debugfs
-  and another controller present (unit specs cover it).
-- Read Local OOB Extended Data (mgmt 0x003B) reports the identity too, but
-  answers NOT_SUPPORTED without SSP, which those dongles lack, and with Secure
-  Connections on it generates and stores SMP OOB data as a side effect; it is
-  not used.

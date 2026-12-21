@@ -12,7 +12,6 @@
 #   d  dropped for 75 s, past CONTROLLER_RETURN_TIMEOUT: expect one FATAL
 # Drop times come from a live btmon, so the scenario names are what the
 # kernel saw, not a guess from our logs.
-require "time"
 require_relative "lib"
 
 DROP_MODE = ENV.fetch("BH_HW_DROP_MODE", "reenumerate")
@@ -20,84 +19,12 @@ AFTER_RETURN = 45
 CONNECT_PHASE_WAIT = 300
 RETURN_TIMEOUT = 60 # BlueHydra::Mgmt::CONTROLLER_RETURN_TIMEOUT
 
-# blue_hydra's mgmt traffic from a live text btmon: btmon on a PTY so its
-# output is line buffered.
-class MgmtWatch
-  Entry = Struct.new(:at, :kind)
-
-  def initialize
-    @entries = []
-    @lock = Mutex.new
-    @r, @w, @pid = PTY.spawn({ "PATH" => Hw::PATH }, "btmon")
-    @r.winsize = [50, 300]
-    @thread = Thread.new { read_loop }
-  end
-
-  def read_loop
-    pending_discovering = false
-    @r.each_line do |raw|
-      line = raw.gsub(Hw::ANSI_RE, "")
-      kind = if line.include?("ruby[") && line.include?("@ MGMT Command: Start Discovery") then :start
-             elsif line.include?("ruby[") && line.include?("@ MGMT Command: Stop Discovery") then :stop
-             elsif line.include?("ruby[") && line.include?("@ MGMT Command: Add Device") then :add
-             elsif line.include?("@ MGMT Event: Index Removed") then :index_removed
-             elsif line.include?("@ MGMT Event: Index Added") then :index_added
-             elsif line.include?("@ MGMT Event: Discovering")
-               pending_discovering = true
-               nil
-             elsif pending_discovering && line.include?("Discovery: ")
-               pending_discovering = false
-               line.include?("Enabled") ? :discovering_on : :discovering_off
-             end
-      @lock.synchronize { @entries << Entry.new(Hw.mono, kind) } if kind
-    end
-  rescue Errno::EIO, IOError
-    nil
-  end
-
-  def since(time, kind = nil)
-    @lock.synchronize { @entries.select { |e| e.at >= time && (kind.nil? || e.kind == kind) } }
-  end
-
-  def last(kind)
-    @lock.synchronize { @entries.reverse.find { |e| e.kind == kind } }
-  end
-
-  def stop
-    Process.kill("INT", @pid) rescue nil
-    Process.wait(@pid) rescue nil
-    @thread.join(2)
-  end
-end
-
 def drop(seconds)
-  Hw.log("dropping #{Hw.hci} (#{DROP_MODE}) for #{seconds}s")
-  text, status = Open3.capture2e(File.join(Hw::SRC, "tools/controller-drop"), "-d", seconds.to_s, Hw.hci, DROP_MODE)
-  Hw.log("controller-drop: exit #{status.exitstatus}: #{text.strip.tr("\n", ' ')}")
+  Hw.controller_drop(seconds, DROP_MODE)
 end
 
 def wait_for_scan_phase(watch, started)
   watch.since(started, :start).first || Hw.wait_until(120) { watch.since(started, :start).first }
-end
-
-# A vhci controller holds the lowest free index for as long as the file is
-# open. Nothing answers its HCI commands, so it never finishes setup and mgmt
-# answers INVALID_INDEX for it. The old index is freed only when the last
-# reference to the removed controller drops, some time after Index Removed,
-# so this retries until the dummy gets +wanted+ or +seconds+ run out.
-def occupy_index_with_vhci(wanted, seconds)
-  deadline = Hw.mono + seconds
-  loop do
-    vhci = File.open("/dev/vhci", File::RDWR)
-    vhci.syswrite([0xff, 0x00].pack("CC"))
-    _pkt, _opcode, index = vhci.sysread(4).unpack("CCv")
-    if index == wanted || Hw.mono > deadline
-      Hw.log("dummy vhci controller registered as hci#{index}")
-      return vhci
-    end
-    vhci.close
-    sleep 0.2
-  end
 end
 
 def scenario(name, watch, args: [], seconds: 3, fatal: false, during_drop: nil)
@@ -149,12 +76,8 @@ def report(name, run, watch, before, dropped_at, returned_at)
   Hw.log("#{name}: 'is absent' x#{absent.size}, 'came back after' x#{back.size}, FATAL lines x#{fatal.size}")
   moved = pick.(/came back as|following it/)
   (absent + back + moved + fatal).first(10).each { |l| Hw.log("#{name}:   #{l.strip[0, 220]}") }
-  stamp = ->(line) { line && line[/\[(\d{4}-\d\d-\d\dT[\d:.]+)/, 1]&.then { |t| Time.strptime(t, "%Y-%m-%dT%H:%M:%S.%N") } }
-  mgmt_moved = stamp.(log.grep(/mgmt: hci\d+ came back as/).first)
-  runner_moved = stamp.(log.grep(/following it/).first)
-  if mgmt_moved && runner_moved
-    Hw.log(format("%s: bt_device and btmon followed %.1fs after Mgmt did", name, runner_moved - mgmt_moved))
-  end
+  gap = Hw.follow_gap(log)
+  Hw.log(format("%s: bt_device and btmon followed %.1fs after Mgmt did", name, gap)) if gap
   Hw.log("#{name}: #{run.counter_line('Controller')}")
   Hw.log("#{name}: #{run.counter_line('Discovery re-arm')}") if run.counters["Discovery re-arm"]
   Hw.log("#{name}: start-discovery failures in log: " \
@@ -170,7 +93,7 @@ Hw.setup(ARGV.fetch(0))
 abort "no #{Hw.hci} (BH_HW_HCI)" unless Hw.adapter_address
 picked = ARGV.drop(1)
 picked = (File.exist?("/dev/vhci") ? %w[a b c m d] : %w[a b c d]) if picked.empty?
-watch = MgmtWatch.new
+watch = Hw::MgmtWatch.new
 begin
   picked.each do |name|
     case name
@@ -199,7 +122,7 @@ begin
       occupy = lambda do |dropped_at|
         wanted = Hw.index
         Hw.wait_until(10) { watch.since(dropped_at, :index_removed).any? } or Hw.log("m: no Index Removed seen")
-        occupy_index_with_vhci(wanted, 4)
+        Hw.occupy_index_with_vhci(wanted, 4)
       end
       scenario("m", watch, seconds: 6, during_drop: occupy) do |_run, started|
         start = wait_for_scan_phase(watch, started) or next "no Start Discovery within 120 s"

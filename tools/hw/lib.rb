@@ -11,12 +11,14 @@ require "yaml"
 require "socket"
 require "open3"
 require "zlib"
+require "time"
 
 module Hw
   BLUEZ = ENV.fetch("BLUEZ", "/opt/bluez")
   SRC = ENV.fetch("BH_HW_SRC", "/src")
   ANSI_RE = /\e\[[0-9;?]*[A-Za-z]/
   ADDR_RE = /\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b/
+  NO_ADDRESS = "00:00:00:00:00:00".freeze
   AF_BLUETOOTH = 31
   BTPROTO_L2CAP = 0
   BDADDR_LE_PUBLIC = 1
@@ -55,23 +57,69 @@ module Hw
       @hci ||= ENV.fetch("BH_HW_HCI", "hci0")
     end
 
+    # Switch the controller under test, e.g. to run blue_hydra on another one.
+    def use(name)
+      @hci = name
+      @adapter_address = @adapter_path = @by_path = nil
+      adapter_address
+      adapter_path
+    end
+
     # The adapter is followed by its public address: a MediaTek power-on whose
     # firmware setup times out makes btmtk reset the USB device, and it comes
-    # back under a new index while the old one is still referenced.
+    # back under a new index while the old one is still referenced. An
+    # all-zero or shared address names no one controller, so it is followed
+    # by its USB port instead.
     def adapter_address
       @adapter_address ||= public_address
     end
 
-    def indexes_with(address)
+    def adapter_path
+      @adapter_path ||= device_path(hci)
+    end
+
+    def device_path(name)
+      File.realpath(File.join("/sys/class/bluetooth", name, "device"))
+    rescue SystemCallError
+      nil
+    end
+
+    def usb_port(name)
+      device_path(name)&.then { |p| File.basename(File.dirname(p)) }
+    end
+
+    def mgmt_info
       text, = Open3.capture2e(File.join(BLUEZ, "tools/btmgmt"), "info")
-      text.split(/^(?=hci\d+:\s)/).filter_map { |block| block[/\Ahci(\d+):/, 1] if block.include?("addr #{address} ") }
+      text.split(/^(?=hci\d+:\s)/).select { |block| block.match?(/\Ahci\d+:\s+Primary controller/) }
+    end
+
+    # Indexes that have finished setup (mgmt lists no others).
+    def mgmt_indexes
+      mgmt_info.map { |block| block[/\Ahci(\d+):/, 1] }
+    end
+
+    def indexes_with(address)
+      mgmt_info.filter_map { |block| block[/\Ahci(\d+):/, 1] if block.include?("addr #{address} ") }
+    end
+
+    def indexes_at(path)
+      mgmt_indexes.select { |i| device_path("hci#{i}") == path }
+    end
+
+    def by_path?
+      return @by_path unless @by_path.nil?
+      @by_path = !adapter_path.nil? &&
+                 (adapter_address == NO_ADDRESS || indexes_with(adapter_address).size > 1)
     end
 
     # After anything that can re-register the controller: wait for it under
-    # its address and switch to its index if that moved.
+    # its address (or port) and switch to its index if that moved.
     def follow_adapter(timeout = 30)
-      found = wait_until(timeout, step: 0.5) { indexes_with(adapter_address).first }
-      raise "adapter #{adapter_address} is gone" unless found
+      by_path?
+      found = wait_until(timeout, step: 0.5) do
+        (by_path? ? indexes_at(adapter_path) : indexes_with(adapter_address)).first
+      end
+      raise "adapter #{by_path? ? usb_port(hci) || adapter_path : adapter_address} is gone" unless found
       return if "hci#{found}" == hci
       log("adapter moved from #{hci} to hci#{found}")
       @hci = "hci#{found}"
@@ -92,17 +140,54 @@ module Hw
       File.open(File.join(out, "summary.txt"), "a") { |f| f.puts(line) }
     end
 
-    def btmgmt(*args)
-      text, = Open3.capture2e(File.join(BLUEZ, "tools/btmgmt"), "--index", index.to_s, *args)
+    def btmgmt(*args, on: hci)
+      text, = Open3.capture2e(File.join(BLUEZ, "tools/btmgmt"), "--index", on.delete_prefix("hci"), *args)
       text
     end
 
-    def info
-      btmgmt("info")
+    def info(on: hci)
+      btmgmt("info", on: on)
     end
 
-    def settings
-      info[/current settings: (.*)/, 1].to_s.split
+    def settings(on: hci)
+      info(on: on)[/current settings: (.*)/, 1].to_s.split
+    end
+
+    # Power a controller on or off; a dual-mode one comes up with LE disabled
+    # when bluetoothd, stopped for these tests, is not there to enable it.
+    def power(on_off, on: hci)
+      btmgmt("power", on_off ? "on" : "off", on: on)
+      btmgmt("le", "on", on: on) if on_off
+      wait_until(15) { settings(on: on).include?("powered") == on_off } or
+        log("#{on}: power #{on_off ? 'on' : 'off'} did not take")
+    end
+
+    def random_static_address
+      format("%02X:%02X:%02X:%02X:%02X:%02X", 0xC0 | rand(0x40), *Array.new(5) { rand(256) })
+    end
+
+    # tools/controller-drop on +name+'s USB device (the container must have
+    # it mounted read-write).
+    def controller_drop(seconds, mode = "reenumerate", on: hci)
+      log("dropping #{on} (#{mode}) for #{seconds}s")
+      text, status = Open3.capture2e(File.join(SRC, "tools/controller-drop"), "-d", seconds.to_s, on, mode)
+      log("controller-drop: exit #{status.exitstatus}: #{text.strip.tr("\n", ' ')}")
+      status.success?
+    end
+
+    # LE Create Connection, Extended and Extended v2 commands per controller
+    # index in a whole-run capture (btmon -w), from btmon's [hciN] header
+    # field. Matched by opcode: with an index in the header btmon shortens
+    # long command names ("LE Create Conn..").
+    def creates_by_index(snoop)
+      text, = Open3.capture2e({ "PATH" => PATH }, "btmon", "-r", snoop)
+      text.gsub(ANSI_RE, "").lines
+          .select { |l| l.match?(/^< HCI Command: .*\(0x08\|0x(?:000d|0043|0085)\)/) }
+          .map { |l| l[/\[hci(\d+)\]/, 1] || "?" }.tally
+    end
+
+    def snoop
+      @snoop
     end
 
     def public_address
@@ -118,6 +203,35 @@ module Hw
     def identity
       text = File.read(debugfs("identity"))
       { address: text[ADDR_RE], type: Integer(text[/\(type (\d+)\)/, 1]) }
+    end
+
+    # A vhci controller holds the lowest free index for as long as the file is
+    # open. Nothing answers its HCI commands, so it never finishes setup and mgmt
+    # answers INVALID_INDEX for it. The old index is freed only when the last
+    # reference to the removed controller drops, some time after Index Removed,
+    # so this retries until the dummy gets +wanted+ or +seconds+ run out.
+    def occupy_index_with_vhci(wanted, seconds)
+      deadline = mono + seconds
+      loop do
+        vhci = File.open("/dev/vhci", File::RDWR)
+        vhci.syswrite([0xff, 0x00].pack("CC"))
+        _pkt, _opcode, index = vhci.sysread(4).unpack("CCv")
+        if index == wanted || mono > deadline
+          log("dummy vhci controller registered as hci#{index}")
+          return vhci
+        end
+        vhci.close
+        sleep 0.2
+      end
+    end
+
+    # Seconds between Mgmt following a moved controller and the Runner
+    # following it (bt_device and btmon), from blue_hydra.log's timestamps.
+    def follow_gap(lines)
+      stamp = ->(line) { line && line[/\[(\d{4}-\d\d-\d\dT[\d:.]+)/, 1]&.then { |t| Time.strptime(t, "%Y-%m-%dT%H:%M:%S.%N") } }
+      mgmt_moved = stamp.(lines.grep(/mgmt: hci\d+ came back as/).first)
+      runner_moved = stamp.(lines.grep(/following it/).first)
+      runner_moved - mgmt_moved if mgmt_moved && runner_moved
     end
 
     def mono
@@ -154,6 +268,56 @@ module Hw
     ensure
       sock&.close
       sleep 0.5
+    end
+  end
+
+  # blue_hydra's mgmt traffic from a live text btmon: btmon on a PTY so its
+  # output is line buffered.
+  class MgmtWatch
+    Entry = Struct.new(:at, :kind)
+
+    def initialize
+      @entries = []
+      @lock = Mutex.new
+      @r, @w, @pid = PTY.spawn({ "PATH" => Hw::PATH }, "btmon")
+      @r.winsize = [50, 300]
+      @thread = Thread.new { read_loop }
+    end
+
+    def read_loop
+      pending_discovering = false
+      @r.each_line do |raw|
+        line = raw.gsub(Hw::ANSI_RE, "")
+        kind = if line.include?("ruby[") && line.include?("@ MGMT Command: Start Discovery") then :start
+               elsif line.include?("ruby[") && line.include?("@ MGMT Command: Stop Discovery") then :stop
+               elsif line.include?("ruby[") && line.include?("@ MGMT Command: Add Device") then :add
+               elsif line.include?("@ MGMT Event: Index Removed") then :index_removed
+               elsif line.include?("@ MGMT Event: Index Added") then :index_added
+               elsif line.include?("@ MGMT Event: Discovering")
+                 pending_discovering = true
+                 nil
+               elsif pending_discovering && line.include?("Discovery: ")
+                 pending_discovering = false
+                 line.include?("Enabled") ? :discovering_on : :discovering_off
+               end
+        @lock.synchronize { @entries << Entry.new(Hw.mono, kind) } if kind
+      end
+    rescue Errno::EIO, IOError
+      nil
+    end
+
+    def since(time, kind = nil)
+      @lock.synchronize { @entries.select { |e| e.at >= time && (kind.nil? || e.kind == kind) } }
+    end
+
+    def last(kind)
+      @lock.synchronize { @entries.reverse.find { |e| e.kind == kind } }
+    end
+
+    def stop
+      Process.kill("INT", @pid) rescue nil
+      Process.wait(@pid) rescue nil
+      @thread.join(2)
     end
   end
 
