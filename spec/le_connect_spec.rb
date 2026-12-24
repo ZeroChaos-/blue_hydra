@@ -242,6 +242,18 @@ describe BlueHydra::LeConnect do
       connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)
     end
 
+    it "holds the link only until its version read has finished, at most link_hold" do
+      allow(BlueHydra.logger).to receive(:debug)
+      calls = []
+      holding = BlueHydra::LeConnect.new(0, link_hold: 30, local_identity: identity,
+                                            version_read: ->(*args) { calls << args; true })
+      allow(holding).to receive(:open_socket).and_return(sock)
+      allow(sock).to receive(:connect_nonblock).and_return(0)
+      expect(holding).not_to receive(:sleep)
+      expect(holding.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:connected)
+      expect(calls).to eq([["7A:BB:CC:DD:EE:FF", 30]])
+    end
+
     it "always closes the socket, including on an unexpected error" do
       allow(sock).to receive(:connect_nonblock).and_raise(Errno::EBADF)
       expect(sock).to receive(:close)

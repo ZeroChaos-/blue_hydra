@@ -16,10 +16,11 @@ module BlueHydra
   # the life of the process. It watches for LE (Enhanced) Connection Complete
   # events and, the instant it sees a new connection handle, issues Read Remote
   # Version Information for that handle - reaching the controller inside the
-  # brief window the kernel holds the link open for its own feature read. We do
-  # not consume the reply here: the resulting Read Remote Version Complete is
-  # captured by the existing btmon -> parser pipeline (LMP version -> VERS
-  # column), exactly like the classic version reads.
+  # brief window the kernel holds the link open for its own feature read. The
+  # version itself is not read here: the resulting Read Remote Version Complete
+  # is captured by the existing btmon -> parser pipeline (LMP version -> VERS
+  # column), exactly like the classic version reads. This class only notes that
+  # it arrived, for LeConnect to end its hold on the link (#await_version).
   #
   # The socket is opened lazily by the reader thread and transparently reopened
   # if it is ever closed/errors, mirroring how BlueHydra::Mgmt manages its
@@ -40,7 +41,9 @@ module BlueHydra
     HCI_EVENT_PKT = 0x04   # packet type byte prefixed on received event packets
     HCI_COMMAND_PKT = 0x01 # packet type byte we prefix on commands we send
 
-    # HCI event code + LE meta subevents we care about
+    # HCI event codes + LE meta subevents we care about
+    EVT_DISCONNECT_COMPLETE        = 0x05
+    EVT_REMOTE_VERSION_COMPLETE    = 0x0c
     EVT_LE_META                    = 0x3e
     SUB_LE_CONNECTION_COMPLETE     = 0x01
     SUB_LE_ENH_CONNECTION_COMPLETE = 0x0a
@@ -51,12 +54,13 @@ module BlueHydra
     OPCODE_READ_REMOTE_VERSION = 0x041D
     HANDLE_MASK                = 0x0fff
 
-    # how long the reader thread blocks in select before re-checking @running
-    READER_POLL = 0.5
-
-    # backoff after a failed (re)open so we don't spin on a missing adapter. A
+    # Seconds between tries to (re)open the socket. controller_restored ends the
+    # wait early; the timer is for an open that fails for any other reason. A
     # failed open is logged once per outage; see note_socket_open_failed.
-    REOPEN_BACKOFF = 0.5
+    REOPEN_BACKOFF = 2.0
+
+    # Bound (seconds) on waiting for the reader thread to end in #close.
+    CLOSE_JOIN_TIMEOUT = 2
 
     # == Parameters
     #   hci_index :: controller index (the N in hciN), e.g. 0 for hci0, or a
@@ -76,6 +80,12 @@ module BlueHydra
       # first one. The reader thread owns them.
       @open_failures      = 0
       @open_failing_since = nil
+      @wake = BlueHydra::WakePipe.new
+      # LE links up now, handle => [address, version read finished]. Written by
+      # the reader thread, read by await_version callers.
+      @links       = {}
+      @links_mutex = Mutex.new
+      @links_cv    = ConditionVariable.new
     end
 
     # Declare that we are shutting down: stop issuing version reads.
@@ -106,10 +116,37 @@ module BlueHydra
     # Stop the reader thread and close the socket.
     def close
       @running = false
+      @wake.ring
       thread = @reader_thread
-      thread.join(READER_POLL * 4) if thread && thread != Thread.current
+      thread.join(CLOSE_JOIN_TIMEOUT) if thread && thread != Thread.current
       @reader_thread = nil
       close_socket
+    end
+
+    # The controller is back: open the socket now rather than at the next try.
+    def controller_restored
+      @wake.ring
+    end
+
+    # Block until the version read on +address+'s LE link has finished or the
+    # link is gone, at most +timeout+ seconds. Returns whether it finished. The
+    # caller may be ahead of the reader thread, so a link not seen yet is waited
+    # for. A link the controller reports under another address (a resolved
+    # private one) runs into the timeout.
+    def await_version(address, timeout)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      seen = false
+      @links_mutex.synchronize do
+        loop do
+          _address, finished = @links.each_value.find { |link| link.first == address }
+          return true if finished
+          return false if seen && finished.nil?
+          seen = !finished.nil?
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return false if remaining <= 0
+          @links_cv.wait(@links_mutex, remaining)
+        end
+      end
     end
 
     # Issue Read Remote Version Information for a connection handle. Fire and
@@ -149,11 +186,47 @@ module BlueHydra
       bytes[5, 2].unpack1("S<") & HANDLE_MASK
     end
 
+    # The peer address in the LE (Enhanced) Connection Complete that
+    # le_connection_handle took a handle from: [7]=role, [8]=address type,
+    # [9..14]=address. nil if the packet is too short.
+    def self.le_connection_address(bytes)
+      raw = bytes.b[9, 6]
+      raw.bytes.reverse.map { |byte| "%02X" % byte }.join(":") if raw && raw.bytesize == 6
+    end
+
+    # [event code, handle] of a Read Remote Version Complete or a Disconnect
+    # Complete, or nil: [1]=event code, [2]=param len, [3]=status, [4..5]=handle.
+    def self.link_event(bytes)
+      bytes = bytes.b
+      return nil if bytes.bytesize < 6 || bytes.getbyte(0) != HCI_EVENT_PKT
+      event = bytes.getbyte(1)
+      return nil unless event == EVT_REMOTE_VERSION_COMPLETE || event == EVT_DISCONNECT_COMPLETE
+      [event, bytes[4, 2].unpack1("S<") & HANDLE_MASK]
+    end
+
     private
+
+    # Keep @links in step with one packet and wake await_version.
+    def record_link(data)
+      event, ended = self.class.link_event(data)
+      up = self.class.le_connection_handle(data) unless event
+      return unless event || up
+      @links_mutex.synchronize do
+        if up
+          @links[up] = [self.class.le_connection_address(data), false]
+        elsif event == EVT_DISCONNECT_COMPLETE
+          @links.delete(ended)
+        elsif @links[ended]
+          @links[ended][1] = true
+        end
+        @links_cv.broadcast
+      end
+    end
 
     # React to one received packet: if it announces a new LE connection, fire a
     # version read for its handle. Never raises out to the reader loop.
     def handle_packet(data)
+      record_link(data)
       return if @stopping
       handle = self.class.le_connection_handle(data)
       return unless handle
@@ -167,11 +240,13 @@ module BlueHydra
       while @running
         sock = ensure_socket_open
         unless sock
-          sleep REOPEN_BACKOFF
+          @wake.clear if IO.select([@wake.io], nil, nil, REOPEN_BACKOFF)
           next
         end
         begin
-          next unless IO.select([sock], nil, nil, READER_POLL)
+          ready, = IO.select([sock, @wake.io])
+          @wake.clear if ready.include?(@wake.io)
+          next unless ready.include?(sock)
           data = sock.recv(1024)
         rescue IOError, SystemCallError => e
           next unless @running
@@ -203,16 +278,15 @@ module BlueHydra
     end
 
     # While a controller is gone, for example re-enumerating after a reset,
-    # the reader loop retries the open every REOPEN_BACKOFF (0.5 s), so one
-    # line per outage replaces about 120 a minute. The retry itself goes on,
-    # because it is how the reader picks the controller up again.
+    # the reader loop retries the open every REOPEN_BACKOFF, so this logs one
+    # line per outage.
     def note_socket_open_failed(error)
       @open_failures += 1
       return unless @open_failures == 1
       @open_failing_since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       BlueHydra.logger.error(
         "hci: cannot open raw socket on #{device}: #{error.message}; " \
-        "retrying every #{REOPEN_BACKOFF}s, logged again when it opens"
+        "retrying when it is restored and every #{REOPEN_BACKOFF}s, logged again when it opens"
       )
     end
 
@@ -233,6 +307,10 @@ module BlueHydra
       @io_mutex.synchronize do
         @sock.close if @sock && !@sock.closed?
         @sock = nil
+      end
+      @links_mutex.synchronize do
+        @links.clear
+        @links_cv.broadcast
       end
     end
 

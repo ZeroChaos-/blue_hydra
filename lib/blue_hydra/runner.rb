@@ -1575,6 +1575,7 @@ module BlueHydra
           self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
           self.mgmt.on_controller_restored = lambda do |index|
             follow_controller(index)
+            self.hci&.controller_restored
             @discovery_wake.ring
           end
           self.mgmt.on_connection_event = -> { @discovery_wake.ring }
@@ -1628,6 +1629,7 @@ module BlueHydra
           # gatt_scan is off).
           self.le_connect = BlueHydra::LeConnect.new(
             mgmt_index, connect_timeout: L2CAP_CONNECT_TIMEOUT,
+            version_read: ->(address, timeout) { self.hci.await_version(address, timeout) },
             gatt_scanner: self.gatt_scanner,
             local_identity: -> { le_identity }
           )

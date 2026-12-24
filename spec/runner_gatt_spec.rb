@@ -662,7 +662,7 @@ describe "BlueHydra::Runner GATT integration" do
     # below), so what install_gatt_handoff set on it - or did not - can be read
     # back and exercised.
     let(:mgmt) { BlueHydra::Mgmt.new(0) }
-    let(:hci)  { instance_double(BlueHydra::HciCommand, start: nil) }
+    let(:hci)  { instance_double(BlueHydra::HciCommand, start: nil, controller_restored: nil) }
     let(:le_connect) { instance_double(BlueHydra::LeConnect) }
     let(:le_connect_calls) { [] }
     let(:tracked) { "AA:BB:CC:DD:EE:02" }
@@ -746,6 +746,7 @@ describe "BlueHydra::Runner GATT integration" do
 
       expect(le_connect_calls).to match([[[runner.mgmt_index],
                                           { connect_timeout: BlueHydra::Runner::L2CAP_CONNECT_TIMEOUT,
+                                            version_read: kind_of(Proc),
                                             gatt_scanner: scanner, local_identity: kind_of(Proc) }]])
 
       # both bind to whatever identity the Runner resolved last
@@ -790,6 +791,7 @@ describe "BlueHydra::Runner GATT integration" do
       expect(runner.gatt_scanner).to be_nil
       expect(le_connect_calls).to match([[[runner.mgmt_index],
                                           { connect_timeout: BlueHydra::Runner::L2CAP_CONNECT_TIMEOUT,
+                                            version_read: kind_of(Proc),
                                             gatt_scanner: nil, local_identity: kind_of(Proc) }]])
       expect(mgmt.on_device_connected).to be_nil
 
@@ -845,6 +847,16 @@ describe "BlueHydra::Runner GATT integration" do
       mgmt.on_controller_restored.call(1)
 
       expect(runner).to have_received(:follow_controller).with(1)
+      expect(hci).to have_received(:controller_restored)
+    end
+
+    it "wakes the scan and connect phases for a restore and for a connection event" do
+      allow(runner).to receive(:follow_controller)
+      run_discovery_thread
+      wake = runner.instance_variable_get(:@discovery_wake)
+
+      expect { mgmt.on_controller_restored.call(0) }.to change(wake, :count).by(1)
+      expect { mgmt.on_connection_event.call }.to change(wake, :count).by(1)
     end
   end
 

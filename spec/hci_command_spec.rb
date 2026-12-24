@@ -215,3 +215,119 @@ describe "BlueHydra::HciCommand reopening its raw socket" do
     expect(BlueHydra.logger).not_to have_received(:info)
   end
 end
+
+# LeConnect holds a link until its version read has finished. In
+# spec/fixtures/btmon_gatt_walk.log that took 0.09 to 0.86 s.
+describe "BlueHydra::HciCommand#await_version" do
+  let(:hci)     { BlueHydra::HciCommand.new(0) }
+  let(:address) { "02:00:00:00:00:01" }
+
+  before do
+    %i[debug warn].each { |level| allow(BlueHydra.logger).to receive(level) }
+    allow(hci).to receive(:read_remote_version)
+  end
+
+  def packet_in(packet)
+    hci.send(:handle_packet, packet)
+  end
+
+  def link_up(handle: 0x40, to: address, subevent: BlueHydra::HciCommand::SUB_LE_CONNECTION_COMPLETE)
+    packet_in([0x04, 0x3e, 0x13, subevent, 0x00, handle, 0x00, 0x00].pack("CCCCCS<CC") +
+            BlueHydra::Mgmt.pack_address(to) + ("\x00" * 7).b)
+  end
+
+  def version_read(handle: 0x40, status: 0x00)
+    packet_in([0x04, 0x0c, 0x08, status, handle, 0x0b, 0x05f1, 0].pack("CCCCS<CS<S<"))
+  end
+
+  def link_down(handle: 0x40)
+    packet_in([0x04, 0x05, 0x04, 0x00, handle, 0x13].pack("CCCCS<C"))
+  end
+
+  def waiting(timeout = 5)
+    waiter = Thread.new { hci.await_version(address, timeout) }
+    sleep 0.005 until waiter.stop?
+    waiter
+  end
+
+  [BlueHydra::HciCommand::SUB_LE_CONNECTION_COMPLETE,
+   BlueHydra::HciCommand::SUB_LE_ENH_CONNECTION_COMPLETE].each do |subevent|
+    it "ends when the read completes, subevent 0x%02x" % subevent do
+      link_up(subevent: subevent)
+      waiter = waiting
+      version_read
+      expect(waiter.join(1)&.value).to be(true)
+    end
+  end
+
+  it "ends on a read the device refused" do
+    link_up
+    waiter = waiting
+    version_read(status: 0x1a)
+    expect(waiter.join(1)&.value).to be(true)
+  end
+
+  it "waits for a link the reader has not seen yet" do
+    waiter = waiting
+    link_up
+    version_read
+    expect(waiter.join(1)&.value).to be(true)
+  end
+
+  it "ends when the link drops first, or the socket does" do
+    link_up
+    waiter = waiting
+    link_down
+    expect(waiter.join(1)&.value).to be(false)
+    link_up
+    waiter = waiting
+    hci.send(:close_socket)
+    expect(waiter.join(1)&.value).to be(false)
+  end
+
+  it "does not take another link's read, or an earlier one's, for this one" do
+    link_up
+    version_read
+    link_down
+    link_up
+    link_up(handle: 0x41, to: "02:00:00:00:00:02")
+    version_read(handle: 0x41)
+    expect(hci.await_version(address, 0.05)).to be(false)
+  end
+end
+
+describe "BlueHydra::HciCommand reader thread waits" do
+  let(:pair) { Socket.pair(:UNIX, :SOCK_DGRAM, 0) }
+  let(:hci)  { BlueHydra::HciCommand.new(0) }
+
+  before { %i[debug info warn error].each { |level| allow(BlueHydra.logger).to receive(level) } }
+  after  { hci.close }
+
+  def elapsed
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+
+  it "opens the socket as soon as the controller is restored, not at the next try" do
+    stub_const("BlueHydra::HciCommand::REOPEN_BACKOFF", 30)
+    opens = Queue.new
+    present = false
+    allow(hci).to receive(:open_socket) do
+      opens << present
+      present ? pair[0] : raise("bind failed")
+    end
+    hci.start
+    expect(opens.pop(timeout: 2)).to be(false)
+    present = true
+    hci.controller_restored
+    expect(opens.pop(timeout: 1)).to be(true)
+  end
+
+  it "ends at once on close while nothing arrives" do
+    allow(hci).to receive(:open_socket).and_return(pair[0])
+    hci.start
+    sleep 0.1
+    expect(elapsed { hci.close }).to be < 0.3
+  end
+end

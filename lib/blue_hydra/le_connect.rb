@@ -102,9 +102,11 @@ module BlueHydra
     # advertising interval, not just a round trip.
     DEFAULT_CONNECT_TIMEOUT = 4
 
-    # How long to hold a connected link open before closing, giving HciCommand's
+    # Most a connected link is held open before closing, giving HciCommand's
     # Read Remote Version Information time to complete on it. The command is
-    # issued at link-up, so this only has to cover the exchange itself.
+    # issued at link-up, so this only has to cover the exchange itself, and the
+    # hold ends with it (+version_read+). Closing our socket does not drop a link
+    # a GATT walk is about to use: the kernel keeps one with no user for 2 s.
     DEFAULT_LINK_HOLD = 1.0
 
     # How long to wait for a killed straggler to actually die. Deliberately short:
@@ -188,18 +190,22 @@ module BlueHydra
     # == Parameters
     #   hci_index       :: controller index (the N in hciN)
     #   connect_timeout :: per-device bound on the connect attempt
-    #   link_hold       :: how long to hold a live link open
+    #   link_hold       :: most seconds to hold a live link open
+    #   version_read    :: callable (address, timeout) that blocks until the
+    #                      link's version read has finished, or nil to hold for
+    #                      all of link_hold (HciCommand#await_version)
     #   gatt_scanner    :: a BlueHydra::GattScanner to hand each raised Link to,
     #                      or nil (gatt_scan false) for no handoff at all
     #   local_identity  :: callable returning the [address, mgmt LE address type]
     #                      to bind to before each connect, or nil to connect
     #                      unbound (BlueHydra::LocalIdentity)
     def initialize(hci_index, connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-                   link_hold: DEFAULT_LINK_HOLD, gatt_scanner: nil,
+                   link_hold: DEFAULT_LINK_HOLD, version_read: nil, gatt_scanner: nil,
                    local_identity: -> { [BlueHydra::LOCAL_ADAPTER_ADDRESS, BlueHydra::Mgmt::LE_PUBLIC] })
       @index           = hci_index
       @connect_timeout = connect_timeout
       @link_hold       = link_hold
+      @version_read    = version_read
       @gatt_scanner    = gatt_scanner
       @local_identity  = local_identity
     end
@@ -315,7 +321,7 @@ module BlueHydra
       outcome = attempt_connect(sock, sockaddr(address, address_type))
       if outcome == :connected
         handoff_to_gatt(address, address_type)
-        hold_link
+        hold_link(address)
       end
       outcome
     rescue IOError, SystemCallError => e
@@ -422,9 +428,14 @@ module BlueHydra
       false
     end
 
-    # Extracted so tests do not have to actually sleep.
-    def hold_link
-      sleep @link_hold
+    def hold_link(address)
+      return sleep(@link_hold) unless @version_read
+      started  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      finished = @version_read.call(address, @link_hold)
+      BlueHydra.logger.debug(
+        format("le_connect: held %s for %.2fs, version read %s", address,
+               Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, finished ? "finished" : "not seen")
+      )
     end
 
     # Extracted so unit tests can inject a fake socket. SOCK_RAW, not
