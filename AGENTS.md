@@ -42,6 +42,8 @@ next cycle.
   a backstop, not a poll.
   - Wait so that the event ends the wait early: `ConditionVariable#wait` with a
     timeout, `IO.select` with a timeout, or `Queue#pop(timeout:)`.
+  - A thread with several sources of work waits on a `WakeSignal`: read its
+    count, look for work, then wait past that count, so no ring is lost.
   - Don't use a sleep loop that checks a flag.
 - **Keep the hot loop avoidance sleeps,** at 0.1 s or more. They stop a loop
   whose work ends or fails at once from spinning; they are not polls.
@@ -73,8 +75,8 @@ across.
 | chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
-| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore at the next scan tick or phase | |
-| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
+| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm; runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |

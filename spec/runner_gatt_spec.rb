@@ -964,19 +964,23 @@ describe "BlueHydra::Runner GATT integration" do
         expect(runner).to have_received(:refresh_le_identity).once
       end
 
-      it "runs at every scan-phase tick" do
+      it "runs at every scan-phase pass" do
         runner.auto_connect_list = {}
         allow(runner).to receive(:service_le_info_scans)
         allow(runner).to receive(:process_connection_events)
         allow(runner).to receive(:fill_auto_connect)
-        ticks = 0
-        allow(runner).to receive(:refresh_le_identity_if_restored) { ticks += 1 }
-        allow(runner).to receive(:sleep) { |_s| runner.auto_connect_list = { "x" => {} } if ticks == 2 }
         stub_const("BlueHydra::Runner::CONNECT_PENDING_LIMIT", 1)
+        stub_const("BlueHydra::Runner::MIN_SCAN_TIME", 0)
+        wake  = runner.instance_variable_get(:@discovery_wake)
+        ticks = 0
+        allow(runner).to receive(:refresh_le_identity_if_restored) do
+          ticks += 1
+          runner.auto_connect_list = { "x" => {} } if ticks == 3
+          wake.ring
+        end
 
         runner.scan_phase(60)
 
-        expect(runner).to have_received(:sleep).exactly(3).times
         expect(ticks).to eq(3)
       end
     end

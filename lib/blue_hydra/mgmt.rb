@@ -344,6 +344,7 @@ module BlueHydra
       # Runner installs one (it only does so with gatt_scan on), and nil leaves
       # connection-event handling exactly as it was before the GATT feature.
       @on_device_connected    = nil
+      @on_connection_event    = nil
       @discovery_address_type = nil
       # Discovery is the default resting state. This flag, when set, tells the
       # reader thread NOT to re-arm discovery (a deliberate connect window);
@@ -502,6 +503,11 @@ module BlueHydra
     # Readable so the Runner specs can confirm what was installed: a Proc
     # with gatt_scan on, nil with it off (Requirement 2.13).
     attr_accessor :on_device_connected
+
+    # A callable taking nothing, run on the reader thread after each event put
+    # on connection_events, so the thread that drains the queue can wait for
+    # it. Same limits as on_device_connected: no blocking, no mgmt command.
+    attr_accessor :on_connection_event
 
     # Sequence number of the last event queued on connection_events (0 before
     # the first). Each event carries its own as :seq, so the discovery thread
@@ -1624,6 +1630,7 @@ module BlueHydra
         # the discovery thread must find the :connected event queued regardless
         # of what the callback does (or raises).
         notify_device_connected(address) if le && event == EV_DEVICE_CONNECTED
+        notify_connection_event
         # The kernel stopped discovery for an LE connect (hci_le_create_conn_sync
         # disables the scan) and either outcome means it is done with the radio.
         pay_owed_rearm if le && event != EV_DEVICE_DISCONNECTED
@@ -1665,6 +1672,12 @@ module BlueHydra
       callback.call(address)
     rescue => e
       BlueHydra.logger.error("mgmt: on_device_connected callback for #{address} raised #{e.class}: #{e.message}")
+    end
+
+    def notify_connection_event
+      @on_connection_event&.call
+    rescue => e
+      BlueHydra.logger.error("mgmt: on_connection_event callback raised #{e.class}: #{e.message}")
     end
 
     # Keep the link-up set (see link_up?) in step with one connection-lifecycle

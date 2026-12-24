@@ -456,6 +456,7 @@ end
 
 require 'blue_hydra/chunker'
 require 'blue_hydra/connect_tracker'
+require 'blue_hydra/wake_signal'
 require 'blue_hydra/mgmt'
 require 'blue_hydra/hci_command'
 require 'blue_hydra/l2ping'

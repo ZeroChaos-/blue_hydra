@@ -161,6 +161,9 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     controllers only; see item 27.
   - A skipped discovery re-arm is sent on the connection outcome or command
     reply that ends the reason (`owed-sent`), not 2 s later by the watchdog.
+  - The result thread wakes on a result, and the scan and connect phases on a
+    queued LE info scan, a connection event or a restore. The l2ping query
+    moved into the 30 s device sweep; it ran every second.
 
 
 ================================================================================

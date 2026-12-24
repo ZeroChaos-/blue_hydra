@@ -948,6 +948,17 @@ describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
       expect(sent).to eq([0, 0])
     end
   end
+
+  it "calls on_connection_event after each queued connection event, and survives it raising" do
+    allow(BlueHydra.logger).to receive(:error)
+    depths = []
+    mgmt.on_connection_event = -> { depths << mgmt.connection_events.size; raise "boom" }
+    params = BlueHydra::Mgmt.pack_address("02:00:00:00:00:01") + [BlueHydra::Mgmt::LE_PUBLIC, 0].pack("CC")
+    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, params, 0)
+    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED, params, 0)
+    expect(depths).to eq([1, 2])
+    expect(BlueHydra.logger).to have_received(:error).with(/on_connection_event callback raised/).twice
+  end
 end
 
 # The discovery-off budget has to be measured against the kernel's own state. A

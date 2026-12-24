@@ -75,6 +75,9 @@ module BlueHydra
       # Serialises btmon restarts (follow_controller, on the Mgmt presence
       # watcher) with stop, so a restore during shutdown starts no new btmon.
       @btmon_mutex = Mutex.new
+      # What scan_phase and connect_phase wait on: rung for a queued LE info
+      # scan, a connection event and a controller restore.
+      @discovery_wake = BlueHydra::WakeSignal.new
     end
 
     # Start the runner after being initialized
@@ -573,10 +576,14 @@ module BlueHydra
     # added ONLY here, while discovering. No TTL sweep - the list accumulates
     # freshly-requested advertisers up to CONNECT_PENDING_LIMIT; overflow waits
     # (never dropped) in le_pending for the next round.
+    #
+    # A full list ends the phase early, but not before MIN_SCAN_TIME: with a
+    # backlog the list is full on the first pass, and every cycle would
+    # otherwise go straight to its CONNECT phase without scanning.
     def scan_phase(seconds)
-      deadline = Time.now + seconds
-      while Time.now < deadline
-        sleep 1
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      loop do
+        seen = @discovery_wake.count
         refresh_le_identity_if_restored
         service_le_info_scans
 
@@ -590,7 +597,12 @@ module BlueHydra
         process_connection_events
 
         fill_auto_connect
-        break if self.auto_connect_list.size >= CONNECT_PENDING_LIMIT
+
+        full      = self.auto_connect_list.size >= CONNECT_PENDING_LIMIT
+        scanned   = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        remaining = (full ? [MIN_SCAN_TIME, seconds].min : seconds) - scanned
+        break if remaining <= 0
+        @discovery_wake.wait(seen, remaining)
       end
     end
 
@@ -605,10 +617,12 @@ module BlueHydra
       disable_scan_before_connect # sets @discovery_suppressed + Stop Discovery
       deadline = Time.now + DISCOVERY_OFF_BUDGET
       loop do
+        seen = @discovery_wake.count
         process_connection_events
         break if self.auto_connect_list.empty? # primary exit: all queries done
-        break if Time.now >= deadline          # safety net
-        sleep 0.1
+        remaining = deadline - Time.now
+        break if remaining <= 0                # safety net
+        @discovery_wake.wait(seen, remaining)
       end
       clear_auto_connect
       BlueHydra.logger.debug("connect_phase: took %.2fs" % (Time.now - started))
@@ -664,9 +678,9 @@ module BlueHydra
       end
     end
 
-    # On the discovery thread, at cycle start, every scan tick and before each
-    # connect phase, so walks and connects bind to the restored controller's
-    # identity soon after a restore.
+    # On the discovery thread, at cycle start, every scan pass (a restore wakes
+    # it) and before each connect phase, so walks and connects bind to the
+    # restored controller's identity soon after a restore.
     def refresh_le_identity_if_restored
       refresh_le_identity if mgmt.controller_generation != @le_identity_generation
     end
@@ -796,6 +810,8 @@ module BlueHydra
     DISCOVERY_OFF_BUDGET = 7
     # Max devices we admit into a single CONNECT phase (<= AUTO_CONNECT_LIMIT).
     CONNECT_PENDING_LIMIT = AUTO_CONNECT_LIMIT
+    # Least time (seconds) a SCAN phase lasts; see scan_phase.
+    MIN_SCAN_TIME = 1
     # Pause (seconds) in the discovery loop so that cycles which end at once
     # cannot spin.
     HOT_LOOP_PAUSE = 0.1
@@ -1530,7 +1546,11 @@ module BlueHydra
                                           address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
                                           identify: ->(index) { BlueHydra::ControllerKey.read(index) })
           self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
-          self.mgmt.on_controller_restored = ->(index) { follow_controller(index) }
+          self.mgmt.on_controller_restored = lambda do |index|
+            follow_controller(index)
+            @discovery_wake.ring
+          end
+          self.mgmt.on_connection_event = -> { @discovery_wake.ring }
 
           # Dedicated raw-HCI reader that issues Read Remote Version Information
           # for each LE connection the kernel opens (the kernel auto-reads LE
@@ -1907,6 +1927,7 @@ module BlueHydra
         queue.push({command: command, address: address, le_address_type: le_address_type})
         self.query_history[track_addr][mode] = Time.now.to_i
         BlueHydra::GattTracker.hash_retry_connect_issued(address) if mode == :le
+        @discovery_wake.ring if mode == :le
       end
     end
 
@@ -2183,16 +2204,53 @@ module BlueHydra
     # keeps the figure accurate no matter how long the window really was.
     #
     # This is called both from the busy inner loop, so it refreshes mid-burst,
-    # and from the idle outer loop, so the rate falls to 0 during silence. It is
-    # a no-op until the window elapses, so calling it from both places is safe
-    # and never double counts.
+    # and from the outer loop, which result_wait wakes when a window ends, so
+    # the rate falls to 0 during silence. It is a no-op until the window
+    # elapses, so calling it from both places is safe and never double counts.
     def update_processing_speed
-      # 10 == processing speed sampling window in seconds
       now = Time.now.to_i
-      return if (now - @processing_timer) < 10
+      return if (now - @processing_timer) < PROCESSING_SPEED_WINDOW
       self.processing_speed = @processing_tracker.to_f / (now - @processing_timer)
       @processing_tracker   = 0
       @processing_timer     = now
+    end
+
+    # Processing speed sampling window in seconds.
+    PROCESSING_SPEED_WINDOW = 10
+
+    # Seconds between sweeps for devices to l2ping or mark offline. Both go by
+    # last_seen ages measured in minutes.
+    DEVICE_SWEEP_INTERVAL = 30
+
+    # How long the result thread may wait for a result before something else it
+    # does is due. Never below HOT_LOOP_PAUSE, so an overdue job cannot spin it.
+    def result_wait(last_sweep)
+      now = Time.now.to_i
+      due = [@processing_timer + PROCESSING_SPEED_WINDOW, last_sweep.to_i + DEVICE_SWEEP_INTERVAL].min
+      [due - now, HOT_LOOP_PAUSE].max
+    end
+
+    # Queue an l2ping for online classic devices last seen more than 7 and
+    # less than 15 minutes ago. The window is in the query so that only those
+    # are loaded.
+    def queue_l2pings
+      BlueHydra::Device.all(
+        classic_mode:    true,
+        status:          "online",
+        :last_seen.lt => (Time.now.to_i - (60 * 7)),
+        :last_seen.gt => (Time.now.to_i - (60 * 15))
+      ).each do |device|
+        self.query_history[device.address] ||= {}
+        if (Time.now.to_i - (60 * 7)) >= self.query_history[device.address][:l2ping].to_i
+
+          l2ping_queue.push({
+            command: :l2ping,
+            address: device.address
+          })
+
+          self.query_history[device.address][:l2ping] = Time.now.to_i
+        end
+      end
     end
 
     def start_result_thread
@@ -2208,11 +2266,11 @@ module BlueHydra
 
           last_sync = Time.now
 
-          # track the last time we swept the db for timed out devices so we can
-          # throttle that sweep instead of running it on every queue drain
-          last_offline_sweep = Time.now
+          last_device_sweep = Time.now
 
           loop do
+            result = result_queue.pop(timeout: result_wait(last_device_sweep))
+
             # 1 day in seconds == 24 * 60 * 60 == 86400
             # daily sync
             if Time.now.to_i - 86400 >=  last_sync.to_i
@@ -2220,32 +2278,7 @@ module BlueHydra
               last_sync = Time.now
             end
 
-            unless BlueHydra.config["file"]
-              # if their last_seen value is > 7 minutes ago and not > 15 minutes ago
-              #   l2ping them :  "l2ping -c 3 result[:address]"
-              # constrain the last_seen window (and online status) in SQL rather
-              # than loading every classic device and filtering in Ruby on the
-              # hot path.
-              BlueHydra::Device.all(
-                classic_mode:    true,
-                status:          "online",
-                :last_seen.lt => (Time.now.to_i - (60 * 7)),
-                :last_seen.gt => (Time.now.to_i - (60 * 15))
-              ).each do |device|
-                self.query_history[device.address] ||= {}
-                if (Time.now.to_i - (60 * 7)) >= self.query_history[device.address][:l2ping].to_i
-
-                  l2ping_queue.push({
-                    command: :l2ping,
-                    address: device.address
-                  })
-
-                  self.query_history[device.address][:l2ping] = Time.now.to_i
-                end
-              end
-            end
-
-            until result_queue.empty?
+            while result
               if BlueHydra.daemon_mode
                 queue_depth = result_queue.length
                 if queue_depth > 250
@@ -2257,8 +2290,6 @@ module BlueHydra
                   end
                 end
               end
-
-              result = result_queue.pop
 
               # refresh the speed mid-burst so the figure stays accurate while
               # results are actively flowing
@@ -2331,16 +2362,14 @@ module BlueHydra
               else
                 BlueHydra.logger.warn("Device without address #{JSON.generate(result)}")
               end
+
+              result = result_queue.pop(timeout: 0)
             end
 
-            # sweep for timed out devices periodically rather than on every
-            # queue drain. Device timeouts are measured in minutes, so a 30s
-            # sweep keeps statuses fresh while avoiding a constant full rescan
-            # of the device table on the hot path.
-            # 30 == sweep interval in seconds
-            if Time.now.to_i - 30 >= last_offline_sweep.to_i
+            if Time.now.to_i - DEVICE_SWEEP_INTERVAL >= last_device_sweep.to_i
+              queue_l2pings unless BlueHydra.config["file"]
               BlueHydra::Device.mark_old_devices_offline
-              last_offline_sweep = Time.now
+              last_device_sweep = Time.now
             end
 
             self.stunned = false
@@ -2349,9 +2378,6 @@ module BlueHydra
             # skipped when the queue is empty) so the speed falls to 0 instead
             # of freezing at the last busy value
             update_processing_speed
-
-            # only sleep if we still have nothing to do, seconds count
-            sleep 1 if result_queue.empty?
           end
 
         rescue => e
