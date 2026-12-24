@@ -164,6 +164,9 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   - The result thread wakes on a result, and the scan and connect phases on a
     queued LE info scan, a connection event or a restore. The l2ping query
     moved into the 30 s device sweep; it ran every second.
+  - stop ends the pipeline in order and joins the result thread. It used to
+    poll for an empty queue, which was already true while the last result was
+    being written.
 
 
 ================================================================================

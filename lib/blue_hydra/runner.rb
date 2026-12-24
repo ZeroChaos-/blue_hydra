@@ -427,21 +427,7 @@ module BlueHydra
         end
       end
 
-      stop_condition = Proc.new do
-        [nil, false].include?(result_thread.status) ||
-        [nil, false].include?(parser_thread.status) ||
-        self.result_queue.empty?
-      end
-
-      # clear queue...
-      until stop_condition.call
-        unless self.cui_thread
-          BlueHydra.logger.info("Remaining queue depth: #{self.result_queue.length}")
-          sleep 5
-        else
-          sleep 1
-        end
-      end
+      drain_pipeline
 
       # flush any remaining accumulated device sync counts to Stream Builder
       # so the final partial interval is not lost on shutdown
@@ -474,6 +460,47 @@ module BlueHydra
       self.info_scan_queue    = nil
       self.le_info_scan_queue = nil
       self.l2ping_queue       = nil
+    end
+
+    # Put on result_queue at shutdown, behind the last result.
+    RESULTS_END = :results_end
+
+    # How often (seconds) the shutdown drain logs the queue depth, and how long
+    # a stage may go without taking anything off its queue before it is given
+    # up as wedged. A working stage is never cut short: in file mode most of the
+    # capture is still queued when stop is called.
+    DRAIN_REPORT = 5
+    DRAIN_STALL  = 60
+
+    # Let the chunker, the parser and the result thread finish their queues in
+    # that order, so that nothing is added behind a stage that has ended.
+    # Closing a queue hands its reader the entries left and then nil.
+    def drain_pipeline
+      self.raw_queue.close if self.raw_queue
+      drain_stage("raw_queue", self.raw_queue, self.chunker_thread)
+      self.chunk_queue.close if self.chunk_queue
+      drain_stage("chunk_queue", self.chunk_queue, self.parser_thread)
+      self.result_queue.push(RESULTS_END) if self.result_thread
+      drain_stage("result_queue", self.result_queue, self.result_thread)
+    end
+
+    # Wait for +thread+ to work off +queue+ and end. One that has already died
+    # ends the wait at once.
+    def drain_stage(name, queue, thread)
+      return unless thread
+      depth   = queue.length
+      stalled = 0
+      until thread.join(DRAIN_REPORT)
+        remaining = queue.length
+        BlueHydra.logger.info("Remaining #{name} depth: #{remaining}") unless self.cui_thread
+        stalled = remaining < depth ? 0 : stalled + DRAIN_REPORT
+        depth   = remaining
+        next if stalled < DRAIN_STALL
+        BlueHydra.logger.error("Nothing taken off #{name} for #{stalled}s, exiting with #{remaining} entries left")
+        thread.kill
+        thread.join(1)
+        break
+      end
     end
 
     # Start the thread which runs the specified command
@@ -1943,6 +1970,7 @@ module BlueHydra
               self.chunk_queue
             )
             chunker.chunk_it_up
+            break if self.raw_queue.closed? # stop has ended the pipeline
           rescue => e
             BlueHydra.logger.error("Chunker thread #{e.message}")
             e.backtrace.each do |x|
@@ -1971,9 +1999,8 @@ module BlueHydra
           @rssi_data ||= {} if BlueHydra.signal_spitter
 
           # get the chunks and parse them, track history, update CUI and push
-          # to data processing thread. The pop blocks: nothing closes
-          # chunk_queue or pushes nil onto it, so the loop runs until this
-          # thread is killed at stop. Per chunk, after the parse and the
+          # to data processing thread. The pop blocks; the loop ends when stop
+          # closes chunk_queue (drain_pipeline). Per chunk, after the parse and the
           # result push: GATT Device Names waiting on cui_name_queue are
           # applied to the CUI table (drain_cui_names), then expired table rows
           # are deleted (prune_cui_status, at most once per 60 s). Both run
@@ -2267,8 +2294,9 @@ module BlueHydra
           last_sync = Time.now
 
           last_device_sweep = Time.now
+          ending            = false
 
-          loop do
+          until ending
             result = result_queue.pop(timeout: result_wait(last_device_sweep))
 
             # 1 day in seconds == 24 * 60 * 60 == 86400
@@ -2279,6 +2307,11 @@ module BlueHydra
             end
 
             while result
+              if result.equal?(RESULTS_END)
+                ending = true
+                break
+              end
+
               if BlueHydra.daemon_mode
                 queue_depth = result_queue.length
                 if queue_depth > 250
@@ -2366,7 +2399,7 @@ module BlueHydra
               result = result_queue.pop(timeout: 0)
             end
 
-            if Time.now.to_i - DEVICE_SWEEP_INTERVAL >= last_device_sweep.to_i
+            if !ending && Time.now.to_i - DEVICE_SWEEP_INTERVAL >= last_device_sweep.to_i
               queue_l2pings unless BlueHydra.config["file"]
               BlueHydra::Device.mark_old_devices_offline
               last_device_sweep = Time.now

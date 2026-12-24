@@ -121,4 +121,77 @@ describe "BlueHydra::Runner event-driven waits" do
       expect(runner.l2ping_queue.pop).to eq(command: :l2ping, address: address)
     end
   end
+
+  describe "#stop" do
+    before do
+      runner.btmon_thread   = Thread.new {}
+      runner.raw_queue      = Queue.new
+      runner.chunk_queue    = Queue.new
+      runner.cui_name_queue = Queue.new
+      runner.mgmt           = nil
+      runner.cui_status     = {}
+      allow(BlueHydra::StreamBuilder).to receive(:flush_device_sync_counts!)
+      allow(BlueHydra).to receive(:no_db).and_return(false)
+    end
+
+    it "lets the result thread finish the write it is in, and every queued result" do
+      written = []
+      allow(runner).to receive(:apply_gatt_walk_result) { |result| sleep 0.3; written << result[:n] }
+      runner.start_result_thread
+      3.times { |n| runner.result_queue.push(gatt_walk: true, n: n) }
+      sleep 0.7 # the queue is empty and the last write under way
+
+      started = mono
+      runner.stop
+
+      expect(written).to eq([0, 1, 2])
+      expect(mono - started).to be < 1
+    end
+
+    it "takes what the chunker and parser still hold through to the result thread" do
+      written = Queue.new
+      device  = double(address: address, le_mode: false, classic_mode: false)
+      allow(BlueHydra::Device).to receive(:update_or_create_from_result) { |result| written << result[:address]; device }
+      runner.start_result_thread
+      runner.start_parser_thread
+      runner.start_chunker_thread
+      2.times do |n|
+        runner.raw_queue.push(["> HCI Event: Role Change (0x12) plen 8      2015-12-10 11:31:08.667931\r\n",
+                               "        Address: 02:00:00:00:02:0#{n} (Apple)\r\n"])
+      end
+
+      runner.stop
+
+      # a chunk is only complete when the next one starts, so the second stays
+      expect(written.size).to eq(1)
+      expect(written.pop).to eq(["02:00:00:00:02:00"])
+    end
+
+    it "gives up on a result thread that finishes nothing" do
+      stub_const("BlueHydra::Runner::DRAIN_REPORT", 0.05)
+      stub_const("BlueHydra::Runner::DRAIN_STALL", 0.2)
+      runner.result_thread = Thread.new { sleep }
+      started = mono
+      runner.stop
+      expect(mono - started).to be < 2
+      expect(BlueHydra.logger).to have_received(:error).with(/Nothing taken off result_queue/)
+    end
+
+    # File mode calls stop with most of the capture still in raw_queue.
+    it "does not cut short a stage that is still working its queue off" do
+      stub_const("BlueHydra::Runner::DRAIN_REPORT", 0.05)
+      stub_const("BlueHydra::Runner::DRAIN_STALL", 0.2)
+      taken = 0
+      20.times { |n| runner.chunk_queue.push(n) }
+      runner.parser_thread = Thread.new do
+        while runner.chunk_queue.pop
+          sleep 0.04
+          taken += 1
+        end
+      end
+      runner.stop
+      expect(taken).to eq(20)
+      expect(BlueHydra.logger).not_to have_received(:error)
+    end
+  end
 end

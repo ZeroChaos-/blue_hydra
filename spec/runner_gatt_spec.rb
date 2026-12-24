@@ -160,7 +160,7 @@ module RunnerGattHarness
     end
   end
 
-  # What Runner#stop kills and joins. status nil reads as a thread that has
+  # What Runner#stop kills and joins. join returning reads as a thread that has
   # exited, which ends the result-queue drain at once.
   class FakeThread
     def initialize(name, order)
@@ -1218,7 +1218,9 @@ describe "BlueHydra::Runner GATT integration" do
       runner.chunker_thread   = RunnerGattHarness::FakeThread.new(:chunker, order)
       runner.parser_thread    = RunnerGattHarness::FakeThread.new(:parser, order)
       runner.result_thread    = RunnerGattHarness::FakeThread.new(:result, order)
-      allow(runner).to receive(:sleep)
+      runner.raw_queue        = Queue.new
+      runner.chunk_queue      = Queue.new
+      runner.result_queue     = Queue.new
       allow(BlueHydra::StreamBuilder).to receive(:flush_device_sync_counts!)
     end
 
@@ -1235,6 +1237,7 @@ describe "BlueHydra::Runner GATT integration" do
         [:scanner, :shutdown],
         [:mgmt, :set_powered, false], [:mgmt, :set_powered, true],
         [:mgmt, :close], [:hci, :close],
+        [:chunker, :join], [:parser, :join], [:result, :join],
         [:chunker, :kill], [:parser, :kill], [:result, :kill]
       ])
       expect(logs(:error)).to be_empty
