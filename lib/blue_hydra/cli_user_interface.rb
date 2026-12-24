@@ -197,9 +197,40 @@ HELP
       console.winsize.first
     end
 
+    # Seconds between redraws with no key pressed. The table shows ages in
+    # seconds, so it changes without any event.
+    REDRAW_INTERVAL = 1
+
+    # Least pause (seconds) between passes, so that nothing readable at once,
+    # held keys included, can spin the loop.
+    HOT_LOOP_PAUSE = 0.1
+
+    # Run the block with +input+ delivering each key as it is pressed, unechoed,
+    # and put the terminal back afterwards. intr: true keeps Ctrl-C and output
+    # processing working.
+    def with_keyboard(input, &block)
+      input.tty? ? input.raw(intr: true, &block) : yield(input)
+    end
+
+    # Wait for a key, a resize or the next redraw. Returns the key, nil if there
+    # was none, or :closed when +input+ has ended.
+    def next_key(input, resize)
+      ready, = IO.select([input, resize.io].compact, nil, nil, REDRAW_INTERVAL)
+      return nil unless ready
+      resize.clear if ready.include?(resize.io)
+      return nil unless input && ready.include?(input)
+      key = input.read_nonblock(1, exception: false)
+      key == :wait_readable ? nil : key || :closed
+    rescue SystemCallError, IOError
+      :closed
+    end
+
     # the main work loop which prints the actual data to screen
-    def cui_loop
-      reset         = false # determine if we need to reset the loop by restarting method
+    def cui_loop(input = STDIN)
+      with_keyboard(input) { draw_loop(input) }
+    end
+
+    def draw_loop(keyboard)
       paused        = false
       sort        ||= :_seen # default sort attribute
       filter_mode   = BlueHydra.config["ui_inc_filter_mode"]
@@ -232,23 +263,11 @@ HELP
         end
       end
 
-      # figure out the terminal height
-      max_height = terminal_height
-      until reset do
-        trap("SIGWINCH") do
-          # when we we get SIGWINCH we want to reset the display so we break
-          # the loop and call this method again recursively at the end
-          reset = true
-        end
+      resize = BlueHydra::WakePipe.new
+      trap("SIGWINCH") { resize.ring }
 
-        # read 1 character from standard in
-        begin
-          system('stty raw -echo')
-          input = STDIN.read_nonblock(1) rescue nil
-        ensure
-          system('stty -raw echo')
-        end
-
+      input = nil
+      loop do
         # handle the input character
         case
         when " " == input
@@ -343,7 +362,7 @@ HELP
         # render the cui with and get back list of currently sortable keys for
         # next iteration of loop
         unless paused
-          sortable_keys = render_cui(max_height,sort,order,printable_keys,filter_mode)
+          sortable_keys = render_cui(terminal_height,sort,order,printable_keys,filter_mode)
         end
         if sortable_keys.nil? || !sortable_keys.include?(sort)
           # if we have remove the column we were sorting on
@@ -351,12 +370,10 @@ HELP
           sort = :_seen
         end
 
-        sleep 0.2
+        sleep HOT_LOOP_PAUSE
+        input = next_key(keyboard, resize)
+        keyboard = nil if input == :closed
       end
-
-      # once reset has been triggered we need to reset this method so
-      # we just call it again on top of itself
-      cui_loop
     end
 
     # this method gets called over and over in the cui loop to print the data
