@@ -1673,6 +1673,46 @@ describe "BlueHydra::Mgmt discovery re-arm watchdog" do
     expect(mgmt.rearm_watchdog_count).to eq(1)
     expect(mgmt.rearm_count).to eq(2)
   end
+
+  # The reader thread's select timeout.
+  describe "the wait for it" do
+    def wait
+      mgmt.send(:watchdog_wait)
+    end
+
+    it "is until the watchdog is due" do
+      discovery_stopped(0.5)
+      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::REARM_MIN_INTERVAL - 0.5)
+      mgmt.instance_variable_set(:@last_rearm_at, Time.now)
+      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::REARM_MIN_INTERVAL)
+    end
+
+    it "never spins once it is due" do
+      discovery_stopped(30)
+      expect(wait).to eq(BlueHydra::Mgmt::WATCHDOG_MIN_WAIT)
+      mgmt.instance_variable_set(:@pending_opcode, BlueHydra::Mgmt::CMD_ADD_DEVICE)
+      expect(wait).to eq(BlueHydra::Mgmt::WATCHDOG_BUSY_WAIT)
+    end
+
+    it "has no end while the watchdog has nothing to do" do
+      discovery_stopped(30, suppressed: true)
+      expect(wait).to be_nil
+      discovery_stopped(30)
+      mgmt.instance_variable_set(:@discovering, true)
+      expect(wait).to be_nil
+      mgmt.instance_variable_set(:@discovering, false)
+      mgmt.instance_variable_set(:@discovery_address_type, nil)
+      expect(wait).to be_nil
+    end
+  end
+
+  it "owes the re-arm, and does not count one, while a command is in flight" do
+    discovery_stopped(30)
+    mgmt.instance_variable_set(:@pending_opcode, BlueHydra::Mgmt::CMD_ADD_DEVICE)
+    watchdog
+    expect(mgmt.rearm_watchdog_count).to eq(0)
+    expect(mgmt.instance_variable_get(:@rearm_owed)).to be(true)
+  end
 end
 
 # restart_discovery cannot await its own reply - the reader thread is what

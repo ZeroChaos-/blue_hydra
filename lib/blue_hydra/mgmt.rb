@@ -271,8 +271,15 @@ module BlueHydra
     # in `rfkill list`.
     RFKILL_RESET_CONTROLLER_ABSENT = 187
 
-    # how long the reader thread blocks in select before re-checking @running
-    READER_POLL = 0.5
+    # Bound (seconds) on waiting for each of our threads to end in #close.
+    CLOSE_JOIN_TIMEOUT = 2
+
+    # Pause (seconds) after an error, and the shortest wait for a watchdog
+    # re-arm that is due, without and with a command in flight, so that neither
+    # loop can spin.
+    PRESENCE_ERROR_PAUSE = 0.5
+    WATCHDOG_MIN_WAIT    = 0.1
+    WATCHDOG_BUSY_WAIT   = 0.5
 
     # Minimum gap between reader-thread discovery re-arms.
     #
@@ -353,6 +360,9 @@ module BlueHydra
       # A start_discovery call is under way, possibly held for an absent
       # controller; see resume_discovery_after_return.
       @discovery_starting     = false
+      # Ends the reader thread's select: at #close, and after a restore, which
+      # can make the watchdog due.
+      @reader_wake            = BlueHydra::WakePipe.new
       # Shutdown intent, set once by #stopping! and never cleared - unlike
       # @discovery_suppressed, which start_discovery clears. The reader thread
       # outlives the decision to stop (it has to, so the shutdown reset's own
@@ -837,8 +847,9 @@ module BlueHydra
     def close
       @running = false
       @index_mutex.synchronize { @index_cv.broadcast }
+      @reader_wake.ring
       [@reader_thread, @presence_thread].each do |thread|
-        thread.join(READER_POLL * 4) if thread && thread != Thread.current
+        thread.join(CLOSE_JOIN_TIMEOUT) if thread && thread != Thread.current
       end
       @reader_thread   = nil
       @presence_thread = nil
@@ -1018,7 +1029,7 @@ module BlueHydra
         loop do
           raise ControllerAbsentError.new(monotonic_now - @absent_since) if @presence == :gone
           return @controller_generation if ready_locked? || !@running
-          @index_cv.wait(@index_mutex, READER_POLL)
+          @index_cv.wait(@index_mutex)
         end
       end
     end
@@ -1077,7 +1088,7 @@ module BlueHydra
           break unless handle_absence(*absence)
         rescue => e
           BlueHydra.logger.error("mgmt presence watcher: #{e.class}: #{e.message}")
-          sleep READER_POLL
+          sleep PRESENCE_ERROR_PAUSE
         end
       end
     end
@@ -1120,7 +1131,7 @@ module BlueHydra
             return [@absent_since, !removed_at.nil?]
           end
           @index_cv.broadcast if dropped
-          @index_cv.wait(@index_mutex, READER_POLL)
+          @index_cv.wait(@index_mutex)
         end
       end
     end
@@ -1137,6 +1148,7 @@ module BlueHydra
         @index_cv.broadcast
         @index
       end
+      @reader_wake.ring
       controller_restored(index)
       true
     rescue ControllerAbsentError => e
@@ -1459,8 +1471,9 @@ module BlueHydra
         sock = @sock
         break unless sock
         begin
-          ready = IO.select([sock], nil, nil, READER_POLL)
-          data  = ready ? sock.recv(4096) : nil
+          ready, = IO.select([sock, @reader_wake.io], nil, nil, watchdog_wait)
+          @reader_wake.clear if ready&.include?(@reader_wake.io)
+          data = ready&.include?(sock) ? sock.recv(4096) : nil
         rescue IOError, SystemCallError
           # socket was closed/reopened under us - pick up the new one next pass
           sleep 0.1
@@ -1483,6 +1496,16 @@ module BlueHydra
           BlueHydra.logger.error("mgmt reader watchdog: #{e.message}")
         end
       end
+    end
+
+    # Seconds until rearm_watchdog could have something to do, or nil while it
+    # cannot. What ends a nil wait is a packet (discovery going off, or the reply
+    # to a Start Discovery that ends a connect window) or @reader_wake.
+    def watchdog_wait
+      return nil if @discovering || @discovery_address_type.nil? || !rearm_discovery?
+      since_rearm = @last_rearm_at ? Time.now - @last_rearm_at : REARM_MIN_INTERVAL
+      [REARM_MIN_INTERVAL - discovery_off_for, REARM_MIN_INTERVAL - since_rearm,
+       @pending_opcode ? WATCHDOG_BUSY_WAIT : WATCHDOG_MIN_WAIT].max
     end
 
     # Safety net for a discovery re-arm that was lost.
@@ -1510,10 +1533,11 @@ module BlueHydra
       return if discovery_off_for < REARM_MIN_INTERVAL
 
       # Gate on the same interval restart_discovery enforces, so the watchdog never
-      # burns a rate-limited call. Without this it would fire every READER_POLL and
+      # burns a rate-limited call. Without this it would fire on every pass and
       # inflate rearm_skipped_count, which exists to signal a connect fighting the
       # scan and would stop meaning that.
       return if @last_rearm_at && (Time.now - @last_rearm_at) < REARM_MIN_INTERVAL
+      return restart_discovery if @pending_opcode # owes it, sends nothing
 
       @rearm_watchdog_count += 1
       BlueHydra.logger.debug(
