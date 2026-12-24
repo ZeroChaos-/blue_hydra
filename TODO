@@ -211,7 +211,17 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     pauses, or the skipped re-arms, brought back alone fail their own. On the
     MT7925, with real devices around, scanning was 31 to 74 % before and 68 to
     75 % after: too few runs and too much in the air to give one figure.
-
+- DataMapper replaced by Sequel (was item 7). A database DataMapper wrote is
+  converted once, whole or not at all, and has a version from then on
+  (README, "The database format"; AGENTS.md, "Database").
+  - Compared on every fixture and 2,500 random results: the same rows and the
+    same Pulse messages. Conversion checked on databases written by the models
+    of 1.7.0, 1.7.15, 1.8.0, 1.9.0, 1.9.14, 1.9.21 and the last DataMapper one.
+  - One update of a device with 100 RSSI values, among 100 and 5,000 devices:
+    4.0 and 8.4 ms with DataMapper, 0.3 and 4.4 ms with Sequel.
+  - bin/blue_hydra --benchmark with spec/fixtures/btmon.stdout, runs of old and
+    new alternated on a machine in use: 210 to 220 chunks/s before and 407 to
+    411 after, database time 0.11 s before and 0.01 s after.
 
 ================================================================================
 Open items
@@ -508,24 +518,6 @@ Open items
   * Out of scope: GATT over BR/EDR, EATT, and private-address correlation via
     Database Hash / identity values (gatt_serial_number, gatt_system_id and
     gatt_device_name are stored so a consumer can do it).
-
---------------------------------------------------------------------------------
-7. Replace DataMapper with sqlite directly (or a faster maintained gem)
---------------------------------------------------------------------------------
-- Context: blue_hydra uses DataMapper (long unmaintained) as its ORM over a
-  SQLite file; it is a performance/maintenance liability and the single-writer
-  result-thread DB rule partly works around its locking.
-- Goal: replace with either the sqlite3 gem + hand-written SQL, or a maintained
-  toolkit that reads/writes the SAME on-disk SQLite file (Sequel is the strongest
-  candidate). MUST preserve the existing file format so existing DBs keep working.
-- Scope: enumerate DataMapper usage (BlueHydra::Device + any others, custom
-  properties/validations, sync-to-pulse queries, migrations/auto_upgrade); map
-  each to the replacement; preserve result-thread-only writes and equivalent
-  query behavior (l2ping-candidate query, last_seen windows). Large,
-  cross-cutting - schedule alone, gate behind the suite.
-- Benchmark before/after with bin/blue_hydra --benchmark (README), both with the
-  same capture on the same idle machine. The replacement has to give the same
-  chunk, write and device counts as DataMapper. No baseline is recorded yet.
 
 --------------------------------------------------------------------------------
 8. Parallelize classic info scans and l2ping/reachability probes (cap 5 total)

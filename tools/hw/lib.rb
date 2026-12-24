@@ -419,20 +419,14 @@ module Hw
     end
 
     def devices
-      require "data_objects"
-      require "do_sqlite3"
-      conn = DataObjects::Connection.new("sqlite3:#{File.join(@dir, 'blue_hydra.db')}")
-      reader = conn.create_command("SELECT * FROM blue_hydra_devices").execute_reader
-      fields = reader.fields
-      rows = []
-      rows << fields.zip(reader.values).to_h while reader.next!
-      rows
+      require "sqlite3"
+      db = SQLite3::Database.new(File.join(@dir, "blue_hydra.db"), readonly: true, results_as_hash: true)
+      db.execute("SELECT * FROM blue_hydra_devices")
     rescue StandardError => e
       Hw.log("#{name}: could not read the database: #{e.message}")
       []
     ensure
-      reader&.close
-      conn&.close
+      db&.close
     end
 
     def cleanup

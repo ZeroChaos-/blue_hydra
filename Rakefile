@@ -24,7 +24,7 @@ desc "Summarize Devices"
 task "summary" do
   BlueHydra::Device.all.each do |dev|
     puts "Device -- #{dev.address}"
-    dev.attributes.each do |name, val|
+    dev.values.each do |name, val|
       next if [:address, :classic_rssi, :le_rssi].include?(name)
       if %w{ 
           classic_features le_features le_flags classic_channels

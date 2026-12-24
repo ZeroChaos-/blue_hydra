@@ -77,7 +77,100 @@ describe BlueHydra::Device do
     expect(second.uuid).to_not eq(first.uuid)
     expect(second.id).to_not be_nil
     # the regenerated uuid is what actually got persisted
-    expect(BlueHydra::Device.get(second.id).uuid).to eq(second.uuid)
+    expect(BlueHydra::Device[second.id].uuid).to eq(second.uuid)
+  end
+
+  describe "what a save writes and syncs" do
+    let(:synced) { [] }
+
+    def device(values = {})
+      BlueHydra::Device.where(address: "02:DE:00:00:00:01").delete
+      record = BlueHydra::Device.new({ address: "02:DE:00:00:00:01" }.merge(values))
+      log = synced
+      record.define_singleton_method(:sync_to_pulse) { |*| log << filthy_attributes.dup }
+      record
+    end
+
+    it "syncs the modes a new device has not been seen in" do
+      device(le_mode: true).save
+      expect(synced.first).to include(:le_mode, :classic_mode)
+    end
+
+    it "does nothing for an unchanged record, or one changed back" do
+      record = device(name: "a")
+      record.save
+      updated_at = record.updated_at
+      synced.clear
+      expect(record.save).to be(true)
+      record.name = "b"
+      record.name = "a"
+      expect(record.save).to be(true)
+      expect(synced).to eq([])
+      expect(record.updated_at).to eq(updated_at)
+    end
+
+    it "does not save an invalid record, and says why" do
+      record = device(last_seen: "soon")
+      record.address = "nowhere"
+      expect(record.save).to be(false)
+      expect(record.errors.keys).to contain_exactly(:address, :last_seen)
+      expect(synced).to eq([])
+    end
+
+    # An embedded NUL in a GATT name reaches here from the remote device.
+    it "stores and finds text as far as its first NUL" do
+      record = device(name: "a\0b", gatt_device_name: "\0")
+      expect(record.save).to be(true)
+      record.name = "it's\0'; DROP TABLE blue_hydra_devices"
+      expect(record.save).to be(true)
+      stored = BlueHydra::Device[record.id]
+      expect([stored.name, stored.gatt_device_name]).to eq(["it's", ""])
+      expect(BlueHydra::Device.first(name: "it's\0x").id).to eq(record.id)
+    end
+
+    it "writes every change on the retry after a uuid collision" do
+      other = BlueHydra::Device.new(address: "02:DE:00:00:00:02")
+      other.save
+      record = device(name: "a")
+      record.save
+      record.name = "b"
+      record.uuid = other.uuid
+      expect(record.save).to be(true)
+      stored = BlueHydra::Device[record.id]
+      expect(stored.name).to eq("b")
+      expect(stored.uuid).not_to eq(other.uuid)
+    end
+  end
+
+  describe ".mark_old_devices_offline" do
+    def seen(minutes, values)
+      BlueHydra::Device.where(address: "02:DE:00:00:00:03").delete
+      record = BlueHydra::Device.new({ address: "02:DE:00:00:00:03", status: "online",
+                                       last_seen: Time.now.to_i - minutes * 60 }.merge(values))
+      record.save
+      record
+    end
+
+    it "takes a device of neither mode offline after 15 minutes, at startup" do
+      record = seen(16, {})
+      BlueHydra::Device.mark_old_devices_offline
+      expect(record.reload.status).to eq("online")
+      BlueHydra::Device.mark_old_devices_offline(true)
+      expect(record.reload.status).to eq("offline")
+      record = seen(14, {})
+      BlueHydra::Device.mark_old_devices_offline(true)
+      expect(record.reload.status).to eq("online")
+    end
+
+    it "deletes a device not updated for two weeks" do
+      record = seen(0, le_mode: true)
+      two_weeks = 14 * 86_400
+      { two_weeks - 60 => 1, two_weeks + 60 => 0 }.each do |age, left|
+        BlueHydra::Device.where(id: record.id).update(updated_at: Time.now - age)
+        BlueHydra::Device.mark_old_devices_offline
+        expect(BlueHydra::Device.where(id: record.id).count).to eq(left)
+      end
+    end
   end
 
   it "sets a uap_lap from an address" do
@@ -575,11 +668,8 @@ describe BlueHydra::Device, "Gatt_Columns" do
       device = BlueHydra::Device.new
       gatt_columns.each do |column|
         expect(device.respond_to?(column)).to eq(true), "#{column} is not an attribute"
-        expect(BlueHydra::Device.properties[column]).to be_a(DataMapper::Property::Text), "#{column} is not Text"
+        expect(BlueHydra::Device.db_schema[column][:db_type]).to eq("TEXT"), "#{column} is not TEXT"
       end
-      # the two lists run to the byte cap, past a Text's 65,535 default
-      expect(BlueHydra::Device.properties[:gatt_service_uuids].length).to eq(max_bytes)
-      expect(BlueHydra::Device.properties[:gatt_characteristics].length).to eq(max_bytes)
     end
 
     # The allowlists in update_or_create_from_result decide which result keys
@@ -660,7 +750,7 @@ describe BlueHydra::Device, "Gatt_Columns" do
   describe "what a result changes (Requirement 11.4)" do
     # every column that is not a Gatt_Columns entry and not status/last_seen
     def untouched(record)
-      record.attributes.reject do |name, _|
+      record.values.reject do |name, _|
         BlueHydra::Device::GATT_COLUMNS.include?(name) || %i[status last_seen updated_at].include?(name)
       end
     end
@@ -683,7 +773,7 @@ describe BlueHydra::Device, "Gatt_Columns" do
       before = untouched(reload(mac))
       expect(before.keys).to include(:name, :appearance, :manufacturer, :firmware, :lmp_version)
       expect(before.keys.grep(/\A(classic|le)_/)).to match_array(
-        BlueHydra::Device.properties.map(&:name).grep(/\A(classic|le)_/)
+        BlueHydra::Device.columns.grep(/\A(classic|le)_/)
       )
 
       apply(walk_result(mac, :complete, ended_at: 1_700_000_100,
@@ -1114,7 +1204,7 @@ describe BlueHydra::Device, "Gatt_Columns" do
   end
 
   # The payload is change-gated by prepare_the_filth (before save) on
-  # DataMapper's dirty tracking, so what Sync ships is decided by which columns
+  # Sequel's dirty tracking, so what Sync ships is decided by which columns
   # the save actually changed. stream_builder_data without sync_all is that
   # record, as in the "sync payload shape" examples above.
   describe "sync delivery (Requirements 12.3, 12.4, 12.7)" do

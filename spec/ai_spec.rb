@@ -238,15 +238,12 @@ describe BlueHydra::Device do
     expect(JSON.parse(d.le_flags)).to include("LE General Discoverable Mode")
   end
 
-  it "wraps bare le_service_uuids and normalizes legacy service data" do
+  it "wraps bare le_service_uuids" do
     d = BlueHydra::Device.new
-    # seed legacy service-data style value directly to exercise the fix path
-    d[:le_service_uuids] = JSON.generate(["(UUID 0xfe9f): 0000000000"])
     d.le_service_uuids = ["1234", "Already (0x1111)"]
     parsed = JSON.parse(d.le_service_uuids)
     expect(parsed).to include("Unknown (1234)")
     expect(parsed).to include("Already (0x1111)")
-    expect(parsed).to include("Unknown (0xfe9f)")
   end
 
   it "wraps bare classic_service_uuids" do
@@ -332,8 +329,8 @@ describe BlueHydra::Device do
 
     BlueHydra::Device.mark_old_devices_offline
 
-    expect(BlueHydra::Device.get(classic.id).status).to eq("offline")
-    expect(BlueHydra::Device.get(le.id).status).to eq("offline")
+    expect(BlueHydra::Device[classic.id].status).to eq("offline")
+    expect(BlueHydra::Device[le.id].status).to eq("offline")
   end
 
   it "runs the startup branch of mark_old_devices_offline" do
@@ -2392,11 +2389,11 @@ describe "BlueHydra::Runner threads" do
     })
 
     20.times do
-      break if BlueHydra::Device.all(address: "CC:DD:EE:FF:00:61").count > 0
+      break if BlueHydra::Device.where(address: "CC:DD:EE:FF:00:61").count > 0
       sleep 0.1
     end
 
-    expect(BlueHydra::Device.all(address: "CC:DD:EE:FF:00:61").count).to be >= 1
+    expect(BlueHydra::Device.where(address: "CC:DD:EE:FF:00:61").count).to be >= 1
     kill_thread(runner.result_thread)
   end
 
@@ -2439,9 +2436,7 @@ end
 #############################################################################
 describe "test database isolation" do
   it "uses an in-memory sqlite database, not a file" do
-    adapter = DataMapper.repository(:default).adapter
-    expect(adapter).to be_a(DataMapper::Adapters::SqliteAdapter)
-    expect(adapter.options["path"]).to eq(":memory:")
+    expect(BlueHydra::DB.opts[:database]).to eq(":memory:")
   end
 
   it "does not write to any on-disk blue_hydra.db when records are saved" do

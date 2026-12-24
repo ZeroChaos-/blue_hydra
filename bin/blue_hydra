@@ -86,10 +86,12 @@ end
 # below or it is silently ignored. The same goes for --pulse, --stream-builder
 # and --stream-builder-debug: the require can send an event and exit (e.g. when
 # the adapter's MAC can't be read), and BlueHydra.send_event drops it unless
-# those flags are already set. The setters are themselves defined by that
+# those flags are already set. --daemonize decides whether it also prints the
+# reason. The setters are themselves defined by that
 # require, so seed the class variables their getters (`@@x ||= false`) read.
 module BlueHydra; end
 BlueHydra.class_variable_set(:@@no_db, options[:no_db] ? true : false)
+BlueHydra.class_variable_set(:@@daemon_mode, options[:daemonize] ? true : false)
 BlueHydra.class_variable_set(:@@pulse, options[:pulse] ? true : false)
 BlueHydra.class_variable_set(:@@stream_builder, options[:stream_builder] ? true : false)
 BlueHydra.class_variable_set(:@@stream_builder_debug, options[:stream_builder_debug] ? true : false)

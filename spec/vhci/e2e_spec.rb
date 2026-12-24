@@ -91,15 +91,10 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
   after(:all) { FileUtils.rm_rf(@dir) if @dir }
 
   def read_devices(path)
-    conn = DataObjects::Connection.new("sqlite3:#{path}")
-    reader = conn.create_command("SELECT * FROM blue_hydra_devices").execute_reader
-    fields = reader.fields
-    rows = []
-    rows << fields.zip(reader.values).to_h while reader.next!
-    rows
+    db = SQLite3::Database.new(path, readonly: true, results_as_hash: true)
+    db.execute("SELECT * FROM blue_hydra_devices")
   ensure
-    reader&.close
-    conn&.close
+    db&.close
   end
 
   def row(address)
@@ -131,8 +126,8 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
 
   it "records the LE GATT peer from its advertising, version read and GATT walk" do
     r = row(Vhci.peer("le-gatt")["address"])
-    expect(r).to include("name" => "bh-vhci-gatt", "le_mode" => "t", "le_address_type" => "Public",
-                         "le_connectable" => "t", "lmp_version" => VhciE2E::EMULATED_VERSION,
+    expect(r).to include("name" => "bh-vhci-gatt", "le_mode" => 1, "le_address_type" => "Public",
+                         "le_connectable" => 1, "lmp_version" => VhciE2E::EMULATED_VERSION,
                          "manufacturer" => VhciE2E::EMULATED_MANUFACTURER, "gatt_device_name" => VhciE2E::GATT_SERVER_NAME)
     expect(r["appearance"]).to include("Heart Rate Belt")
     expect(JSON.parse(r["gatt_service_uuids"])).to include("Heart Rate (0x180d)")
@@ -143,7 +138,7 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
     r = row_where { |d| d["le_proximity_uuid"] == VhciPeers::IBEACON_UUID }
     expect(r).to include("le_major_num" => VhciPeers::IBEACON_MAJOR.to_s,
                          "le_minor_num" => VhciPeers::IBEACON_MINOR.to_s,
-                         "le_address_type" => "Random", "le_connectable" => "f",
+                         "le_address_type" => "Random", "le_connectable" => 0,
                          "company" => "Apple, Inc. (76)")
     expect(r["lmp_version"]).to be_nil
   end
@@ -151,27 +146,27 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
   it "records the privacy peer as a resolvable private address" do
     r = row_where { |d| d["company"].to_s.include?("(#{VhciPeers::TEST_COMPANY})") }
     expect(r).to include("le_address_type" => "Random", "le_random_address_type" => "(Resolvable)",
-                         "le_connectable" => "t")
+                         "le_connectable" => 1)
   end
 
   it "takes the name of the extended advertiser from its scan response" do
     r = row_where { |d| d["name"] == "bh-vhci-ext" }
-    expect(r).to include("le_mode" => "t", "le_connectable" => "f")
+    expect(r).to include("le_mode" => 1, "le_connectable" => 0)
   end
 
   it "records the classic phone from inquiry and the info scan" do
     r = row(Vhci.peer("classic-phone")["address"])
-    expect(r).to include("name" => "bh-vhci-phone", "classic_mode" => "t",
+    expect(r).to include("name" => "bh-vhci-phone", "classic_mode" => 1,
                          "classic_minor_class" => "Smart phone", "lmp_version" => VhciE2E::EMULATED_VERSION,
                          "manufacturer" => VhciE2E::EMULATED_MANUFACTURER)
     expect(r["classic_major_class"]).to start_with("Phone")
     expect(JSON.parse(r["classic_features"])).to include("3 slot packets")
-    expect(r["le_mode"]).not_to eq("t")
+    expect(r["le_mode"]).not_to eq(1)
   end
 
   it "records the dual-mode peer once, on both transports" do
     r = row(Vhci.peer("dual")["address"])
-    expect(r).to include("name" => "bh-vhci-dual", "classic_mode" => "t", "le_mode" => "t",
+    expect(r).to include("name" => "bh-vhci-dual", "classic_mode" => 1, "le_mode" => 1,
                          "classic_minor_class" => "Laptop", "lmp_version" => VhciE2E::EMULATED_VERSION)
   end
 

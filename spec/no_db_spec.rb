@@ -22,7 +22,6 @@ require 'json'
 describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
   let(:bin)           { File.expand_path('../../bin/blue_hydra', __FILE__) }
   let(:harness)       { File.expand_path('../support/bin_blue_hydra_harness.rb', __FILE__) }
-  let(:memory_uri)    { "sqlite::memory:?cache=shared" }
   let(:child_timeout) { 60 }
   # the exact flags AnemoiBlueHydraImage's bluehydra-wrapper.sh runs with
   let(:anemoi_flags)  { %w[--daemonize --no-db --stream-builder] }
@@ -78,20 +77,20 @@ describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
     JSON.parse(File.read(report_path))
   end
 
-  def setup_args(report)
-    setups = report["events"].select { |e| e["event"] == "DataMapper.setup" }
+  def opened_file(report)
+    setups = report["events"].select { |e| e["event"] == "Database.open" }
     expect(setups.size).to eq(1)
-    setups.first["args"]
+    setups.first["file"]
   end
 
   def no_db_at_setup(report)
-    report["events"].find { |e| e["event"] == "DataMapper.setup" }["no_db_at_setup"]
+    report["events"].find { |e| e["event"] == "Database.open" }["no_db_at_setup"]
   end
 
   it "keeps the db in memory with the Anemoi wrapper's flags (--daemonize --no-db --stream-builder)" do
     report = run_bin(*anemoi_flags)
 
-    expect(setup_args(report)).to eq(["default", memory_uri])
+    expect(opened_file(report)).to be_nil
     expect(no_db_at_setup(report)).to eq(true)
     expect(report["adapter_path"]).to eq(":memory:")
     expect(report["open_db_files_after_save"]).to eq([])
@@ -121,7 +120,7 @@ describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
     second = run_bin("--daemonize")
 
     [first, second].each do |report|
-      expect(setup_args(report)).to eq(["default", "sqlite:blue_hydra.db"])
+      expect(opened_file(report)).to eq("blue_hydra.db")
       expect(no_db_at_setup(report)).to eq(false)
       expect(report["no_db"]).to eq(false)
       expect(report["adapter_path"]).to eq("blue_hydra.db")
@@ -140,7 +139,7 @@ describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
   it "keeps the db in memory under BLUE_HYDRA=test when started through bin" do
     report = run_bin("--daemonize", env: { "BLUE_HYDRA" => "test" })
 
-    expect(setup_args(report)).to eq(["default", memory_uri])
+    expect(opened_file(report)).to be_nil
     expect(report["adapter_path"]).to eq(":memory:")
     expect(report["open_db_files_after_save"]).to eq([])
     expect(basenames(report["db_files_after_save"])).to eq([])
@@ -184,7 +183,7 @@ describe "bin/blue_hydra flags applied before require 'blue_hydra'" do
         "message"  => a_string_starting_with("Unable to read the mac address")
       )
       # lib exited before it set up the database, so on the MAC-read path
-      expect(report["events"].map { |e| e["event"] }).not_to include("DataMapper.setup")
+      expect(report["events"].map { |e| e["event"] }).not_to include("Database.open")
 
       report
     end

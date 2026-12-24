@@ -6,8 +6,7 @@ RUN apk add --no-cache ruby ruby-dev ruby-bundler build-base sqlite-dev yaml-dev
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /app
 COPY Gemfile ./
-COPY ci/patch-data-objects.sh ci/
-RUN bundle install && ci/patch-data-objects.sh
+RUN bundle install
 
 FROM base AS vhci
 RUN apk add --no-cache qemu-system-x86_64 curl xz linux-headers glib-dev dbus-dev \

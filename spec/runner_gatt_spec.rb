@@ -1486,11 +1486,11 @@ describe "BlueHydra::Runner GATT integration" do
       wait_until("the advertisement to be processed to its end") { pushed.size == 1 }
 
       expect(applied.size).to eq(2)
-      expect(BlueHydra::Device.all(address: advertised).count).to be >= 1
+      expect(BlueHydra::Device.where(address: advertised).count).to be >= 1
       expect(applied.first).to include(gatt_walk: true, address: walked, outcome: :complete)
       expect(applied.last[:address]).to eq([advertised])
       # no record carries the walked address: discarded at debug, nothing created (11.14)
-      expect(BlueHydra::Device.all(address: walked).count).to eq(0)
+      expect(BlueHydra::Device.where(address: walked).count).to eq(0)
       expect(gatt_logs(:debug)).to include("gatt: #{walked} has no Device record, Walk result discarded")
 
       expect(BlueHydra::ConnectTracker).to have_received(:record_connectable).with(advertised, true).once
@@ -1533,7 +1533,7 @@ describe "BlueHydra::Runner GATT integration" do
       }
       before = Marshal.load(Marshal.dump(runner.cui_status))
       BlueHydra::Device.update_or_create_from_result(advertisement(recorded)) # name: RunnerGattDevice
-      expect(BlueHydra::Device.all(address: recorded).count).to eq(1)
+      expect(BlueHydra::Device.where(address: recorded).count).to eq(1)
 
       runner.send(:apply_gatt_walk_result,
                   walk_result(recorded, :complete).merge(identity: { device_name: "Walked Device" }))
@@ -1764,7 +1764,7 @@ describe "BlueHydra::Runner GATT integration" do
        "the parser thread's, never to the Device name column (12.9)" do
       seed_row("uuid-recorded", recorded, name: "shorty", name_source: :short)
       BlueHydra::Device.update_or_create_from_result(advertisement(recorded)) # name: RunnerGattDevice
-      expect(BlueHydra::Device.all(address: recorded).count).to eq(1)
+      expect(BlueHydra::Device.where(address: recorded).count).to eq(1)
       before = snapshot
 
       # the result thread's half: the Device, and nothing in the table

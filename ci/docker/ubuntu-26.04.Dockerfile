@@ -8,8 +8,7 @@ RUN apt-get update \
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /app
 COPY Gemfile ./
-COPY ci/patch-data-objects.sh ci/
-RUN bundle install && ci/patch-data-objects.sh
+RUN bundle install
 
 FROM base AS vhci
 RUN apt-get update \

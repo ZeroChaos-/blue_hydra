@@ -250,7 +250,7 @@ describe BlueHydra::GattScanner do
                          .select { |kind, _| %i[keyreq key].include?(kind) }.map(&:last)
   end
 
-  # The scanner never references Device or DataMapper; these record and raise
+  # The scanner never references Device or the database; these record and raise
   # on any message so a call from a Walk thread, where the scanner's rescues
   # would swallow the raise, still shows up in db_calls (Requirement 17.10).
   let(:db_calls) { [] }
@@ -284,7 +284,7 @@ describe BlueHydra::GattScanner do
     end
 
     stub_const("BlueHydra::Device", tripwire_class.new("BlueHydra::Device", db_calls))
-    stub_const("DataMapper", tripwire_class.new("DataMapper", db_calls)) if defined?(::DataMapper)
+    stub_const("BlueHydra::DB", tripwire_class.new("BlueHydra::DB", db_calls))
   end
 
   # No Walk thread may outlive its example: every walker still blocked in run
@@ -1627,7 +1627,7 @@ describe BlueHydra::GattScanner do
     end
 
     # positive control: the tripwire does fire, so an empty db_calls means something
-    it "would catch a Device or DataMapper call" do
+    it "would catch a Device or the database call" do
       expect { BlueHydra::Device.update_or_create_from_result({}) }
         .to raise_error(RuntimeError, /BlueHydra::Device\.update_or_create_from_result/)
       expect(db_calls).to eq(["BlueHydra::Device.update_or_create_from_result"])

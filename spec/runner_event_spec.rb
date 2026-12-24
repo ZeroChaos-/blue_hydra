@@ -142,11 +142,15 @@ describe "BlueHydra::Runner event-driven waits" do
     end
 
     it "queues an l2ping once for a classic device in the 7 to 15 minute window" do
-      device = double(address: address)
-      allow(BlueHydra::Device).to receive(:all).and_return([device])
+      BlueHydra::Device.where(classic_mode: true).delete
+      { 6 => {}, 8 => {}, 9 => { status: "offline" }, 10 => { classic_mode: false, le_mode: true }, 16 => {} }
+        .each do |minutes, values|
+        BlueHydra::Device.new({ address: "02:0E:00:00:00:%02X" % minutes, classic_mode: true, status: "online",
+                                last_seen: Time.now.to_i - minutes * 60 }.merge(values)).save
+      end
       2.times { runner.queue_l2pings }
       expect(runner.l2ping_queue.size).to eq(1)
-      expect(runner.l2ping_queue.pop).to eq(command: :l2ping, address: address)
+      expect(runner.l2ping_queue.pop).to eq(command: :l2ping, address: "02:0E:00:00:00:08")
     end
   end
 

@@ -14,14 +14,7 @@ require 'set'
 # default gem, so it ships with ruby itself - nothing to install.
 require 'io/console'
 
-# Core Libs required by datamapper
-require 'stringio'
-# Gems required by datamapper
-require 'bigdecimal'
 # Gems
-require 'dm-migrations'
-require 'dm-timestamps'
-require 'dm-validations'
 require 'louis'
 
 # Add to Load Path
@@ -495,8 +488,7 @@ require 'blue_hydra/gatt_scanner'
 require 'blue_hydra/gatt_metrics'
 require 'blue_hydra/runner'
 require 'blue_hydra/command'
-require 'blue_hydra/device'
-require 'blue_hydra/sync_version'
+require 'blue_hydra/database'
 require 'blue_hydra/screen'
 require 'blue_hydra/cli_user_interface'
 require 'blue_hydra/cli_user_interface_tracker'
@@ -542,9 +534,6 @@ end
 
 BlueHydra::LOCAL_ADAPTER_ADDRESS = local_adapter_address
 
-# set all String properties to have a default length of 255
-DataMapper::Property::String.length(255)
-
 DB_DIR           = '/etc/blue_hydra'
 DB_NAME          = 'blue_hydra.db'
 DB_PATH          = File.join(DB_DIR, DB_NAME)
@@ -566,65 +555,8 @@ DB_FILE = if BlueHydra.state_dir
             DB_NAME
           end
 
-db_path = DB_FILE ? "sqlite:#{DB_FILE}" : 'sqlite::memory:?cache=shared'
-
-# create the db file
-DataMapper.setup(:default, db_path)
-
-def brains_to_floor
-  # in the case of an invalid / blank/ corrupt DB file we will back up the old
-  # file and then create a new db to proceed.
-  db_file = DB_FILE
-  unless db_file
-    BlueHydra.logger.fatal("The in-memory database cannot be used.")
-    puts("The in-memory database cannot be used.")
-    exit 1
-  end
-  BlueHydra.logger.error("#{db_file} is not valid. Backing up to #{db_file}.corrupt and recreating...")
-  BlueHydra.send_event("blue_hydra", {
-    key:       'blue_hydra_db_corrupt',
-    title:     'Blue Hydra DB Corrupt',
-    message:   "#{db_file} is not valid. Backing up to #{db_file}.corrupt and recreating...",
-    severity:  'ERROR'
-  })
-  File.rename(db_file, "#{db_file}.corrupt")   #=> 0
-  BlueHydra.logger.fatal("Blue_Hydra needs to be restarted for this to take effect.")
-  puts("Blue_Hydra needs to be restarted for this to take effect.")
-  exit 1
-  ## I really wish this works but it doesn't reopen the file and holds the handle on the renamed file
-  #DataMapper.setup(:default, db_path)
-  #DataMapper.auto_upgrade!
-end
-
-# DB Migration and upgrade logic
 begin
-  begin
-    # Upgrade the db..
-    # This requires a patched data_objects to work with ruby 3.2 and higher
-    DataMapper.auto_upgrade!
-  rescue DataObjects::ConnectionError
-    brains_to_floor
-  rescue NameError
-    BlueHydra.logger.fatal("data_objects, part of datamapper, is not compatible with your version of ruby")
-    BlueHydra.logger.fatal("A patch is availble here: https://pentoo.org/~zero/data_objects-fixnum2integer.patch")
-    puts("data_objects, part of datamapper, is not compatible with your version of ruby")
-    puts("A patch is availble here: https://pentoo.org/~zero/data_objects-fixnum2integer.patch")
-    exit 1
-  end
-
-  #okay, database doesn't appear corrupt at first glance, but let's try a little bit harder...
-  we_cool = DataMapper.repository.adapter.select('PRAGMA integrity_check')
-  unless we_cool == ["ok"]
-    brains_to_floor
-  end
-
-  DataMapper.finalize
-
-  # massive speed up of sqlite by using in memory journal, this results in an
-  # increased potential of corrupted DBs so the above code is used to recover
-  # from that.
-  DataMapper.repository.adapter.select('PRAGMA synchronous = OFF')
-  DataMapper.repository.adapter.select('PRAGMA journal_mode = MEMORY')
+  BlueHydra::DB = BlueHydra::Database.open(DB_FILE)
 rescue => e
   BlueHydra.logger.error("#{e.class}: #{e.message}")
   log_message = ""
@@ -641,8 +573,8 @@ rescue => e
   exit 1
 end
 
-if BlueHydra::SyncVersion.count == 0
-  BlueHydra::SyncVersion.new.save
-end
+# The models read their columns from the open database.
+require 'blue_hydra/device'
+require 'blue_hydra/sync_version'
 
 BlueHydra::SYNC_VERSION = BlueHydra::SyncVersion.first.version

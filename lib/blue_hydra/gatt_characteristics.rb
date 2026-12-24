@@ -4,7 +4,7 @@ require 'blue_hydra/uuid_names'
 module BlueHydra
   # Merge, cap and serialisation rules for the two list Gatt_Columns,
   # gatt_characteristics and gatt_service_uuids. They live outside Device so
-  # they can be tested without DataMapper. Pure functions with no state; in
+  # they can be tested without a database. Pure functions with no state; in
   # production only the Result_Thread calls them.
   #
   # In memory, a gatt_characteristics entry is a Hash with Symbol keys at every

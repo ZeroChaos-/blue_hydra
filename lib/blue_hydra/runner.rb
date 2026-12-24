@@ -2309,12 +2309,10 @@ module BlueHydra
     # less than 15 minutes ago. The window is in the query so that only those
     # are loaded.
     def queue_l2pings
-      BlueHydra::Device.all(
-        classic_mode:    true,
-        status:          "online",
-        :last_seen.lt => (Time.now.to_i - (60 * 7)),
-        :last_seen.gt => (Time.now.to_i - (60 * 15))
-      ).each do |device|
+      now = Time.now.to_i
+      BlueHydra::Device.where(classic_mode: true, status: "online")
+                       .where(Sequel[:last_seen] < now - (60 * 7))
+                       .where(Sequel[:last_seen] > now - (60 * 15)).all.each do |device|
         self.query_history[device.address] ||= {}
         if (Time.now.to_i - (60 * 7)) >= self.query_history[device.address][:l2ping].to_i
 

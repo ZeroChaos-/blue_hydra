@@ -1,16 +1,4 @@
-# this is the bluetooth Device model stored in the DB
-class BlueHydra::SyncVersion
-  # this is a DataMapper model...
-  include DataMapper::Resource
-
-  property :id, Serial
-  property :version, String
-
-  before :save, :generate_version
-
-  def generate_version
-    self.version = SecureRandom.uuid
-  end
+# The id of this database, made with it. Consumers of a sync see from it that the
+# database is another one.
+class BlueHydra::SyncVersion < Sequel::Model(BlueHydra::DB[BlueHydra::Database::SYNC_VERSIONS])
 end
-
-

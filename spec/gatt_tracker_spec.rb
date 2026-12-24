@@ -11,7 +11,7 @@ describe BlueHydra::GattTracker do
   let(:hash_b) { "ffeeddccbbaa99887766554433221100" }
   let(:walk_state) { BlueHydra::GattWalker::WalkState }
 
-  # Stand-ins for Device and DataMapper that raise on any message and record it,
+  # Stand-ins for Device and the database that raise on any message and record it,
   # in case a raise were swallowed on the way out. The 17.10 group runs every
   # public method against them; Property 19 runs its generated sequences
   # against them.
@@ -986,7 +986,7 @@ describe BlueHydra::GattTracker do
     # always accepted; forget, clear and a refused store drop the held state.
     # After every event the tracker's Resume_State for every address, plan_for's
     # :resume, the store's return value and the debug log must match the model,
-    # and no event may raise or touch Device or DataMapper.
+    # and no event may raise or touch Device or the database.
     it "Property 19: Resume_State is held after a store iff no forget at or after planned_at, and a refused store returns false" do
       pool = %w[7A:BB:CC:DD:EE:01 7A:BB:CC:DD:EE:02 4C:11:22:33:44:55]
       seen = Hash.new(0)
@@ -998,7 +998,7 @@ describe BlueHydra::GattTracker do
       debug_lines = []
       allow(BlueHydra.logger).to receive(:debug) { |line| debug_lines << line }
       stub_const("BlueHydra::Device", tripwire_class.new("BlueHydra::Device", db_calls))
-      stub_const("DataMapper", tripwire_class.new("DataMapper", db_calls)) if defined?(::DataMapper)
+      stub_const("BlueHydra::DB", tripwire_class.new("BlueHydra::DB", db_calls))
 
       property_of {
         info_scan_rate = branch(proc { range(1, 600) }, proc { range(4, 2400) / 4.0 })
@@ -1281,7 +1281,7 @@ describe BlueHydra::GattTracker do
   end
 
   # The Gatt_Tracker decides eligibility and resumption with no database query
-  # (17.10). Device and DataMapper are swapped for objects that raise on any
+  # (17.10). Device and the database are swapped for objects that raise on any
   # message and record it, in case a raise were swallowed on the way out.
   describe "database access (Requirement 17.10)" do
     # Every public method, so a new one added without being exercised here
@@ -1294,10 +1294,10 @@ describe BlueHydra::GattTracker do
 
     before do
       stub_const("BlueHydra::Device", tripwire_class.new("BlueHydra::Device", db_calls))
-      stub_const("DataMapper", tripwire_class.new("DataMapper", db_calls)) if defined?(::DataMapper)
+      stub_const("BlueHydra::DB", tripwire_class.new("BlueHydra::DB", db_calls))
     end
 
-    it "runs every public method, down every plan, without touching Device or DataMapper" do
+    it "runs every public method, down every plan, without touching Device or the database" do
       expect(described_class.singleton_methods(false)).to match_array(public_methods)
       allow(BlueHydra.logger).to receive(:debug)
 
@@ -1346,10 +1346,10 @@ describe BlueHydra::GattTracker do
     end
 
     # positive control: the stubs do fire, so the empty list above means something
-    it "would catch a Device or DataMapper call" do
+    it "would catch a Device or the database call" do
       expect { BlueHydra::Device.first }.to raise_error(RuntimeError, /BlueHydra::Device\.first/)
-      expect { DataMapper.repository }.to raise_error(RuntimeError, /DataMapper\.repository/)
-      expect(db_calls).to eq(["BlueHydra::Device.first", "DataMapper.repository"])
+      expect { BlueHydra::DB.run }.to raise_error(RuntimeError, /BlueHydra::DB\.run/)
+      expect(db_calls).to eq(["BlueHydra::Device.first", "BlueHydra::DB.run"])
     end
   end
 end

@@ -11,8 +11,7 @@ RUN emerge-webrsync -q && emerge --sync pentoo \
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /app
 COPY Gemfile ./
-COPY ci/patch-data-objects.sh ci/
-RUN bundle install && ci/patch-data-objects.sh
+RUN bundle install
 
 FROM base AS vhci
 # Pentoo's binhost has no qemu, so it is built from source here: x86_64 softmmu

@@ -424,17 +424,44 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
   against it, not against a reimplementation of the walker.
 - Keep `ruby -w` clean on files you touch.
 
+## Database
+
+`lib/blue_hydra/database.rb` opens it, `database_converter.rb` converts one
+written by DataMapper, and `Device` and `SyncVersion` are Sequel models, which
+read their columns from the open database when they load.
+
+- The version is SQLite's `user_version`. A start with the current version looks
+  at no row. Version 0 with tables is a DataMapper database.
+- To change the tables, raise `VERSION` and add a step to `UPGRADES`. Never edit
+  `DEVICE_COLUMNS` or `create_devices` alone: they are version 1, which new and
+  converted databases are made as before the steps run. A step must not leave a
+  row in an old format behind its version number.
+- The `CHECK` rules on booleans and dates are why the version can be trusted: an
+  old blue_hydra opening the file cannot write its own format into it. Insert
+  dates through Sequel, or as `YYYY-MM-DD HH:MM:SS.ffffff` in UTC.
+- The converter works on a copy and renames it over the original last. Nothing
+  before the rename may write to the original. Its values are verified in Ruby,
+  apart from the SQL that converts them; keep the two separate.
+- A database that cannot be used raises `Database::Error` with an event key and
+  advice, and ends the process. Only a file SQLite calls corrupt is moved to
+  `.corrupt`, never one that is locked or not accessible.
+- One connection serves all threads. A second one to an in-memory database would
+  be another, empty, database.
+- A remote device can put a NUL in a name. SQLite ends a statement there, so
+  `Database::CutAtNul` cuts every text literal at it.
+- `Device#save` on an unchanged record does nothing: no hooks, no sync.
+
 ## Benchmark
 
 `bin/blue_hydra --benchmark` (`lib/blue_hydra/benchmark.rb`, README) times a
-replay through the real `Runner`, for the change in TODO item 7.
+replay through the real `Runner`.
 
 - Each run is a child forked before the library is loaded, because loading it
   opens the database. `BlueHydra.state_dir`, seeded like `@@no_db`, keeps the
   config, logs and database in the child's temporary directory. A new file the
   library writes has to honour it too.
-- Writes are timed around `Device.update_or_create_from_result`. Keep that
-  method when replacing the ORM, or move the timer with it.
+- Writes are timed around `Device.update_or_create_from_result`. If that method
+  goes, move the timer.
 - The time is wall clock. A write that sleeps or releases the GVL also waits for
   the parser thread to give it back, so it costs more than its own time.
 - Without FILE it replays the largest capture in `spec/fixtures`, local ones

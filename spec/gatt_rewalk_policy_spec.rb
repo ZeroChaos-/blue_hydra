@@ -97,7 +97,7 @@ describe "GATT re-walk policy" do
   end
 
   def gatt_columns(address)
-    BlueHydra::Device.first(address: address).attributes.slice(*BlueHydra::Device::GATT_COLUMNS)
+    BlueHydra::Device.first(address: address).values.slice(*BlueHydra::Device::GATT_COLUMNS)
   end
 
   # One primary service per characteristic: Battery Level always, Device Name

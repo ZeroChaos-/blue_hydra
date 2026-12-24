@@ -1,25 +1,18 @@
 require 'spec_helper'
 
 describe "the suite's in-memory database" do
-  # Backdating every idle connection stands in for a long DB-idle stretch, so
-  # this does not depend on how fast the suite runs.
-  it "survives a DataObjects scavenger pass over connections idle for an hour" do
-    BlueHydra::Device.count
-    aged = 0
-    DataObjects::Pooling.lock.synchronize do
-      DataObjects::Pooling.pools.to_a.each do |pool|
-        pool.lock.synchronize do
-          pool.available.each do |connection|
-            connection.instance_variable_set(:@__allocated_in_pool, Time.now - 3600)
-            aged += 1
-          end
-          # the scavenger thread's step for each pool
-          pool.dispose if pool.expired?
-        end
-      end
-    end
+  it "is not a file" do
+    expect(BlueHydra::DB.opts[:database]).to eq(":memory:")
+    expect(BlueHydra::DB.fetch("PRAGMA database_list").map(:file)).to eq([""])
+  end
 
-    expect(aged).to be > 0
-    expect { BlueHydra::Device.count }.not_to raise_error
+  # A second connection to an in-memory database is a second, empty, database.
+  it "is the same one for every thread, used at once or not" do
+    device = BlueHydra::Device.new(address: "02:DB:00:00:00:01")
+    device.save
+    found = Array.new(8) do
+      Thread.new { Array.new(50) { BlueHydra::Device.where(address: device.address).count } }
+    end.flat_map(&:value)
+    expect(found.uniq).to eq([1])
   end
 end

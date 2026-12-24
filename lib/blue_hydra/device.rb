@@ -1,116 +1,56 @@
 # this is the bluetooth Device model stored in the DB
-class BlueHydra::Device
+class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVICES].order(:id))
 
   attr_accessor :filthy_attributes
 
-  # this is a DataMapper model...
-  include DataMapper::Resource
-
-  # Attributes for the DB
-  property :id,                            Serial
-
-  # TODO: migrate this column to be called sync_id
-  # unique_index enforces sync-id uniqueness at the DB level (created by
-  # DataMapper.auto_upgrade! on startup) so we don't need a per-new-device
-  # existence query on the hot path. See #set_uuid and #save for how a (wildly
-  # unlikely) collision is handled. unique_index (rather than :unique) is used
-  # deliberately: it only adds the index, it does not add a dm-validations
-  # uniqueness check that would re-introduce a query on every save.
-  property :uuid,                          String, unique_index: true
-
-  property :name,                          String
-  property :status,                        String
-  property :address,                       String
-  property :uap_lap,                       String
-
-  property :vendor,                        Text
-  property :appearance,                    String
-  property :company,                       String
-  property :company_type,                  String
-  property :lmp_version,                   String
-  property :manufacturer,                  String
-  property :firmware,                      String
-
-  # classic mode specific attributes
-  property :classic_mode,                  Boolean, default: false
-  property :classic_service_uuids,         Text
-  property :classic_channels,              Text
-  property :classic_major_class,           String
-  property :classic_minor_class,           String
-  property :classic_class,                 Text
-  property :classic_rssi,                  Text
-  property :classic_tx_power,              Text
-  property :classic_features,              Text
-  property :classic_features_bitmap,       Text
-
-  # low energy mode specific attributes
-  property :le_mode,                       Boolean, default: false
-  property :le_service_uuids,              Text
-  property :le_address_type,               String
-  property :le_random_address_type,        String
-  property :le_company_data,               String, :length => 255
-  property :le_company_uuid,               String
-  property :le_proximity_uuid,             String
-  property :le_major_num,                  String
-  property :le_minor_num,                  String
-  property :le_flags,                      Text
-  property :le_rssi,                       Text
-  property :le_tx_power,                   Text
-  property :le_features,                   Text
-  property :le_features_bitmap,            Text
-  # Whether the advertisement said a connect to this device could succeed, taken
-  # from the Connectable bit of an extended advertising report's Props bitmask.
+  # The columns are listed in Database::DEVICE_COLUMNS. Those that need saying
+  # more about:
   #
-  # Boolean rather than the Text most le_* columns use, because it is one bit off
-  # one bitmask and not an accumulated set - so it is deliberately absent from
-  # is_serialized? and from the "update array attributes" list.
+  # uuid: the sync id. TODO: migrate this column to be called sync_id. Its unique
+  # index enforces uniqueness, so that no query is needed for each new device.
+  # See #set_uuid and #save for how a (wildly unlikely) collision is handled.
   #
-  # No default, unlike le_mode/classic_mode: nil means "no advertisement has
-  # carried a Props block yet", which is a different claim from an observed
-  # false. EMPTY_SYNC_VALUES drops nil but not false, so an unobserved device
-  # sends nothing while an observed non-connectable one sends false.
-  property :le_connectable,                Boolean
-  # Distance estimate, derived from le_ibeacon_measured_power and the RSSI we
-  # received. Deliberately NOT synced: it is a pure function of two values that
-  # ARE synced, so anything downstream can derive it - and derive it better, from
-  # the whole le_rssi series rather than one scalar, with a path loss exponent of
-  # its choosing rather than the free-space 2 baked in here. Kept as a column
-  # because the CUI's range field reads it.
-  property :ibeacon_range,                 String
-  # An iBeacon's calibrated RSSI at one metre, which is what it broadcasts in
-  # place of a TX power. Kept apart from le_tx_power because it is a different
-  # quantity in different units (dB, not dBm) - conflating the two is what put a
-  # reference RSSI in the TX power column.
+  # le_connectable: whether the advertisement said a connect to this device could
+  # succeed, from the Connectable bit of an extended advertising report's Props
+  # bitmask. One bit and not an accumulated set, so it is absent from
+  # is_serialized? and from the "update array attributes" list. It has no default,
+  # unlike le_mode and classic_mode: nil means "no advertisement has carried a
+  # Props block yet", which is a different claim from an observed false.
+  # EMPTY_SYNC_VALUES drops nil but not false, so an unobserved device sends
+  # nothing while an observed non-connectable one sends false.
   #
-  # Synced, and cheap to sync: it is a per-beacon calibration constant, so it goes
-  # clean after the first sighting and the change gate never sends it again. It is
-  # the half of the distance calculation the cloud could not otherwise get.
-  property :le_ibeacon_measured_power,     String
+  # ibeacon_range: distance estimate, derived from le_ibeacon_measured_power and
+  # the RSSI we received. Deliberately NOT synced: it is a pure function of two
+  # values that ARE synced, so anything downstream can derive it better, from the
+  # whole le_rssi series and with a path loss exponent of its choosing. Kept as a
+  # column because the CUI's range field reads it.
+  #
+  # le_ibeacon_measured_power: an iBeacon's calibrated RSSI at one metre, which is
+  # what it broadcasts in place of a TX power. Kept apart from le_tx_power because
+  # it is a different quantity in different units (dB, not dBm). Synced, and cheap
+  # to sync: it is a per-beacon constant, so the change gate sends it once.
+  #
+  # gatt_*: populated only by Walk results on LE devices (see
+  # BlueHydra::GattWalker). Never written from advertisement results and never
+  # overwriting name/appearance/manufacturer/firmware.
+  #   gatt_service_uuids    JSON array of Uuid_Formatter strings, merged union,
+  #                         ordered by 128-bit value
+  #   gatt_characteristics  JSON array of entry objects (GattCharacteristics
+  #                         schema), ordered by value_handle
+  #   gatt_database_hash    32 lowercase hex chars
+  #   gatt_appearance       "0xNNNN"
+  #   gatt_system_id        16 lowercase hex chars
+  #   gatt_pnp_id           "0xSS 0xVVVV 0xPPPP 0xRRRR"
 
-  # GATT, populated only by Walk results on LE devices (see BlueHydra::GattWalker).
-  # Text throughout: identity values may be 512 chars decoded / 1,024 hex chars,
-  # over the 255 String default, and the two lists are JSON. Never written from
-  # advertisement results and never overwriting name/appearance/manufacturer/firmware.
-  #
-  # The two lists carry an explicit length because dm-validations infers a
-  # validates_length_of from a Text's default length of 65,535, and valid? would
-  # then refuse the lists Requirement 11.13 says must store: gatt_characteristics
-  # runs to the 262,144-byte cap, and 1,000 service UUIDs with the longest Nordic
-  # names run to some 95,000 characters. The cap is the bound for both; the
-  # column type in SQLite is TEXT either way.
-  property :gatt_service_uuids,     Text, length: BlueHydra::GattCharacteristics::MAX_BYTES   # JSON array of Uuid_Formatter strings, merged union, ordered by 128-bit value
-  property :gatt_characteristics,   Text, length: BlueHydra::GattCharacteristics::MAX_BYTES   # JSON array of entry objects (GattCharacteristics schema), ordered by value_handle
-  property :gatt_database_hash,     Text   # 32 lowercase hex chars
-  property :gatt_device_name,       Text
-  property :gatt_appearance,        Text   # "0xNNNN"
-  property :gatt_manufacturer_name, Text
-  property :gatt_model_number,      Text
-  property :gatt_serial_number,     Text
-  property :gatt_firmware_revision, Text
-  property :gatt_hardware_revision, Text
-  property :gatt_software_revision, Text
-  property :gatt_system_id,         Text   # 16 lowercase hex chars
-  property :gatt_pnp_id,            Text   # "0xSS 0xVVVV 0xPPPP 0xRRRR"
+  plugin :dirty
+  plugin :defaults_setter
+  plugin :timestamps, update_on_create: true
+
+  # A value of the wrong type is left as it is, for validate to report.
+  self.raise_on_typecast_failure = false
+  self.raise_on_save_failure     = false
+  # A failing sync after the save must not undo the save.
+  self.use_transactions = false
 
   # Every Gatt_Columns entry: the allowlist a Walk result may write, and what
   # update_or_create_from_result, syncable_attributes and is_serialized? draw on
@@ -146,31 +86,57 @@ class BlueHydra::Device
           "GattWalker::IDENTITY_SET values #{BlueHydra::GattWalker::IDENTITY_SET.values.inspect}"
   end
 
-  property :created_at,                    DateTime
-  property :updated_at,                    DateTime
-  property :last_seen,                     Integer
-
   # regex to validate macs
   MAC_REGEX    = /^((?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$/i
 
-  # validate the address. the only validation currently
-  validates_format_of :address, with: MAC_REGEX
+  # Longest value a column takes, in characters; a longer one makes the record
+  # invalid.
+  LENGTHS = BlueHydra::Database::DEVICE_COLUMNS.select { |_, type| type == :text }.keys.to_h { |column|
+    length = case column
+             when :le_company_data then 255
+             when :gatt_service_uuids, :gatt_characteristics then BlueHydra::GattCharacteristics::MAX_BYTES
+             when *GATT_COLUMNS, :vendor, :classic_service_uuids, :classic_channels, :classic_class, :classic_rssi,
+                  :classic_tx_power, :classic_features, :classic_features_bitmap, :le_service_uuids, :le_flags,
+                  :le_rssi, :le_tx_power, :le_features, :le_features_bitmap then 65_535
+             else 50
+             end
+    [column, length]
+  }.freeze
+
+  # Assigned one by one, so that what sync sends for a new device includes them.
+  def initialize(values = {})
+    super({})
+    set(values)
+  end
+
+  def validate
+    super
+    errors.add(:address, "has an invalid format") unless address.to_s =~ MAC_REGEX
+    errors.add(:last_seen, "must be an integer") unless last_seen.nil? || last_seen.is_a?(Integer)
+    LENGTHS.each do |column, length|
+      errors.add(column, "must be at most #{length} characters long") if self[column].to_s.length > length
+    end
+  end
 
   # before saving set the vendor info and the mode flags (le/classic)
-  before :save, :set_vendor
-  before :save, :set_uap_lap
-  before :save, :set_uuid
-  before :save, :prepare_the_filth
+  def before_save
+    set_vendor
+    set_uap_lap
+    set_uuid
+    prepare_the_filth
+    super
+  end
 
-  # after saving send up to pulse
-  after  :save, :sync_to_pulse
-
-  # after saving send up to stream builder
-  after  :save, :sync_to_stream_builder
+  # after saving send up to pulse and to stream builder
+  def after_save
+    super
+    sync_to_pulse
+    sync_to_stream_builder
+  end
 
   # 1 week in seconds == 7 * 24 * 60 * 60 == 604800
   def self.sync_all_to_pulse(since=Time.at(Time.now.to_i - 604800))
-    BlueHydra::Device.all(:updated_at.gte => since).each do |dev|
+    where(Sequel[:updated_at] >= since).all.each do |dev|
       dev.sync_to_pulse(true)
     end
   end
@@ -183,7 +149,7 @@ class BlueHydra::Device
   def self.sync_all_to_stream_builder(since=Time.at(Time.now.to_i - 604800))
     return unless BlueHydra.stream_builder || BlueHydra.stream_builder_debug
     count = 0
-    BlueHydra::Device.all(:updated_at.gte => since).each do |dev|
+    where(Sequel[:updated_at] >= since).all.each do |dev|
       dev.sync_to_stream_builder(true)
       count += 1
     end
@@ -194,26 +160,24 @@ class BlueHydra::Device
   def self.mark_old_devices_offline(startup=false)
     if startup
       # efficiently kill old things with fire
-      if DataMapper.repository.adapter.select("select uuid from blue_hydra_devices where updated_at between \"1970-01-01\" AND \"#{Time.at(Time.now.to_i-1209600).to_s.split(" ")[0]}\" limit 5000;").count == 5000
-        DataMapper.repository.adapter.select("delete from blue_hydra_devices where updated_at between \"1970-01-01\" AND \"#{Time.at(Time.now.to_i-1209600).to_s.split(" ")[0]}\" ;")
+      two_weeks_ago = Time.at(Time.now.to_i - 604800*2)
+      ancient = where(Sequel[:updated_at] < Time.local(two_weeks_ago.year, two_weeks_ago.month, two_weeks_ago.day))
+      if ancient.limit(5000).count == 5000
+        ancient.delete
         BlueHydra::Pulse.hard_reset
       end
 
-      # unknown mode devices have 15 min timeout (SHOULD NOT EXIST, BUT WILL CLEAN
-      # OLD DBS)
-      BlueHydra::Device.all(
-        le_mode:          false,
-        classic_mode:     false,
-        status:           "online",
-        :last_seen.lt  => (Time.now.to_i - (15*60))
-      ).each{|device|
+      # Unknown mode devices, which the timeouts below leave out: ones first seen
+      # in an event that does not say (Parser's @mode_agnostic).
+      where(le_mode: false, classic_mode: false, status: "online")
+        .where(Sequel[:last_seen] < Time.now.to_i - (15*60)).all.each{|device|
         mark_offline(device)
         device.save
       }
     end
 
     # Kill old things with fire
-    BlueHydra::Device.all(:updated_at.lte => Time.at(Time.now.to_i - 604800*2)).each do |dev|
+    where(Sequel[:updated_at] <= Time.at(Time.now.to_i - 604800*2)).all.each do |dev|
       mark_offline(dev)
       dev.sync_to_pulse(true)
       BlueHydra.logger.debug("Destroying #{dev.address} #{dev.uuid}")
@@ -221,21 +185,13 @@ class BlueHydra::Device
     end
 
     # classic mode devices have 15 min timeout
-    BlueHydra::Device.all(
-      classic_mode:    true,
-      status:          "online",
-      :last_seen.lt => (Time.now.to_i - (15*60))
-    ).each{|device|
+    where(classic_mode: true, status: "online").where(Sequel[:last_seen] < Time.now.to_i - (15*60)).all.each{|device|
       mark_offline(device)
       device.save
     }
 
     # le mode devices have 3 min timeout
-    BlueHydra::Device.all(
-      le_mode:         true,
-      status:          "online",
-      :last_seen.lt => (Time.now.to_i - (60*3))
-    ).each{|device|
+    where(le_mode: true, status: "online").where(Sequel[:last_seen] < Time.now.to_i - (60*3)).all.each{|device|
       mark_offline(device)
       device.save
     }
@@ -285,17 +241,17 @@ class BlueHydra::Device
     c = result[:company].first              if result[:company]
     d = result[:le_company_data].first      if result[:le_company_data]
 
-    record = self.all(address: address).first ||
-             self.find_by_uap_lap(address) ||
-             (lpu && lmn && lmn2 && self.all(
+    record = first(address: address) ||
+             find_by_uap_lap(address) ||
+             (lpu && lmn && lmn2 && first(
                le_proximity_uuid: lpu,
                le_major_num: lmn,
                le_minor_num: lmn2
-             ).first) ||
-             (c && d && c =~ /Gimbal/i && self.all(
+             )) ||
+             (c && d && c =~ /Gimbal/i && first(
                le_company_data: d
-             ).first) ||
-             self.new
+             )) ||
+             new
 
     # if we are processing things here we have, implicitly seen them so
     # mark as online?
@@ -388,7 +344,7 @@ class BlueHydra::Device
 
     if record.valid?
       record.save
-      if self.all(uap_lap: record.uap_lap).count > 1
+      if where(uap_lap: record.uap_lap).count > 1
         BlueHydra.logger.warn("Duplicate UAP/LAP detected: #{record.uap_lap}.")
       end
     else
@@ -490,7 +446,7 @@ class BlueHydra::Device
   #
   # == Sync (12.3, 12.4, 12.7)
   #
-  # Every column is assigned through its setter, so DataMapper's dirty tracking
+  # Every column is assigned through its setter, so Sequel's dirty tracking
   # (prepare_the_filth, before save) puts in the filthy set exactly the columns
   # whose stored value changed. A list that serialises to the text already
   # stored, an identity value equal to the stored one, or a status already
@@ -507,7 +463,7 @@ class BlueHydra::Device
                            "#{BlueHydra::GattScanner::OUTCOMES_WITH_RESULT.join(', ')}"
     end
 
-    record = self.first(conditions: ["lower(address) = ?", address.downcase])
+    record = first(Sequel.function(:lower, :address) => address.downcase)
     if record.nil?
       BlueHydra.logger.debug("gatt: #{address} has no Device record, Walk result discarded")
       return nil
@@ -664,15 +620,27 @@ class BlueHydra::Device
   # from ever surfacing as an error on the processing thread. Any other
   # integrity error is re-raised unchanged, and a second collision (which will
   # never happen) is allowed to propagate rather than looping forever.
+  #
+  # Saving an unchanged record does nothing, hooks included. Otherwise only the
+  # changed columns are written, but all of them on the retry: a failed update
+  # has already forgotten which they were.
   def save(*)
-    super
-  rescue DataObjects::IntegrityError => e
-    raise unless e.message =~ /uuid/i
-    BlueHydra.logger.warn("UUID collision for #{self.address}, regenerating sync id and retrying save")
-    self.uuid = SecureRandom.uuid
-    super
+    return true unless new? || modified?
+    begin
+      super(changed: true) ? true : false
+    rescue Sequel::UniqueConstraintViolation => e
+      raise unless e.message =~ /uuid/i
+      BlueHydra.logger.warn("UUID collision for #{self.address}, regenerating sync id and retrying save")
+      self.uuid = SecureRandom.uuid
+      super() ? true : false
+    end
   end
 
+  # Every value of a new record counts, its defaults included, so that the first
+  # sync of a device says which modes it has not been seen in.
+  def attribute_dirty?(attr)
+    changed_columns.include?(attr) || (new? && !self[attr].nil?)
+  end
 
   # set the last 4 octets of the mac as the uap_lap values
   #
@@ -687,7 +655,7 @@ class BlueHydra::Device
   # lookup helper method for uap_lap
   def self.find_by_uap_lap(address)
     uap_lap = address.split(":")[2,4].join(":")
-    self.all(uap_lap: uap_lap).first
+    first(uap_lap: uap_lap)
   end
 
   def syncable_attributes
@@ -979,18 +947,7 @@ class BlueHydra::Device
   def le_service_uuids=(new_uuids)
     current = JSON.parse(self.le_service_uuids || '[]')
 
-    #first we fix our old data if needed
-    current_fixed = current.map do |x|
-      if x.split(':')[1]
-        #example x "(UUID 0xfe9f): 0000000000000000000000000000000000000000"
-        # this split/scan handles removing the service data we used to capture and normalizing it to just show uuid
-        x.split(':')[0].scan(/\(([^)]+)\)/).flatten[0].split('UUID ')[1]
-      else
-        x
-      end
-    end
-
-    new = (new_uuids + current_fixed)
+    new = (new_uuids + current)
 
     new.map! do |uuid|
       if uuid =~ /\(/

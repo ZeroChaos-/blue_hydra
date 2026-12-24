@@ -98,7 +98,7 @@ describe "GATT value re-reads while the Database Hash matches" do
   end
 
   def gatt_columns(row_address = address)
-    BlueHydra::Device.first(address: row_address).attributes.slice(*BlueHydra::Device::GATT_COLUMNS)
+    BlueHydra::Device.first(address: row_address).values.slice(*BlueHydra::Device::GATT_COLUMNS)
   end
 
   def stored_entries(row_address = address)

@@ -58,8 +58,7 @@ TracePoint.new(:end) do |tp|
   next if name.nil? || bh_harness_patched[name]
 
   case name
-  # lib reads the adapter address at require time, and dm-core is already
-  # loaded by then, so this is the earliest point both can be patched.
+  # lib reads the adapter address at require time.
   when "BlueHydra::Mgmt"
     bh_harness_patched[name] = true
     BlueHydra::Mgmt.prepend(Module.new do
@@ -102,11 +101,13 @@ TracePoint.new(:end) do |tp|
         nil
       end
     end)
-    DataMapper.singleton_class.prepend(Module.new do
-      def setup(*args)
+  when "BlueHydra::Database"
+    bh_harness_patched[name] = true
+    BlueHydra::Database.singleton_class.prepend(Module.new do
+      def open(file)
         BH_HARNESS_EVENTS << {
-          "event"          => "DataMapper.setup",
-          "args"           => args.map(&:to_s),
+          "event"          => "Database.open",
+          "file"           => file,
           "no_db_at_setup" => BlueHydra.no_db,
           "caller"         => caller_locations(1, 1).first.to_s
         }
@@ -117,14 +118,13 @@ TracePoint.new(:end) do |tp|
     bh_harness_patched[name] = true
     BlueHydra::Runner.singleton_class.prepend(Module.new do
       def new(*)
-        adapter = DataMapper.repository(:default).adapter
         report = {
           "runner_reached"        => true,
           "argv_after_parse"      => ARGV,
           "events"                => BH_HARNESS_EVENTS,
           "no_db"                 => BlueHydra.no_db,
           "daemon_mode"           => BlueHydra.daemon_mode,
-          "adapter_path"          => adapter.options["path"],
+          "adapter_path"          => BlueHydra::DB.opts[:database],
           "sync_version"          => BlueHydra::SYNC_VERSION,
           "device_count_at_start" => BlueHydra::Device.count,
           # runner.rb's START replay ("Marking older devices as 'offline'")

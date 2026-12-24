@@ -201,6 +201,27 @@ The log file `blue_hydra.log`, and `blue_hydra_rssi.log` and `blue_hydra_chunk.l
 
 The database will automatically be cleaned of older devices to ensure performance: a device record that has not been updated for two weeks is removed.  If you want to keep information about such devices it is your responsibility to offload data using one of the available options (`--pulse`, `--pulse-debug`, `--stream-builder`, `--stream-builder-debug`) or back up the database regularly.
 
+### The database format
+
+Scripts that read `blue_hydra.db` directly should expect:
+
+* Booleans (`le_mode`, `classic_mode`, `le_connectable`) are `1` and `0`.
+* `created_at` and `updated_at` are UTC, as `2026-07-24 06:20:33.000000`. `last_seen` is a Unix time.
+* `PRAGMA user_version` is the version of the format.
+
+Older versions of blue_hydra wrote `t` and `f`, and local times with an offset. The first start of this
+version converts such a database, once:
+
+* The conversion works on a copy and checks every value of it before the copy replaces the original, so
+  a failure or a kill leaves the original as it was. The original is kept as `blue_hydra.db.datamapper`.
+  Blue Hydra never deletes it; you can.
+* It needs free space of a little over twice the database's size, write access to its directory, and no
+  other program with the database open. Stop any running blue_hydra first.
+* If it cannot be done, blue_hydra says why and how to fix it, sends a `blue_hydra_db_convert_*` event and
+  exits. It does not start with an empty database instead.
+* It is one way. An older blue_hydra cannot write to a converted database; to go back to one, put the
+  `.datamapper` file back.
+
 An example for a script wrapping blue_hydra and creating a csv output after run is available here:
 https://github.com/pwnieexpress/pwn_pad_sources/blob/develop/scripts/blue_hydra.sh
 This script will simply take a timestamp before blue_hydra starts, and then again after it exits, then grab a few interesting values from the db and output in csv format.
