@@ -219,6 +219,9 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     of 1.7.0, 1.7.15, 1.8.0, 1.9.0, 1.9.14, 1.9.21 and the last DataMapper one.
   - One update of a device with 100 RSSI values, among 100 and 5,000 devices:
     4.0 and 8.4 ms with DataMapper, 0.3 and 4.4 ms with Sequel.
+  - The 50 character limit is gone: a value longer than that kept the whole
+    device from being saved. Lists of advertised service UUIDs are capped at
+    1,000 entries instead, since a device could go on sending new ones.
   - bin/blue_hydra --benchmark with spec/fixtures/btmon.stdout, runs of old and
     new alternated on a machine in use: 210 to 220 chunks/s before and 407 to
     411 after, database time 0.11 s before and 0.01 s after.

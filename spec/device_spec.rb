@@ -142,6 +142,35 @@ describe BlueHydra::Device do
     end
   end
 
+  describe "long values" do
+    let(:address) { "02:DE:00:00:00:04" }
+
+    def update(values)
+      BlueHydra::Device.update_or_create_from_result({ address: [address], last_seen: [1] }.merge(values))
+      BlueHydra::Device.first(address: address)
+    end
+
+    it "saves a device whatever the length of a value" do
+      BlueHydra::Device.where(address: address).delete
+      # 248 bytes is the longest a remote name can be.
+      name = "é" * 124
+      record = update(name: [name], company: ["c" * 300], le_company_data: ["ab" * 254], lmp_version: ["v" * 60])
+      expect(record.name).to eq(name)
+      expect(record.company.length).to eq(300)
+      expect(record.le_company_data.length).to eq(508)
+      expect(record.lmp_version.length).to eq(60)
+    end
+
+    it "keeps the latest 1000 service UUIDs" do
+      { le_service_uuids: { le_mode: [true] }, classic_service_uuids: { classic_mode: [true] } }.each do |column, mode|
+        update(mode.merge(column => Array.new(995) { |n| "Old (0x%04x)" % n }))
+        list = JSON.parse(update(column => Array.new(10) { |n| "New (0x%04x)" % n })[column])
+        expect(list.size).to eq(1000)
+        expect(list.first(11)).to eq(Array.new(10) { |n| "New (0x%04x)" % n } + ["Old (0x0000)"])
+      end
+    end
+  end
+
   describe ".mark_old_devices_offline" do
     def seen(minutes, values)
       BlueHydra::Device.where(address: "02:DE:00:00:00:03").delete

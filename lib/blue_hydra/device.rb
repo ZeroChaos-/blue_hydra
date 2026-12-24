@@ -89,19 +89,9 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
   # regex to validate macs
   MAC_REGEX    = /^((?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$/i
 
-  # Longest value a column takes, in characters; a longer one makes the record
-  # invalid.
-  LENGTHS = BlueHydra::Database::DEVICE_COLUMNS.select { |_, type| type == :text }.keys.to_h { |column|
-    length = case column
-             when :le_company_data then 255
-             when :gatt_service_uuids, :gatt_characteristics then BlueHydra::GattCharacteristics::MAX_BYTES
-             when *GATT_COLUMNS, :vendor, :classic_service_uuids, :classic_channels, :classic_class, :classic_rssi,
-                  :classic_tx_power, :classic_features, :classic_features_bitmap, :le_service_uuids, :le_flags,
-                  :le_rssi, :le_tx_power, :le_features, :le_features_bitmap then 65_535
-             else 50
-             end
-    [column, length]
-  }.freeze
+  # Entries kept in each list of service UUIDs an advertisement adds to, the
+  # latest first: a device could go on sending new ones.
+  MAX_SERVICE_UUIDS = 1000
 
   # Assigned one by one, so that what sync sends for a new device includes them.
   def initialize(values = {})
@@ -113,9 +103,6 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
     super
     errors.add(:address, "has an invalid format") unless address.to_s =~ MAC_REGEX
     errors.add(:last_seen, "must be an integer") unless last_seen.nil? || last_seen.is_a?(Integer)
-    LENGTHS.each do |column, length|
-      errors.add(column, "must be at most #{length} characters long") if self[column].to_s.length > length
-    end
   end
 
   # before saving set the vendor info and the mode flags (le/classic)
@@ -957,7 +944,7 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
       end
     end
 
-    self[:le_service_uuids] = JSON.generate(new.uniq)
+    self[:le_service_uuids] = JSON.generate(new.uniq.first(MAX_SERVICE_UUIDS))
   end
 
   # set the :cassic_service_uuids attribute by merging with previously seen values
@@ -979,7 +966,7 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
       end
     end
 
-    self[:classic_service_uuids] = JSON.generate(new.uniq)
+    self[:classic_service_uuids] = JSON.generate(new.uniq.first(MAX_SERVICE_UUIDS))
   end
 
   # Store a list of Uuid_Formatter strings as the :gatt_service_uuids JSON text.

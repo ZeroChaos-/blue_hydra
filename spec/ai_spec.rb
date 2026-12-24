@@ -723,6 +723,15 @@ describe "BlueHydra::Parser branch handling" do
     expect(attrs[:classic_company_data]).to eq(["00ff"])
   end
 
+  it "takes a company's whole name, however long and with any parentheses of its own" do
+    ["Shenzhen Example Intelligent Technology Development Co., Ltd (1234)",
+     "Example (Shanghai) Science and Technology Development Co., Ltd. (4321)"].each do |company|
+      attrs = parse(["> HCI Event: Extended Inquiry Result (0x2f) plen 1", "        Status: Success (0x00)",
+                     "        Company: #{company}", "          Data: 00ff"])
+      expect(attrs[:company]).to eq([company])
+    end
+  end
+
   it "parses an LE-prefixed regrouped block" do
     attrs = parse([
       "> HCI Event: LE Meta Event (0x3e) plen 1",

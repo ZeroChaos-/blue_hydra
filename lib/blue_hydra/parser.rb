@@ -350,32 +350,7 @@ module BlueHydra
            when grp[0] =~ /Company:/
              vals = grp.map(&:strip)
 
-             #hack because datamapper doesn't respect varchar255 setting
-             company_tmp = vals.shift.split(': ')[1]
-             _company_hex = company_tmp.scan(/\(([^)]+)\)/).flatten[0].to_i.to_s(16)
-             if company_tmp.length > 49
-               # Handle double paren companies
-               if company_tmp.scan(/\(/).count == 2
-                 company_tmp = company_tmp.split('(')
-                 company_tmp.delete_at(1)
-                 company_tmp = company_tmp.join('(')
-               end
-             end
-             # Still too long? Cut the (number) off the end
-             if company_tmp.length > 49
-               if company_tmp.scan(/\(/).count == 1
-                 company_tmp = company_tmp.split('(')
-                 company_tmp = company_tmp[0]
-               end
-             end
-             if company_tmp.length > 49
-               BlueHydra.logger.warn("Attempted to handle long company and still too long:")
-               BlueHydra.logger.warn("company_tmp: #{company_tmp}")
-               BlueHydra.logger.warn("Truncating company...")
-               company_tmp = company_tmp[0,49]
-             end
-
-             set_attr(:company, company_tmp)
+             set_attr(:company, vals.shift.split(': ')[1])
 
              # Company can also contain multiple types....
              # so we need to reset the parsing on every Type line
