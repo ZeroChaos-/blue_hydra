@@ -381,6 +381,22 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
   against it, not against a reimplementation of the walker.
 - Keep `ruby -w` clean on files you touch.
 
+## Benchmark
+
+`bin/blue_hydra --benchmark` (`lib/blue_hydra/benchmark.rb`, README) times a
+replay through the real `Runner`, for the change in TODO item 7.
+
+- Each run is a child forked before the library is loaded, because loading it
+  opens the database. `BlueHydra.state_dir`, seeded like `@@no_db`, keeps the
+  config, logs and database in the child's temporary directory. A new file the
+  library writes has to honour it too.
+- Writes are timed around `Device.update_or_create_from_result`. Keep that
+  method when replacing the ORM, or move the timer with it.
+- The time is wall clock. A write that sleeps or releases the GVL also waits for
+  the parser thread to give it back, so it costs more than its own time.
+- Without FILE it replays the largest capture in `spec/fixtures`, local ones
+  included, so adding a larger one ends the comparison with earlier results.
+
 ## Replaying captures
 
 `spec/fixtures/` holds `btmon_raw_*.log` captures from device runs, some very

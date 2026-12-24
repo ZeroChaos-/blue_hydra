@@ -64,6 +64,7 @@ There are a few flags that can be passed to this script:
 * `--rssi-api`: open 127.0.0.1:1124 so other processes can poll for seen devices and RSSI (same as `signal_spitter: true` in the config file)
 * `--no-info`: skip info scans, for fox hunting; some device details will be missing but tracking has fewer gaps
 * `--mohawk-api`: write the CLI table as JSON to `/dev/shm/blue_hydra.json`
+* `--benchmark [FILE]`: time 5 replays of a btmon capture and exit, see [Benchmark](#benchmark)
 * `-v` or `--version`: print the version and exit
 * `-h` or `--help`: show the option summary and exit
 
@@ -171,9 +172,25 @@ Usage: BlueHydra [options]
         --rssi-api                   Open 127.0.0.1:1124 to allow other processes to poll for seen devices and rssi
         --no-info                    For the purposes for fox hunting, don't info scan.  Some info may be missing, but there will be less gaps during tracking
         --mohawk-api                 For the purposes of making a hat to cover a mohawk, shit out the ui as json at /dev/shm/blue_hydra.json
+        --benchmark [FILE]           Time 5 replays of a btmon capture (default: the largest in spec/fixtures) and quit. Needs no root or controller; other options do not apply
     -v, --version                    Show version and quit
     -h, --help                       Show this message
 ```
+
+## Benchmark
+
+`./bin/blue_hydra --benchmark [FILE]` replays a btmon capture (plain, `.gz` or `.xz`) through the
+whole pipeline 5 times, each on a new, empty database, and prints the average of the runs left after
+dropping the fastest and the slowest: total time, chunks per second and the part spent in the
+database. Without FILE it takes the largest capture in `spec/fixtures`.
+
+* It needs no root, controller or btmon, uses the default settings rather than your
+  `blue_hydra.yml`, and keeps its database and logs in a temporary directory.
+* To compare two versions, use the same machine, Ruby and capture (its sha256 is printed), with
+  nothing else running, another benchmark included. The load average is printed with the result.
+  Repeat the benchmark to see how much the results vary before trusting a small difference.
+* The chunk, write and device counts should be the same on both sides. If they are not, the two
+  versions did different work.
 
 ## Logging
 

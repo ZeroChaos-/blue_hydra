@@ -57,7 +57,11 @@ module BlueHydra
       exit 1
     end
 
+    # Chunks parsed so far, counted by the parser thread.
+    attr_reader :chunks_parsed
+
     def initialize
+      @chunks_parsed = 0
       # The Auto_Connect_Mirror: address => mgmt LE address type for exactly
       # the addresses in auto_connect_list. auto_connect_list itself belongs to
       # the discovery thread alone, but the GATT handoff for an auto-connected
@@ -2060,6 +2064,7 @@ module BlueHydra
           while chunk = chunk_queue.pop do
             p = BlueHydra::Parser.new(chunk.dup)
             p.parse
+            @chunks_parsed += 1
 
             attrs = p.attributes.dup
 

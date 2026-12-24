@@ -503,8 +503,11 @@ Open items
 - Scope: enumerate DataMapper usage (BlueHydra::Device + any others, custom
   properties/validations, sync-to-pulse queries, migrations/auto_upgrade); map
   each to the replacement; preserve result-thread-only writes and equivalent
-  query behavior (l2ping-candidate query, last_seen windows). Benchmark
-  before/after. Large, cross-cutting - schedule alone, gate behind the suite.
+  query behavior (l2ping-candidate query, last_seen windows). Large,
+  cross-cutting - schedule alone, gate behind the suite.
+- Benchmark before/after with bin/blue_hydra --benchmark (README), both with the
+  same capture on the same idle machine. The replacement has to give the same
+  chunk, write and device counts as DataMapper. No baseline is recorded yet.
 
 --------------------------------------------------------------------------------
 8. Parallelize classic info scans and l2ping/reachability probes (cap 5 total)

@@ -49,6 +49,9 @@ OptionParser.new do |opts|
   opts.on("--mohawk-api", "For the purposes of making a hat to cover a mohawk, shit out the ui as json at /dev/shm/blue_hydra.json") do |v|
     options[:file_api] = true
   end
+  opts.on("--benchmark [FILE]", "Time 5 replays of a btmon capture (default: the largest in spec/fixtures) and quit. Needs no root or controller; other options do not apply") do |v|
+    options[:benchmark] = v || :largest_fixture
+  end
   opts.on("-v", "--version", "Show version and quit") do |v|
     puts "#{$0}: #{Version}"
     exit
@@ -58,6 +61,20 @@ OptionParser.new do |opts|
     exit
   end
 end.parse!
+
+# Before anything that touches a running instance's files or loads the library.
+if options[:benchmark]
+  require 'blue_hydra/benchmark'
+  begin
+    BlueHydra::Benchmark.new(options[:benchmark] == :largest_fixture ? nil : options[:benchmark]).run
+    exit 0
+  rescue BlueHydra::Benchmark::Error => e
+    warn "Benchmark failed: #{e.message}"
+    exit 1
+  rescue Interrupt
+    exit 130
+  end
+end
 
 unless Process.uid == 0
   puts "BlueHydra must be run as root to function"
