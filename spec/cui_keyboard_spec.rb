@@ -12,8 +12,8 @@ describe "BlueHydra::CliUserInterface keyboard loop" do
     @master, @tty = PTY.open
     @previous = trap("SIGWINCH", "DEFAULT")
     allow(cui).to receive(:puts)
-    allow(cui).to receive(:terminal_height) { @height || 24 }
-    allow(cui).to receive(:render_cui) do |height, sort, order, _keys, filter|
+    allow(cui).to receive(:terminal_size) { [@height || 24, 80] }
+    allow(cui).to receive(:render_cui) do |height, _width, sort, order, _keys, filter|
       renders << { height: height, sort: sort, order: order, filter: filter, at: now }
       [:_seen, :vers, :address, :rssi]
     end

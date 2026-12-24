@@ -2115,7 +2115,7 @@ describe BlueHydra::CliUserInterface do
         cui = BlueHydra::CliUserInterface.new(runner)
 
         silence_stdout do
-          cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :disabled)
+          cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :disabled)
         end
 
         expect(runner.cui_status.values.none? { |r| r.key?(:_seen) }).to be true
@@ -2187,7 +2187,7 @@ describe BlueHydra::CliUserInterface do
     cui = BlueHydra::CliUserInterface.new(runner)
     keys = nil
     silence_stdout do
-      keys = cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :disabled)
+      keys = cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :disabled)
     end
     expect(keys).to eq(nil).or be_a(Array)
   end
@@ -2203,7 +2203,7 @@ describe BlueHydra::CliUserInterface do
       ["ascending", "descending"].each do |order|
         keys = nil
         silence_stdout do
-          keys = cui.render_cui(40, sort, order, printable_keys.dup, :disabled)
+          keys = cui.render_cui(40, 0, sort, order, printable_keys.dup, :disabled)
         end
         expect(keys).to include(:address)
       end
@@ -2217,7 +2217,7 @@ describe BlueHydra::CliUserInterface do
     BlueHydra.config["ui_exc_filter_mac"] << excluded
     cui = BlueHydra::CliUserInterface.new(runner)
     silence_stdout do
-      cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :disabled)
+      cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :disabled)
     end
     BlueHydra.config["ui_exc_filter_mac"].delete(excluded)
   end
@@ -2229,8 +2229,8 @@ describe BlueHydra::CliUserInterface do
     BlueHydra.config["ui_inc_filter_mac"] << "AA:BB:CC:DD:EE:34"
     cui = BlueHydra::CliUserInterface.new(runner)
     silence_stdout do
-      cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :exclusive)
-      cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :hilight)
+      cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :exclusive)
+      cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :hilight)
     end
     BlueHydra.config["ui_inc_filter_mac"].delete("AA:BB:CC:DD:EE:34")
   end
@@ -2246,7 +2246,7 @@ describe BlueHydra::CliUserInterface do
     )
     cui = BlueHydra::CliUserInterface.new(runner)
     silence_stdout do
-      cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :disabled)
+      cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :disabled)
     end
     expect(runner.l2ping_queue.empty?).to eq(false)
     BlueHydra.config["file"] = original_file
@@ -2259,7 +2259,7 @@ describe BlueHydra::CliUserInterface do
     original = BlueHydra.demo_mode
     BlueHydra.demo_mode = true
     silence_stdout do
-      cui.render_cui(40, :address, "ascending", printable_keys.dup, :disabled)
+      cui.render_cui(40, 0, :address, "ascending", printable_keys.dup, :disabled)
     end
     BlueHydra.demo_mode = original
   end
@@ -2280,7 +2280,7 @@ describe BlueHydra::CliUserInterface do
     begin
       BlueHydra.config["log_level"] = "debug"
       $stdout = StringIO.new
-      keys   = cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :disabled)
+      keys   = cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :disabled)
       screen = $stdout.string
     ensure
       $stdout = original_stdout
@@ -2289,7 +2289,7 @@ describe BlueHydra::CliUserInterface do
 
     expect(rescued).to eq([])
     expect(keys).to include(:address)
-    lines = screen.gsub(/\e\[[0-9;]*[A-Za-z]/, "").split("\n")
+    lines = screen.gsub(/\e\[[0-9;?]*[A-Za-z]/, "").split("\n")
     expect(lines.grep(/\ADirect LE: /).size).to eq(1)
     expect(lines.grep(/\ADirect LE: /).first).to end_with("queued: 0")
     expect(lines.grep(/\AGATT: /).size).to eq(1)

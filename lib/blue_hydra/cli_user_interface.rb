@@ -166,8 +166,8 @@ HELP
       $stdin.gets.chomp
     end
 
-    # Number of rows in the controlling terminal, used to cap how many device
-    # rows render_cui prints.
+    # Rows and columns of the controlling terminal, which render_cui fits the
+    # table to.
     #
     # Read straight off the tty with io/console (a TIOCGWINSZ ioctl) rather than
     # shelling out to `tput lines`. That drops an external binary (ncurses, not
@@ -181,7 +181,7 @@ HELP
     # console here means the invocation is wrong, and guessing 80x25 would
     # silently render an arbitrarily truncated device table. Note that `exit`
     # from this (non-main) thread does terminate the process.
-    def terminal_height
+    def terminal_size
       console = IO.console
       if console.nil?
         message = "BlueHydra could not determine the terminal size: no console " \
@@ -194,7 +194,7 @@ HELP
         exit 1
       end
 
-      console.winsize.first
+      console.winsize
     end
 
     # Seconds between redraws with no key pressed. The table shows ages in
@@ -275,7 +275,8 @@ HELP
             paused = false
           else
             paused = true
-            puts "*** paused ***"
+            print "*** paused ***" # a newline here would scroll the frame
+            $stdout.flush
           end
         when ["q","Q"].include?(input) # bail out yo
           stop!
@@ -362,7 +363,7 @@ HELP
         # render the cui with and get back list of currently sortable keys for
         # next iteration of loop
         unless paused
-          sortable_keys = render_cui(terminal_height,sort,order,printable_keys,filter_mode)
+          sortable_keys = render_cui(*terminal_size,sort,order,printable_keys,filter_mode)
         end
         if sortable_keys.nil? || !sortable_keys.include?(sort)
           # if we have remove the column we were sorting on
@@ -373,6 +374,47 @@ HELP
         sleep HOT_LOOP_PAUSE
         input = next_key(keyboard, resize)
         keyboard = nil if input == :closed
+      end
+    end
+
+    # Turn the terminal's line wrapping off and on. Column widths count
+    # characters, and some in device names take two cells.
+    NO_WRAP = "\e[?7l"
+    WRAP    = "\e[?7h"
+
+    SHORT_TITLES = { le_major_num: :major, le_minor_num: :minor }.freeze
+
+    # Free text columns, narrowed when the table is wider than the terminal.
+    SHRINKABLE_KEYS = [:name, :manuf, :type, :company, :le_company_data]
+
+    # Narrow the widest free text columns in +widths+ until the table fits or
+    # each is down to its title.
+    def fit_columns(keys, titles, widths, max_width)
+      return unless max_width.positive?
+      least  = keys.zip(titles).to_h { |key, title| [key, title.rstrip.length] }
+      excess = keys.sum { |key| widths[key] } + 3 * (keys.size - 1) - max_width
+      while excess > 0
+        widest = (keys & SHRINKABLE_KEYS).select { |key| widths[key] > least[key] }.max_by { |key| widths[key] }
+        return unless widest
+        widths[widest] -= 1
+        excess -= 1
+      end
+    end
+
+    def clip(line, max_width)
+      max_width.positive? ? line[0, max_width] : line
+    end
+
+    # A device chooses its own name, so it may hold newlines or escapes.
+    def cell(value, width)
+      value.to_s.gsub(/[[:cntrl:]]/, ".")[0, width]
+    end
+
+    # How many more lines than it has newlines +text+ takes on the terminal.
+    def wrapped_lines(text, max_width)
+      return 0 unless max_width.positive?
+      text.gsub(/\e\[[0-9;]*[A-Za-z]/, "").each_line(chomp: true).sum do |line|
+        [(line.length - 1) / max_width, 0].max
       end
     end
 
@@ -420,6 +462,8 @@ HELP
     # == Parameters:
     #   max_height ::
     #     integer value for height of output terminal
+    #   max_width ::
+    #     integer value for width of output terminal, 0 if it does not say
     #   sort ::
     #      symbol key to indicate what attribute table should be sorted on
     #   order ::
@@ -427,7 +471,7 @@ HELP
     #     to desc
     #   printable_keys ::
     #     list of keys to be printed as table headers
-    def render_cui(max_height,sort,order,printable_keys,filter_mode)
+    def render_cui(max_height,max_width,sort,order,printable_keys,filter_mode)
       begin
 
         # one display snapshot per render (see cui_status): everything below
@@ -564,6 +608,10 @@ HELP
           lines += 1
         end
 
+        # the lines above are left to wrap in a narrow terminal, to keep every
+        # counter readable
+        lines += wrapped_lines(pbuff, max_width)
+
         # initialize a hash to track column widths, default value is 0
         max_lengths = Hash.new(0)
 
@@ -585,7 +633,7 @@ HELP
             # width of the column is. This includes the length of the actual
             # header key itself
             printable_keys.each do |key|
-              key_length = key.to_s.length
+              key_length = SHORT_TITLES.fetch(key, key).length
               if v = hsh[key].to_s
                 if v.length > max_lengths[key]
                   if v.length > key_length
@@ -605,14 +653,7 @@ HELP
           prettify_key = Proc.new do |key|
 
             # shorten some names
-            k = case key
-              when :le_major_num
-                :major
-              when :le_minor_num
-                :minor
-              else
-                key
-              end
+            k = SHORT_TITLES.fetch(key, key)
 
             # upcase the key
             k = k.upcase
@@ -640,10 +681,12 @@ HELP
 
           # map across the keys and use the pretify key to clean up the key
           # before joining with | characters to create the header row
-          header = keys.map{|k| prettify_key.call(k)}.join(' | ')
+          titles = keys.map{|k| prettify_key.call(k)}
+          fit_columns(keys, titles, max_lengths, max_width)
+          header = keys.zip(titles).map{|k, title| title[0, max_lengths[k]]}.join(' | ')
 
           # underline and add to pbuff
-          pbuff << "\e[0;4m#{header}\e[0m\n"
+          pbuff << "#{NO_WRAP}\e[0;4m#{clip(header, max_width)}\e[0m#{WRAP}\n"
           lines += 1
 
           # customize some of the sort options to handle integer values
@@ -740,7 +783,7 @@ HELP
 
               if data[k]
                 if justifications[k] == :right
-                  data[k].to_s.rjust(max_lengths[k])
+                  cell(data[k], max_lengths[k]).rjust(max_lengths[k])
                 else
                   v = data[k]
                   if BlueHydra.demo_mode
@@ -752,7 +795,7 @@ HELP
                       )
                     end
                   end
-                  v.to_s.ljust(max_lengths[k])
+                  cell(v, max_lengths[k]).ljust(max_lengths[k])
                 end
               else
                 ''.ljust(max_lengths[k])
@@ -762,7 +805,7 @@ HELP
             # join the data after justifying and add to the pbuff
             #
             # We did it! :D
-            pbuff <<  "#{color}#{x.join(' | ')}\e[0m\n"
+            pbuff <<  "#{NO_WRAP}#{color}#{clip(x.join(' | '), max_width)}\e[0m#{WRAP}\n"
             lines += 1
           end
         else

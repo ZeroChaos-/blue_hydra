@@ -40,7 +40,7 @@ describe BlueHydra::CliUserInterface do
       undef_method :gatt_scanner, :gatt_scanner=
     end
 
-    let(:ansi_escape_re) { /\e\[[0-9;]*[A-Za-z]/ }
+    let(:ansi_escape_re) { /\e\[[0-9;?]*[A-Za-z]/ }
     let(:printable_keys) { [:_seen, :vers, :address, :rssi, :name, :manuf, :type, :range] }
     let(:tracker)        { BlueHydra::CliUserInterfaceTracker }
 
@@ -79,7 +79,7 @@ describe BlueHydra::CliUserInterface do
       original_stdout = $stdout
       $stdout = StringIO.new
       begin
-        cui.render_cui(40, :_seen, "ascending", printable_keys.dup, :disabled)
+        cui.render_cui(40, 0, :_seen, "ascending", printable_keys.dup, :disabled)
         screen = $stdout.string
       ensure
         $stdout = original_stdout

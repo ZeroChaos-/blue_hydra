@@ -381,7 +381,7 @@ describe "GATT value re-reads while the Database Hash matches" do
     $stdout = StringIO.new
     begin
       BlueHydra::CliUserInterface.new(runner)
-                                 .render_cui(40, :_seen, "ascending",
+                                 .render_cui(40, 0, :_seen, "ascending",
                                              %i[_seen vers address rssi name manuf type range], :disabled)
       screen = $stdout.string
     ensure
@@ -389,7 +389,7 @@ describe "GATT value re-reads while the Database Hash matches" do
       BlueHydra.config["log_level"] = saved_level
     end
     expect(rescued).to eq([])
-    lines = screen.gsub(/\e\[[0-9;]*[A-Za-z]/, "").split("\n").grep(/\AGATT: /)
+    lines = screen.gsub(/\e\[[0-9;?]*[A-Za-z]/, "").split("\n").grep(/\AGATT: /)
     expect(lines.size).to eq(1)
     lines.first.delete_prefix("GATT: ").split(", ").to_h do |pair|
       name, count = pair.split(": ")
