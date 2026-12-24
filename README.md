@@ -203,6 +203,10 @@ sudo tools/controller-drop -d 70 hci0 rebind     # longer than the 60 s wait: on
 The `Controller:` line on the debug CUI shows drops and restores; they match
 once the controller is back.
 
+`tools/discovery-windows <capture>...` reads a btmon text capture (`btmon_rawlog`,
+plain or `.gz`) and prints how long discovery was off and how long each power
+cycle took. Run it on a capture from before and after a change to compare them.
+
 `tools/hw-docker` runs the scripted hardware checks in `tools/hw/` from a
 container, so nothing runs as root on the host (being in the `docker` group is
 root-equivalent, but every option the container gets is in the script). It

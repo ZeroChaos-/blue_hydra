@@ -43,6 +43,8 @@ next cycle.
   - Wait so that the event ends the wait early: `ConditionVariable#wait` with a
     timeout, `IO.select` with a timeout, or `Queue#pop(timeout:)`.
   - Don't use a sleep loop that checks a flag.
+- **Keep the hot loop avoidance sleeps,** at 0.1 s or more. They stop a loop
+  whose work ends or fails at once from spinning; they are not polls.
 - **Use a timer when the kernel gives no event,** and say at the site which
   event is missing and where in the source. Existing cases:
   - `rearm_watchdog`: a refused discovery re-arm is dropped with no event.
@@ -195,7 +197,9 @@ detail.
   sweep normally, since GATT has no secondary-service discovery procedure.
 - `Runner#hci_reset`: the cycle-start controller reset is load-bearing (removing
   it regressed version reads), so it is deferred while GATT walks are in flight,
-  never removed.
+  never removed. It needs no pause around the power on: the Set Powered off reply
+  is sent from `hci_dev_close_sync` after `HCI_UP` is cleared, and the power on is
+  queued behind the rest of that close.
 - `Mgmt#presence_loop`: a controller drop is handled on the presence watcher
   thread, from the kernel's Index Removed or from a command's INVALID_INDEX
   (the kernel sends Index Removed only for a controller that finished setup),

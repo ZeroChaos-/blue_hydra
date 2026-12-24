@@ -155,6 +155,10 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   answers NOT_SUPPORTED without SSP, which those dongles lack, and with Secure
   Connections on it generates and stores SMP OOB data as a side effect; it is
   not used.
+- Timers replaced by the events behind them. What is left is item 27.
+  - hci_reset no longer sleeps 1 s after each Set Powered. The pauses were a
+    2022 workaround for BlueZ 5.64's bluetoothctl. Checked against emulated
+    controllers only; see item 27.
 
 
 ================================================================================
@@ -900,3 +904,27 @@ Open items
   never brings up the next link from the scanner. spec/vhci/probes_spec.rb
   disconnects such leftovers first (Vhci.drop_peer_links); a real peer drops
   them at its supervision timeout.
+
+--------------------------------------------------------------------------------
+27. Remaining timers that have an event behind them
+--------------------------------------------------------------------------------
+- Hardware check of hci_reset without its pauses, on the MT7925 above all (its
+  power-on reloads firmware settings and has timed out, item 20). Compare a run
+  before and after: scanning uptime, version reads, `refused` and `watchdog`
+  re-arms, "power on failed" lines, and tools/discovery-windows on both
+  captures.
+- LeConnect#hold_link always sleeps 1 s. HciCommand's socket already receives
+  Read Remote Version Complete, 0.09 to 0.86 s after the request in
+  btmon_gatt_walk.log. Map handle to address there and end the hold on it, with
+  1 s as the cap. It shortens a batch only when a connected device ends last.
+- The CUI reads the keyboard every 0.2 s and runs stty twice each time. Set raw
+  mode once with io/console and wait in IO.select on stdin and a resize pipe,
+  with a 1 s redraw because the table shows ages. Keep a 0.1 s sleep per pass:
+  a closed stdin is always readable.
+- HciCommand retries its socket every 0.5 s while the controller is away. Wake
+  it from the restore, with a slow retry as backstop.
+- bin/blue_hydra checks signals and thread health once a second. Feed a queue
+  from the signal traps and from threads as they end.
+- Mgmt's await_controller and next_absence wake every 0.5 s, though every change
+  they wait for is broadcast. The two socket readers wake as often to look at
+  @running; a pipe written by close would end that.

@@ -1073,7 +1073,6 @@ describe "BlueHydra::Runner GATT integration" do
 
     before do
       runner.mgmt = mgmt
-      allow(runner).to receive(:sleep) # the two 1 s pauses of the power cycle
     end
 
     after { end_walks(scanner) }

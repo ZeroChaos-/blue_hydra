@@ -796,6 +796,9 @@ module BlueHydra
     DISCOVERY_OFF_BUDGET = 7
     # Max devices we admit into a single CONNECT phase (<= AUTO_CONNECT_LIMIT).
     CONNECT_PENDING_LIMIT = AUTO_CONNECT_LIMIT
+    # Pause (seconds) in the discovery loop so that cycles which end at once
+    # cannot spin.
+    HOT_LOOP_PAUSE = 0.1
     # Small scanning window inserted into a long classic drain when the
     # discovery-off budget is exceeded, so scanning actually happens.
     RESUME_DISCOVERY_WINDOW = 2
@@ -1492,14 +1495,12 @@ module BlueHydra
       status = mgmt.set_powered(false)
       BlueHydra.logger.error("mgmt power off failed (status #{BlueHydra::Mgmt.status_label(status)})") unless status == BlueHydra::Mgmt::STATUS_SUCCESS
 
-      # Bluez 5.64 seems to have a bug in reset where the device shows powered
-      # but fails as not ready, so pause between power off and power on.
-      sleep 1
-
+      # No pause is needed on either side of the power on. The power-off reply
+      # comes from inside hci_dev_close_sync, after HCI_UP is cleared, and the
+      # power on is queued behind the rest of that close (hci_cmd_sync_submit);
+      # its own reply comes once the controller is up.
       status = mgmt.set_powered(true)
       BlueHydra.logger.error("mgmt power on failed (status #{BlueHydra::Mgmt.status_label(status)})") unless status == BlueHydra::Mgmt::STATUS_SUCCESS
-
-      sleep 1
     end
 
     # thread responsible for sending interesting commands to the hci device so
@@ -1683,7 +1684,7 @@ module BlueHydra
               # only happen on actual error/recovery paths.
 
               # hot loop avoidance, but run right before discovery to avoid any delay between discovery and info scan
-              sleep 1
+              sleep HOT_LOOP_PAUSE
 
               refresh_le_identity_if_restored
 
