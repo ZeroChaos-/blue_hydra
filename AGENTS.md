@@ -83,6 +83,7 @@ across.
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`) | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight`, `oldest_walk_age` and `walk_cost` |
+| main (`bin/blue_hydra`) | the main loop's event queue: signals and `Runner#on_thread_end` push, it alone pops; `Runner#stop` | do the work in a trap handler |
 | CUI and file-API threads | nothing | write `cui_status`; they read a whole-Hash, whole-row `dup` (`CliUserInterface#cui_status`) |
 
 Cross-thread state that is not a queue follows the `ConnectTracker` / `GattTracker`

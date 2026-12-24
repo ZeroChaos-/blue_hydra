@@ -79,6 +79,25 @@ module BlueHydra
       @discovery_wake = BlueHydra::WakeSignal.new
     end
 
+    # A callable taking nothing, run on a thread of its own when one of the
+    # threads the process cannot do without has ended. Set before #start.
+    attr_accessor :on_thread_end
+
+    # Have on_thread_end run once the thread in accessor +name+ ends, unless
+    # another has replaced it by then (restart_btmon_thread).
+    def watch_thread(name)
+      watched = public_send(name)
+      Thread.new do
+        begin
+          watched.join
+        rescue Exception
+          nil # raised by the thread that ended, which has reported it
+        end
+        current = @btmon_mutex.synchronize { public_send(name) }
+        on_thread_end&.call if current.equal?(watched)
+      end
+    end
+
     # Start the runner after being initialized
     #
     # == Parameters
@@ -535,6 +554,7 @@ module BlueHydra
           })
         end
       end
+      watch_thread(:btmon_thread)
     end
 
     def ubertooth_firmware_check(ubertooth_stderr)
@@ -1788,6 +1808,7 @@ module BlueHydra
           })
         end
       end
+      watch_thread(:discovery_thread)
     end
 
     # thread to manage the ubertooth device where available
@@ -1989,6 +2010,7 @@ module BlueHydra
           sleep 1
         end
       end
+      watch_thread(:chunker_thread)
     end
 
     # thread responsible for parsed chunked up btmon output
@@ -2150,6 +2172,7 @@ module BlueHydra
           })
         end
       end
+      watch_thread(:parser_thread)
     end
 
     def start_signal_spitter_thread
@@ -2189,6 +2212,7 @@ module BlueHydra
           })
         end
       end
+      watch_thread(:signal_spitter_thread)
     end
 
     # Seconds of RSSI history kept for the RSSI API.
@@ -2418,7 +2442,7 @@ module BlueHydra
           })
         end
       end
-
+      watch_thread(:result_thread)
     end
 
     # Add the GATT counters to the Stream Builder add-on's timed metrics

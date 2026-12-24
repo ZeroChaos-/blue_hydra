@@ -135,25 +135,20 @@ end
 PID_FILE = '/var/run/blue_hydra.pid'
 File.write(PID_FILE, Process.pid)
 
-# this flag gets used to safely trap interrupts from the keyboard and 
+# What the main loop waits on: signals and the end of a worker thread. A
+# Queue may be pushed to from a trap handler.
+events = Queue.new
+
 # gracefully stop the running process without violently killing and potentially
 # losing data
-done = false
-trap('SIGINT') do
-  done = true
-end
+trap('SIGINT') { events << :stop }
 
 # SIGTERM (service managers, `kill`) should shut down as gracefully as SIGINT
 # so the work queue drains and the btmon gzip logs are closed cleanly rather
 # than truncated.
-trap('SIGTERM') do
-  done = true
-end
+trap('SIGTERM') { events << :stop }
 
-got_sighup = false
-trap('SIGHUP') do
-  got_sighup = true
-end
+trap('SIGHUP') { events << :reopen_logs }
 
 # assigned inside the loop block below, so it must exist out here for the
 # ensure to see it
@@ -163,28 +158,23 @@ begin
   BlueHydra.logger.info("BlueHydra Starting...")
   # Start the main workers...
   runner = BlueHydra::Runner.new
+  runner.on_thread_end = -> { events << :thread_ended }
   runner.start
 
   # This blocking loop keeps the scanner alive in its threads. Refer to the
   # BlueHydra::Runner to understand the main work threads.
-  loop do 
-
-    if done
+  loop do
+    case events.pop
+    when :stop
       BlueHydra.logger.info("BlueHydra Killed! Exiting...")
       exit_status = 0
       break
-    end
-
-    if got_sighup
+    when :reopen_logs
       BlueHydra.initialize_logger
       BlueHydra.update_logger
-      got_sighup = false
-    end
+    when :thread_ended
+      status = runner.status
 
-    # check the status of the runner and make sure all threads are alive
-    status = runner.status
-
-    unless status[:stopping]
       threads = [
         :btmon_thread,
         :chunker_thread,
@@ -205,10 +195,7 @@ begin
           raise FailedThreadError, thread_key
         end
       end
-    else
-      done = true
     end
-    sleep 1 unless done
   end
 
 # raised above in threads check when one of the threads has died for some 

@@ -195,6 +195,33 @@ describe "BlueHydra::Runner event-driven waits" do
     end
   end
 
+  describe "#watch_thread" do
+    let(:ended) { Queue.new }
+
+    before do
+      allow(BlueHydra).to receive(:file_api).and_return(false)
+      runner.on_thread_end = -> { ended << :ended }
+    end
+
+    it "reports a thread that ends, by itself, by an exception or killed" do
+      [Thread.new {}, Thread.new { Thread.current.report_on_exception = false; raise "boom" },
+       Thread.new { sleep }.tap(&:kill)].each do |thread|
+        runner.parser_thread = thread
+        runner.watch_thread(:parser_thread)
+        expect(ended.pop(timeout: 2)).to eq(:ended)
+      end
+    end
+
+    it "says nothing about a btmon thread that was replaced" do
+      runner.btmon_thread = old = Thread.new { sleep }
+      watcher = runner.watch_thread(:btmon_thread)
+      runner.btmon_thread = background { sleep }
+      old.kill
+      watcher.join(2)
+      expect(ended).to be_empty
+    end
+  end
+
   describe "RSSI history" do
     before do
       runner.instance_variable_set(:@rssi_data_mutex, Mutex.new)

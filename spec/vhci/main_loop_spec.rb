@@ -1,0 +1,77 @@
+require "spec_helper"
+require "support/vhci"
+require "tmpdir"
+
+# bin/blue_hydra's main loop: it waits on signals and on its worker threads
+# ending, with no timer.
+describe "bin/blue_hydra's main loop", :vhci do
+  root = File.expand_path("../..", __dir__)
+
+  before do
+    @dir = Dir.mktmpdir("bh-main")
+    %w[bin lib].each { |d| FileUtils.cp_r(File.join(root, d), @dir) }
+    File.write(File.join(@dir, "blue_hydra.yml"),
+               { "bt_device" => Vhci.scanner_device, "log_level" => "debug" }.to_yaml)
+    env = { "BLUE_HYDRA" => nil, "BUNDLE_GEMFILE" => File.join(root, "Gemfile") }
+    @pid = spawn(env, "bundle", "exec", "ruby", "bin/blue_hydra", "-d", chdir: @dir,
+                 out: File.join(@dir, "stdout.txt"), err: [:child, :out])
+    expect(Vhci.wait_until(30) { log.include?("Result thread starting") && btmon }).to be_truthy
+    sleep 2
+  end
+
+  after do
+    unless @status
+      Process.kill("KILL", @pid) rescue nil
+      Process.wait(@pid) rescue nil
+    end
+    FileUtils.rm_rf(@dir)
+  end
+
+  def log
+    File.read(File.join(@dir, "blue_hydra.log"))
+  rescue Errno::ENOENT
+    ""
+  end
+
+  # pid => [comm, parent pid] of every process.
+  def processes
+    Dir["/proc/[0-9]*/stat"].each_with_object({}) do |path, found|
+      stat = File.read(path).match(/\A(\d+) \((.*)\) \S (\d+)/m)
+      found[stat[1].to_i] = [stat[2], stat[3].to_i] if stat
+    rescue Errno::ENOENT, Errno::ESRCH
+      next
+    end
+  end
+
+  # The btmon this blue_hydra started, at any depth below it.
+  def btmon
+    all = processes
+    all.each_key.find do |pid|
+      next unless all[pid][0] == "btmon"
+      pid = all[pid][1] while pid != @pid && all.key?(pid)
+      pid == @pid
+    end
+  end
+
+  def exit_status(timeout)
+    _, @status = Vhci.wait_until(timeout) { Process.wait2(@pid, Process::WNOHANG) }
+    @status&.exitstatus
+  end
+
+  it "stops with exit status 1 when btmon dies" do
+    Process.kill("KILL", btmon)
+    expect(Vhci.wait_until(2) { log.include?("Thread failure: btmon_thread") }).to be_truthy
+    expect(exit_status(30)).to eq(1)
+    expect(log).to include("GOODBYE")
+  end
+
+  it "reopens its log on SIGHUP and goes on, then stops with 0 on SIGTERM" do
+    File.rename(File.join(@dir, "blue_hydra.log"), File.join(@dir, "blue_hydra.log.1"))
+    Process.kill("HUP", @pid)
+    expect(Vhci.wait_until(5) { File.exist?(File.join(@dir, "blue_hydra.log")) }).to be_truthy
+    expect(Process.wait2(@pid, Process::WNOHANG)).to be_nil
+    Process.kill("TERM", @pid)
+    expect(exit_status(30)).to eq(0)
+    expect(log).to include("GOODBYE")
+  end
+end
