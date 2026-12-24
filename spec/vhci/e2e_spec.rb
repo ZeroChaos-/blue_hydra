@@ -3,6 +3,7 @@ require "support/vhci"
 require "pty"
 require "io/console"
 require "tmpdir"
+load File.expand_path("../../tools/discovery-windows", __dir__)
 
 # bin/blue_hydra end to end against the emulated peers in ci/vhci/peers.rb:
 # real btmon, real sockets, a file database, the CUI on a PTY with
@@ -15,6 +16,15 @@ module VhciE2E
   ANSI_RE = /\e\[[0-9;?]*[A-Za-z]/
   EMULATED_VERSION = "Bluetooth 5.2 (0x0b) - Subversion 0 (0x0000)"
   EMULATED_MANUFACTURER = "The Linux Foundation (1521)"
+  # Limits on the time discovery is off, against the same peers every run. Six
+  # runs in the VM: scanning 91.7 to 94.9 %, longest gap 2.2 s, power cycle
+  # 0.004 s, no watchdog re-arm. CI's arm64 runners scan about 4 points less.
+  # Raise MIN_SCANNING when scanning improves; do not lower it for a change that
+  # costs scanning time without saying so.
+  MIN_SCANNING = 85
+  MAX_OFF_WINDOW = 5
+  MAX_POWER_CYCLE = 0.5
+  MAX_WATCHDOG_REARMS = 1
   GATT_SERVER_NAME = "Very Long Test Device Name For Testing ATT Protocol Operations On GATT Server"
 end
 
@@ -68,7 +78,11 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
 
     @rows = read_devices(File.join(@dir, "blue_hydra.db"))
     capture = Dir[File.join(@dir, "btmon_raw_*.log.gz")].first
-    Vhci.save("btmon_vhci_e2e.log.gz", path: capture) if capture
+    if capture
+      Vhci.save("btmon_vhci_e2e.log.gz", path: capture)
+      @discovery = DiscoveryWindows.new(capture)
+      Vhci.save("discovery.txt", content: "#{@discovery}\n  re-arms      #{@counters['Discovery re-arm']}\n")
+    end
     Vhci.save("e2e_blue_hydra.log", path: File.join(@dir, "blue_hydra.log"))
     Vhci.save("e2e_cui_frame.txt", content: @frame)
     Vhci.save("e2e_pty.txt", content: output)
@@ -200,6 +214,25 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
   it "keeps the controller and discovery healthy" do
     expect(counter("Controller", "drops")).to eq(0)
     expect(counter("Discovery re-arm", "refused")).to eq(0)
-    expect(@scanning).to be >= 50
+  end
+
+  # From the kernel's Discovering events in the capture; the CUI's own figure
+  # has to agree with them.
+  it "keeps discovery on for most of the run" do
+    expect(@discovery.scanning_percentage).to be >= VhciE2E::MIN_SCANNING, @discovery.to_s
+    expect(@scanning).to be_within(8).of(@discovery.scanning_percentage), @discovery.to_s
+  end
+
+  it "leaves no long gap in discovery" do
+    expect(@discovery.windows.max).to be <= VhciE2E::MAX_OFF_WINDOW, @discovery.to_s
+  end
+
+  it "powers the controller back on without a pause" do
+    expect(@discovery.power).not_to be_empty
+    expect(@discovery.power.sort[@discovery.power.size / 2]).to be <= VhciE2E::MAX_POWER_CYCLE, @discovery.to_s
+  end
+
+  it "re-arms discovery on events, not by the watchdog" do
+    expect(counter("Discovery re-arm", "watchdog")).to be <= VhciE2E::MAX_WATCHDOG_REARMS, @frame
   end
 end

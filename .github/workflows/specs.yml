@@ -73,6 +73,12 @@ jobs:
           cache-to: type=gha,mode=max,scope=vhci-${{ matrix.distro }}
       - name: Run specs in the VM
         run: ci/vhci/run-vm.sh -o out/results blue-hydra-vhci-${{ matrix.distro }} out/kernel/bzImage /app/ci/vhci/run.sh
+      - name: Report scanning time
+        if: always()
+        run: |
+          { echo "### vhci-vm ${{ matrix.distro }}: discovery"; echo '```'
+            cat out/results/discovery.txt || echo "no figures: the end-to-end run did not finish"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -109,6 +115,12 @@ jobs:
           docker run --rm --network host --cap-add NET_ADMIN --device /dev/vhci \
             -v "$PWD/out/results:/out" -e BLUE_HYDRA_VHCI_OUT=/out \
             blue-hydra-vhci-${{ matrix.distro }} ci/vhci/run.sh
+      - name: Report scanning time
+        if: always()
+        run: |
+          { echo "### vhci-host ${{ matrix.distro }}: discovery"; echo '```'
+            cat out/results/discovery.txt || echo "no figures: the end-to-end run did not finish"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

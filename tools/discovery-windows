@@ -2,59 +2,85 @@
 # How long discovery was off, from a btmon text capture (plain or .gz).
 # Usage: tools/discovery-windows <capture>...
 # Read from the kernel's MGMT Discovering events, not from blue_hydra's log.
-# A window still open when the capture ends is not counted. The power cycle
-# line is the time from each Set Powered command to the next one or to the
-# Start or Stop Discovery that follows it.
+# The time runs from the first Discovering on to the last line, and a window
+# still open there is counted. The power cycle line is the time from each Set
+# Powered command to the next one or to the Start or Stop Discovery after it.
+# spec/vhci/e2e_spec.rb loads this file to check the same figures.
 require "zlib"
 
-abort File.readlines(__FILE__)[1..2].join if ARGV.empty?
+class DiscoveryWindows
+  # Seconds covered, every off window, every power command's time, and whether
+  # the capture broke off.
+  attr_reader :span, :windows, :power, :truncated
 
-def capture_time(line)
-  if (m = line.match(/(\d\d):(\d\d):(\d\d\.\d+)\s*$/))
-    m[1].to_i * 3600 + m[2].to_i * 60 + m[3].to_f
-  elsif (m = line.match(/\s(\d+\.\d{6})\s*$/))
-    m[1].to_f
-  end
-end
-
-def summary(label, values)
-  sorted = values.sort
-  puts format("  %-12s n=%d total=%.2fs median=%.3fs max=%.2fs over 1.5s: %d", label, sorted.size, sorted.sum,
-              sorted[sorted.size / 2] || 0, sorted.last || 0, sorted.count { |v| v > 1.5 })
-end
-
-ARGV.each do |path|
-  io = path.end_with?(".gz") ? Zlib::GzipReader.open(path) : File.open(path)
-  first = last = off_at = powered_at = nil
-  head = ""
-  windows = []
-  power = []
-  begin
-    io.each_line do |line|
-      line = line.b
-      if line.match?(/\A\S/)
-        head = line
-        now  = capture_time(line)
-        first ||= now
-        last = now || last
-        if now && line.match?(/MGMT Command: (Set Powered|Start Discovery|Stop Discovery)/)
-          power << now - powered_at if powered_at
-          powered_at = line.include?("Set Powered") ? now : nil
-        end
-      elsif head.include?("MGMT Event: Discovering") && (m = line.match(/Discovery: (Enabled|Disabled)/))
-        if m[1] == "Disabled"
-          off_at ||= last
-        elsif off_at
-          windows << last - off_at
-          off_at = nil
-        end
-      end
+  def initialize(path)
+    @windows = []
+    @power   = []
+    @first = @last = @off_at = @powered_at = nil
+    io = path.end_with?(".gz") ? Zlib::GzipReader.open(path) : File.open(path)
+    begin
+      io.each_line { |line| read(line.b) }
+    rescue Zlib::Error, EOFError => e
+      @truncated = e.message
     end
-  rescue Zlib::Error, EOFError => e
-    warn "#{path}: truncated (#{e.message})"
+    @windows << @last - @off_at if @off_at
+    @span = @first ? @last - @first : 0.0
   end
-  span = last.to_f - first.to_f
-  puts format("%s: %.0fs, discovery off %.1f%%", path, span, span.positive? ? 100 * windows.sum / span : 0)
-  summary("off windows", windows)
-  summary("power cycle", power)
+
+  def scanning_percentage
+    @span.positive? ? 100 * (1 - @windows.sum / @span) : 0.0
+  end
+
+  def to_s
+    [format("%.0fs, scanning %.1f%%", @span, scanning_percentage),
+     summary("off windows", @windows), summary("power cycle", @power)].join("\n")
+  end
+
+  private
+
+  def read(line)
+    if line.match?(/\A\S/)
+      @head = line
+      now   = capture_time(line)
+      @last = now || @last
+      return unless now && line.match?(/MGMT Command: (Set Powered|Start Discovery|Stop Discovery)/)
+      @power << now - @powered_at if @powered_at
+      @powered_at = line.include?("Set Powered") ? now : nil
+    elsif @head.to_s.include?("MGMT Event: Discovering") && (m = line.match(/Discovery: (Enabled|Disabled)/))
+      m[1] == "Enabled" ? discovery_on : discovery_off
+    end
+  end
+
+  def discovery_on
+    @first ||= @last
+    @windows << @last - @off_at if @off_at
+    @off_at = nil
+  end
+
+  def discovery_off
+    @off_at ||= @last if @first
+  end
+
+  def capture_time(line)
+    if (m = line.match(/(\d\d):(\d\d):(\d\d\.\d+)\s*$/))
+      m[1].to_i * 3600 + m[2].to_i * 60 + m[3].to_f
+    elsif (m = line.match(/\s(\d+\.\d{6})\s*$/))
+      m[1].to_f
+    end
+  end
+
+  def summary(label, values)
+    sorted = values.sort
+    format("  %-12s n=%d total=%.2fs median=%.3fs max=%.2fs over 1.5s: %d", label, sorted.size, sorted.sum,
+           sorted[sorted.size / 2] || 0, sorted.last || 0, sorted.count { |v| v > 1.5 })
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  abort File.readlines(__FILE__)[1..2].join if ARGV.empty?
+  ARGV.each do |path|
+    capture = DiscoveryWindows.new(path)
+    warn "#{path}: truncated (#{capture.truncated})" if capture.truncated
+    puts "#{path}: #{capture}"
+  end
 end

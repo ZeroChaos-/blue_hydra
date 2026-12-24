@@ -206,6 +206,7 @@ once the controller is back.
 `tools/discovery-windows <capture>...` reads a btmon text capture (`btmon_rawlog`,
 plain or `.gz`) and prints how long discovery was off and how long each power
 cycle took. Run it on a capture from before and after a change to compare them.
+The virtual controller tests hold a run to limits on the same figures.
 
 `tools/hw-docker` runs the scripted hardware checks in `tools/hw/` from a
 container, so nothing runs as root on the host (being in the `docker` group is

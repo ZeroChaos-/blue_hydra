@@ -367,7 +367,11 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
   `spec/vhci/e2e_spec.rb`; `spec/support/vhci.rb` has the helpers. Only
   controllers with the emulator's address prefix and manufacturer are ever
   configured. A behaviour btvirt cannot emulate is listed in TODO item 25
-  rather than faked. `spec/support/vhci_proxy.rb` (`VhciProxy`) covers two
+  rather than faked. `spec/vhci/e2e_spec.rb` also limits how long discovery may
+  be off, measured by `tools/discovery-windows` from the kernel's events: total
+  scanning time, the longest gap, the power cycle and watchdog re-arms each have
+  a limit, since one lost fix can hide in the total. CI prints the figures in
+  each run's summary. `spec/support/vhci_proxy.rb` (`VhciProxy`) covers two
   of them: a new vhci controller forwarding to a spare btvirt controller over
   an HCI user channel, reporting any address (all-zero included) and coming
   back under another index on `reopen` (`spec/vhci/proxy_spec.rb`).
