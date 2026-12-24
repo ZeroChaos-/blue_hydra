@@ -17,9 +17,12 @@ module BlueHydra::Command
   #   timeout ::
   #     seconds the command may run before it is sent timeout_signal, or false
   #
+  # A block is given each line of stdout as the command prints it, on the thread
+  # that reads the pipe.
+  #
   # == Returns
   #   Hash containing :stdout, :stderr, :exit_code from the command
-  def execute3(command, timeout=false, timeout_signal="SIGKILL")
+  def execute3(command, timeout=false, timeout_signal="SIGKILL", &on_line)
     stdin = stdout = stderr = thread = nil
     readers = []
 
@@ -31,7 +34,7 @@ module BlueHydra::Command
 
       # Both pipes are read while the child runs: one that fills a pipe
       # (64 KiB) nobody is reading blocks until its timeout kills it.
-      readers = [stdout, stderr].map { |io| read_in_thread(io) }
+      readers = [read_in_thread(stdout, &on_line), read_in_thread(stderr)]
 
       if timeout && !thread.join(timeout)
         BlueHydra.logger.debug("Timeout on command: #{command}")
@@ -99,12 +102,17 @@ module BlueHydra::Command
     end
   end
 
-  # Read +io+ to its end on a thread of its own. An error is raised by the
-  # caller's #value, so the thread does not report it as well.
+  # Read +io+ to its end on a thread of its own, giving the block, if any, each
+  # line as it arrives. An error is raised by the caller's #value, so the thread
+  # does not report it as well.
   def read_in_thread(io)
     Thread.new do
       Thread.current.report_on_exception = false
-      io.read
+      next io.read unless block_given?
+      io.each_line.with_object(+"") do |line, all|
+        all << line
+        yield line
+      end
     end
   end
 

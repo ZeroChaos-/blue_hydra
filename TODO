@@ -182,6 +182,10 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   - Mgmt's and HciCommand's threads no longer wake every 0.5 s to look at
     @running. The Mgmt reader's select times out only when a watchdog re-arm
     will be due.
+  - An ubertooth device is reported once libbtbb has worked out its UAP, not
+    when the 40 s scan ends (UbertoothSurvey). Results are kept when the tool
+    also writes to stderr, which any host/firmware version mismatch makes it
+    do. Not yet run with an Ubertooth.
   - spec/vhci/e2e_spec.rb limits the time discovery is off. Six VM runs before
     and after all of the above: scanning 74.7 to 81.8 %, now 91.7 to 94.9 %;
     longest gap 7.2 s, now 2.2 s. The old code fails all four limits; the reset

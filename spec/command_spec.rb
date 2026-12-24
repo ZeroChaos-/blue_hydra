@@ -16,6 +16,26 @@ describe BlueHydra::Command do
     expect(result[:stderr]).to eq("oops")
   end
 
+  it 'gives a block each line of stdout while the command is still running, and returns it all' do
+    Dir.mktmpdir("bh-command-spec") do |dir|
+      go = File.join(dir, "go")
+      # The child prints its second line only once the first has been handed over.
+      command = "echo one; until [ -e #{go} ]; do sleep 0.05; done; echo two; echo oops >&2"
+      lines = []
+      result = BlueHydra::Command.execute3(command, 10) do |line|
+        lines << line
+        File.write(go, "")
+      end
+      expect(lines).to eq(["one\n", "two\n"])
+      expect(result).to eq(stdout: "one\ntwo", stderr: "oops", exit_code: 0)
+    end
+  end
+
+  it "raises the block's error in the caller" do
+    expect { BlueHydra::Command.execute3("echo one") { raise ArgumentError, "bad line" } }
+      .to raise_error(ArgumentError, "bad line")
+  end
+
   it 'reports a non-zero exit code' do
     expect(BlueHydra::Command.execute3("exit 3")[:exit_code]).to eq(3)
   end

@@ -258,7 +258,9 @@ module BlueHydra
                       if ubertooth_scan_firmware[:exit_code] == 0
                         BlueHydra.logger.debug("Found working ubertooth-scan")
                         self.scanner_status[:ubertooth] = "ubertooth-scan"
-                        @ubertooth_command = "ubertooth-scan -t 40 -U #{BlueHydra.config["ubertooth_index"]}"
+                        # It block-buffers its stdout when that is a pipe.
+                        unbuffer = "stdbuf -oL " if BlueHydra::Command.which("stdbuf")
+                        @ubertooth_command = "#{unbuffer}ubertooth-scan -t 40 -U #{BlueHydra.config["ubertooth_index"]}"
                       else
                         if self.scanner_status[:ubertooth] != 'Disabled, firmware upgrade required'
                           BlueHydra.logger.error("Unable to find ubertooth-scan or ubertooth-rx -z, ubertooth disabled.")
@@ -1811,6 +1813,32 @@ module BlueHydra
       watch_thread(:discovery_thread)
     end
 
+    # One ubertooth scan, reporting each address as soon as it is known. The
+    # tool's closing list repeats them all, which refreshes last_seen.
+    def ubertooth_scan
+      survey = BlueHydra::UbertoothSurvey.new
+      output = BlueHydra::Command.execute3(@ubertooth_command, 60) do |line|
+        address = survey.address(line)
+        next unless address
+
+        # note that things here are being manually [array] wrapped
+        # so that they follow the data patterns set by the parser
+        result_queue.push({
+          address:      [address],
+          last_seen:    [Time.now.to_i],
+          classic_mode: [true]
+        })
+
+        push_to_queue(:classic, address)
+      end
+      return unless output[:stderr]
+
+      BlueHydra.logger.error("Error with ubertooth-{scan,rx}..")
+      output[:stderr].split("\n").each do |ln|
+        BlueHydra.logger.error(ln)
+      end
+    end
+
     # thread to manage the ubertooth device where available
     def start_ubertooth_thread
       BlueHydra.logger.info("Ubertooth thread starting")
@@ -1828,29 +1856,7 @@ module BlueHydra
               end
 
               self.scanner_status[:ubertooth] = Time.now.to_i unless BlueHydra.daemon_mode
-              ubertooth_output = BlueHydra::Command.execute3(@ubertooth_command,60)
-              if ubertooth_output[:stderr]
-                BlueHydra.logger.error("Error with ubertooth-{scan,rx}..")
-                ubertooth_output[:stderr].split("\n").each do |ln|
-                  BlueHydra.logger.error(ln)
-                end
-              else
-                ubertooth_output[:stdout].each_line do |line|
-                  if line =~ /^[\?:]{6}[0-9a-f:]{11}/i
-                    address = line.scan(/^((\?\?:){2}([0-9a-f:]*))/i).flatten.first.gsub('?', '0')
-
-                    # note that things here are being manually [array] wrapped
-                    # so that they follow the data patterns set by the parser
-                    result_queue.push({
-                      address:      [address],
-                      last_seen:    [Time.now.to_i],
-                      classic_mode: [true]
-                    })
-
-                    push_to_queue(:classic, address)
-                  end
-                end
-              end
+              ubertooth_scan
 
               # scan with ubertooth for 40 seconds, sleep for 1, reset, repeat
               sleep 1
