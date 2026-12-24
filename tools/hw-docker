@@ -3,6 +3,9 @@
 # from a container instead of as root on the host.
 #
 #   tools/hw-docker bind-check [SECONDS]          TODO item 26 (default 150 s a run)
+#   tools/hw-docker run-check SECONDS REF...      runs each commit twice, in
+#       turn, then the last one with the controller dropped; REF . is the
+#       working tree; bluetoothd may run
 #   tools/hw-docker presence-check [SCENARIO...]  TODO item 20 (default a b c m d)
 #   tools/hw-docker dongle-check [MODE...]        TODO items 20, 25, 26 on an
 #       LE-only no-address dongle (default: setup assigned static-nodebugfs
@@ -12,7 +15,7 @@
 #       BH_HW_OTHER or the lowest-numbered other controller. They are found
 #       again by USB port for each step, since their indexes move.
 #
-# Stop bluetoothd on the host first. Output goes to hw-out/<test>-<time>/
+# Stop bluetoothd on the host first, except for run-check. Output goes to hw-out/<test>-<time>/
 # (ignored by git): summary.txt with addresses replaced, plus btmon captures,
 # logs and databases that keep them. Environment: BH_HW_HCI (default: the
 # only hciN), BH_HW_IMAGE (default blue-hydra-vhci-ubuntu-26.04, built by
@@ -29,7 +32,7 @@
 set -eu
 
 usage() {
-	sed -n '2,30s/^# \{0,1\}//p' "$0" >&2
+	sed -n '2,33s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 }
 
@@ -97,7 +100,7 @@ current_hci() {
 hci=$(current_hci)
 image=${BH_HW_IMAGE:-blue-hydra-vhci-ubuntu-26.04}
 
-if pgrep -x bluetoothd >/dev/null; then
+if [ "$test" != run-check ] && pgrep -x bluetoothd >/dev/null; then
 	echo "hw-docker: bluetoothd is running; stop it first (rc-service bluetooth stop / systemctl stop bluetooth)" >&2
 	exit 1
 fi
@@ -128,6 +131,14 @@ run_step() {
 		exec ruby "/src/tools/hw/$test.rb" /out "$@"
 }
 
+# The adapter's own USB device and driver directories, for tools/controller-drop.
+usb_mounts() {
+	usbdev=$(dirname "$(readlink -f "/sys/class/bluetooth/$hci/device")")
+	[ -f "$usbdev/authorized" ] || { echo "hw-docker: $hci is not a USB controller" >&2; exit 1; }
+	driver=$(readlink -f "/sys/class/bluetooth/$hci/device/driver")
+	extra="--mount type=bind,src=$usbdev,dst=$usbdev --mount type=bind,src=$driver,dst=$driver"
+}
+
 case $test in
 bind-check)
 	seconds=${1:-150}
@@ -143,11 +154,39 @@ bind-check)
 	run_step "$debugfs" static-off
 	echo "hw-docker: PHONE: its screen may turn off"
 	;;
+run-check)
+	[ $# -ge 2 ] || usage
+	seconds=$1
+	shift
+	usb_mounts
+	trees=$(mktemp -d)
+	trap 'rm -r "$trees"' EXIT
+	trap 'exit 130' INT TERM HUP
+	tree_name() {
+		if [ "$1" = . ]; then echo worktree; else git -C "$tree" rev-parse --short "$1^{commit}"; fi
+	}
+	for ref in "$@"; do
+		sha=$(tree_name "$ref")
+		mkdir -p "$trees/$sha"
+		if [ "$ref" = . ]; then
+			(cd "$tree" && git ls-files -co --exclude-standard | tar c -T -) | tar x -C "$trees/$sha"
+		else
+			git -C "$tree" archive "$sha" | tar x -C "$trees/$sha"
+		fi
+	done
+	run_tree() {
+		run_step "--mount type=bind,src=$trees/$1,dst=/tree,readonly -e BH_HW_SRC=/tree $4" "$2" "$seconds" $3
+	}
+	for round in 1 2; do
+		for ref in "$@"; do
+			sha=$(tree_name "$ref")
+			run_tree "$sha" "$sha-$round" "" ""
+		done
+	done
+	run_tree "$sha" "$sha-drop" drop "$extra"
+	;;
 presence-check)
-	usbdev=$(dirname "$(readlink -f "/sys/class/bluetooth/$hci/device")")
-	[ -f "$usbdev/authorized" ] || { echo "hw-docker: $hci is not a USB controller" >&2; exit 1; }
-	driver=$(readlink -f "/sys/class/bluetooth/$hci/device/driver")
-	extra="--mount type=bind,src=$usbdev,dst=$usbdev --mount type=bind,src=$driver,dst=$driver"
+	usb_mounts
 	# scenario m: a dummy vhci controller takes the index while ours is away
 	[ -c /dev/vhci ] && extra="$extra --device /dev/vhci"
 	run_step "$extra" "$@"

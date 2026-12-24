@@ -212,20 +212,25 @@ container, so nothing runs as root on the host (being in the `docker` group is
 root-equivalent, but every option the container gets is in the script). It
 uses the `blue-hydra-vhci-ubuntu-26.04` image from `tools/ci-docker --vhci`,
 host networking and `NET_ADMIN`/`NET_RAW`, never `--privileged` or `/dev`.
-Stop `bluetoothd` first: it would enable and power the controller itself.
+Stop `bluetoothd` first, except for `run-check`: it would enable and power the
+controller itself.
 
 ```
 tools/hw-docker bind-check [SECONDS]          # TODO item 26: a phone with its screen on, nearby
+tools/hw-docker run-check SECONDS REF...      # compare commits, e.g. run-check 120 master HEAD
 tools/hw-docker presence-check [a b c m d]    # TODO item 20: drops the controller off USB
 tools/hw-docker dongle-check [MODE...]        # TODO items 20, 25, 26: two LE-only dongles
 ```
 
+`run-check` runs each commit (`.` for the working tree) twice in turn, then the last one with the
+controller dropped for 3 s halfway, and reports scanning uptime, version reads,
+the counters, power failures and discovery-off time of each run.
 `bind-check` probes and runs blue_hydra (`gatt_scan` on, `SECONDS` each,
 default 150) with the adapter's public identity, then with a static random one
 (`btmgmt static-addr` plus debugfs `force_static_address`), then again with the
 static one from a container without debugfs, and always puts the public one
 back. `presence-check` drops the controller with `tools/controller-drop` during
-the discovery sleep, a scan phase, a connect phase, while a dummy vhci
+the discovery sleep, a scan phase, an auto-connect, while a dummy vhci
 controller takes its index (`m`, when `/dev/vhci` exists) and once past the
 60 s wait, timed from a live btmon. The adapter is
 followed by its address, since a reset can bring it back under another index;

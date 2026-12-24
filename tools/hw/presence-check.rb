@@ -5,8 +5,8 @@
 # reenumerate):
 #   a  --no-info, dropped for 3 s during the discovery sleep
 #   b  dropped for 3 s in a scan phase (8 s after a Start Discovery)
-#   c  dropped for 3 s in a connect phase (just after the Stop Discovery that
-#      follows an Add Device); skipped if none comes within 5 minutes
+#   c  dropped for 3 s while an auto-connect is under way (just after an Add
+#      Device); skipped if none comes within 5 minutes
 #   m  dropped for 6 s while a dummy vhci controller (no emulator behind it)
 #      takes its index, so it comes back under another one; needs /dev/vhci
 #   d  dropped for 75 s, past CONTROLLER_RETURN_TIMEOUT: expect one FATAL
@@ -16,7 +16,7 @@ require_relative "lib"
 
 DROP_MODE = ENV.fetch("BH_HW_DROP_MODE", "reenumerate")
 AFTER_RETURN = 45
-CONNECT_PHASE_WAIT = 300
+ADD_DEVICE_WAIT = 300
 RETURN_TIMEOUT = 60 # BlueHydra::Mgmt::CONTROLLER_RETURN_TIMEOUT
 
 def drop(seconds)
@@ -79,6 +79,7 @@ def report(name, run, watch, before, dropped_at, returned_at)
   gap = Hw.follow_gap(log)
   Hw.log(format("%s: bt_device and btmon followed %.1fs after Mgmt did", name, gap)) if gap
   Hw.log("#{name}: #{run.counter_line('Controller')}")
+  Hw.log("#{name}: #{run.counter_line('Auto-connect')}")
   Hw.log("#{name}: #{run.counter_line('Discovery re-arm')}") if run.counters["Discovery re-arm"]
   Hw.log("#{name}: start-discovery failures in log: " \
          "#{pick.(/cannot discover anything|blue_hydra_start_discovery_failed/).size}, " \
@@ -109,14 +110,8 @@ begin
       end
     when "c"
       scenario("c", watch) do |_run, started|
-        hit = Hw.wait_until(CONNECT_PHASE_WAIT, step: 0.05) do
-          stop = watch.last(:stop)
-          next unless stop && stop.at >= started
-          start = watch.since(started, :start).reverse.find { |e| e.at <= stop.at }
-          start && watch.since(start.at, :add).any? { |e| e.at <= stop.at }
-        end
-        next "no connect phase within #{CONNECT_PHASE_WAIT} s" unless hit
-        sleep 0.3
+        hit = Hw.wait_until(ADD_DEVICE_WAIT, step: 0.02) { watch.since(started, :add).any? }
+        next "no Add Device within #{ADD_DEVICE_WAIT} s" unless hit
       end
     when "m"
       occupy = lambda do |dropped_at|
