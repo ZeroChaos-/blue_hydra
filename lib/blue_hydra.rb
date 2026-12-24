@@ -74,9 +74,18 @@ module BlueHydra
   # 1.2.0 drop status sync, restart will use a reset message to reset statuses if we miss both the original message and the daily changed syncs
   VERSION = '1.2.0'
 
+  # Directory that holds the config, the logs and the database in place of the
+  # usual ones, or nil. For a replay that must not touch the installed files:
+  # the adapter is not read either. Set @@state_dir before requiring this file.
+  def self.state_dir
+    @@state_dir ||= nil
+  end
+
   # Config file located in /etc/blue_hydra/blue_hydra.yml when installed system-wide
   # or in the local directory if run from a git checkout.
-  CONFIG_FILE = if ENV["BLUE_HYDRA"] == "test"
+  CONFIG_FILE = if state_dir
+              File.join(state_dir, "blue_hydra.yml")
+            elsif ENV["BLUE_HYDRA"] == "test"
               File.expand_path('../../blue_hydra.yml', __FILE__)
             elsif Dir.exist?('/etc/blue_hydra')
               '/etc/blue_hydra/blue_hydra.yml'
@@ -174,7 +183,9 @@ module BlueHydra
   File.write(CONFIG_FILE, @@config.to_yaml.gsub("---\n",''))
 
   # blue_hydra.log will be written to /var/log/blue_hydra if the path exists, or in the local directory
-  LOGFILE = if ENV["BLUE_HYDRA"] == "test"
+  LOGFILE = if state_dir
+              File.join(state_dir, "blue_hydra.log")
+            elsif ENV["BLUE_HYDRA"] == "test"
               File.expand_path('../../blue_hydra.log', __FILE__)
             elsif Dir.exist?('/var/log/blue_hydra')
               File.expand_path('/var/log/blue_hydra/blue_hydra.log', __FILE__)
@@ -232,7 +243,9 @@ module BlueHydra
   # the RSSI log will only get used if the appropriate config value is set
   #
   # blue_hydra_rssi.log will be written to /var/log/blue_hydra if the path exists, or in the local directory
-  RSSI_LOGFILE = if ENV["BLUE_HYDRA"] == "test"
+  RSSI_LOGFILE = if state_dir
+              File.join(state_dir, "blue_hydra_rssi.log")
+            elsif ENV["BLUE_HYDRA"] == "test"
               File.expand_path('../../blue_hydra_rssi.log', __FILE__)
             elsif Dir.exist?('/var/log/blue_hydra')
               File.expand_path('/var/log/blue_hydra/blue_hydra_rssi.log', __FILE__)
@@ -254,7 +267,9 @@ module BlueHydra
   # the chunk log will only get used if the appropriate config value is set
   #
   # blue_hydra_chunk.log will be written to /var/log/blue_hydra if the path exists, or in the local directory
-  CHUNK_LOGFILE = if ENV["BLUE_HYDRA"] == "test"
+  CHUNK_LOGFILE = if state_dir
+              File.join(state_dir, "blue_hydra_chunk.log")
+            elsif ENV["BLUE_HYDRA"] == "test"
               File.expand_path('../../blue_hydra_chunk.log', __FILE__)
             elsif Dir.exist?('/var/log/blue_hydra')
               File.expand_path('/var/log/blue_hydra/blue_hydra_chunk.log', __FILE__)
@@ -504,7 +519,7 @@ BlueHydra::EnumLocalAddr = Proc.new do
 end
 
 begin
-  local_adapter_address = BlueHydra::EnumLocalAddr.call.first
+  local_adapter_address = BlueHydra.state_dir ? BlueHydra::Mgmt::NO_ADDRESS : BlueHydra::EnumLocalAddr.call.first
   raise "no address for #{BlueHydra.config["bt_device"]}" if local_adapter_address.nil?
 rescue
   if ENV["BLUE_HYDRA"] == "test"
@@ -538,13 +553,19 @@ DB_PATH          = File.join(DB_DIR, DB_NAME)
 #
 # When running the rspec tets the BLUE_HYDRA environmental value will be set to
 # 'test' and all tests should run with an in-memory db.
-db_path = if ENV["BLUE_HYDRA"] == "test" || BlueHydra.no_db
-            'sqlite::memory:?cache=shared'
+#
+# DB_FILE is nil for an in-memory db.
+DB_FILE = if BlueHydra.state_dir
+            File.join(BlueHydra.state_dir, DB_NAME)
+          elsif ENV["BLUE_HYDRA"] == "test" || BlueHydra.no_db
+            nil
           elsif Dir.exist?(DB_DIR)
-            "sqlite:#{DB_PATH}"
+            DB_PATH
           else
-            "sqlite:#{DB_NAME}"
+            DB_NAME
           end
+
+db_path = DB_FILE ? "sqlite:#{DB_FILE}" : 'sqlite::memory:?cache=shared'
 
 # create the db file
 DataMapper.setup(:default, db_path)
@@ -552,11 +573,12 @@ DataMapper.setup(:default, db_path)
 def brains_to_floor
   # in the case of an invalid / blank/ corrupt DB file we will back up the old
   # file and then create a new db to proceed.
-  db_file = if Dir.exist?('/etc/blue_hydra/')
-              "/etc/blue_hydra/blue_hydra.db"
-            else
-              "blue_hydra.db"
-            end
+  db_file = DB_FILE
+  unless db_file
+    BlueHydra.logger.fatal("The in-memory database cannot be used.")
+    puts("The in-memory database cannot be used.")
+    exit 1
+  end
   BlueHydra.logger.error("#{db_file} is not valid. Backing up to #{db_file}.corrupt and recreating...")
   BlueHydra.send_event("blue_hydra", {
     key:       'blue_hydra_db_corrupt',
