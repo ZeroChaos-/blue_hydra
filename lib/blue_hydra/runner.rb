@@ -16,7 +16,6 @@ module BlueHydra
                   :chunker_thread,
                   :parser_thread,
                   :signal_spitter_thread,
-                  :empty_spittoon_thread,
                   :cui_status,
                   :cui_thread,
                   :api_thread,
@@ -164,8 +163,8 @@ module BlueHydra
         # RSSI API
         if BlueHydra.signal_spitter
           @rssi_data_mutex = Mutex.new #this is used by parser thread too
+          @rssi_data = {}
           start_signal_spitter_thread
-          start_empty_spittoon_thread
         end
 
         # start the thread responsible for parsing the chunks into little data
@@ -329,7 +328,6 @@ module BlueHydra
 
       if BlueHydra.signal_spitter
         x[:signal_spitter_thread] = self.signal_spitter_thread.status
-        x[:empty_spittoon_thread] = self.empty_spittoon_thread.status
       end
 
       x[:cui_thread] = self.cui_thread.status unless BlueHydra.daemon_mode
@@ -451,7 +449,6 @@ module BlueHydra
       self.api_thread.kill            if self.api_thread
       self.cui_thread.kill            if self.cui_thread
       self.signal_spitter_thread.kill if self.signal_spitter_thread
-      self.empty_spittoon_thread.kill if self.empty_spittoon_thread
 
       self.raw_queue          = nil
       self.chunk_queue        = nil
@@ -1999,7 +1996,6 @@ module BlueHydra
         begin
 
           scan_results = {}
-          @rssi_data ||= {} if BlueHydra.signal_spitter
 
           # get the chunks and parse them, track history, update CUI and push
           # to data processing thread. The pop blocks; the loop ends when stop
@@ -2073,10 +2069,7 @@ module BlueHydra
                             BlueHydra.rssi_logger.info(msg)
                           end
                           if BlueHydra.signal_spitter
-                            @rssi_data_mutex.synchronize {
-                              @rssi_data[address] ||= []
-                              @rssi_data[address] << {ts: ts, dbm: rssi}
-                            }
+                            record_rssi(address, ts, rssi)
                           end
                         end
                       end
@@ -2172,14 +2165,10 @@ module BlueHydra
                 rescue Timeout::Error
                   client.puts "ah ah ah, you didn't say the magic word"
                   client.close
-                  return
+                  next
                 end
                 if magic_word == 'bluetooth'
-                  if @rssi_data
-                    @rssi_data_mutex.synchronize {
-                      client.puts JSON.generate(@rssi_data)
-                    }
-                  end
+                  client.puts JSON.generate(recent_rssi)
                 end
                 client.close
               end
@@ -2200,32 +2189,30 @@ module BlueHydra
       end
     end
 
-    def start_empty_spittoon_thread
-      self.empty_spittoon_thread = Thread.new do
-        BlueHydra.logger.debug("RSSI cleanup starting")
-        begin
-          signal_timeout = 120
-          sleep signal_timeout #no point in cleaning until there is stuff to clean
-          loop do
-            sleep 1 #this is pretty agressive but it seems fine
-            @rssi_data_mutex.synchronize {
-              @rssi_data.each do |address, address_meta|
-                @rssi_data[address].select{|d| d[:ts] > Time.now.to_i - signal_timeout} if @rssi_data[address]
-              end
-            }
-          end
-        rescue => e
-          BlueHydra.logger.error("RSSI cleanup thread #{e.message}")
-          e.backtrace.each do |x|
-            BlueHydra.logger.error("#{x}")
-          end
-          BlueHydra.send_event('blue_hydra',
-          {key: 'blue_hydra_rssi_cleanup_thread_error',
-          title: 'Blue Hydras RSSI Cleanup Thread Encountered An Error',
-          message: "RSSI CLEANUP thread error: #{e.message}",
-          severity: 'ERROR'
-          })
-        end
+    # Seconds of RSSI history kept for the RSSI API.
+    RSSI_HISTORY = 120
+
+    # Add one RSSI reading and drop the expired ones. An address moves to the
+    # end of the Hash with each reading, so expired addresses are always at the
+    # front and only those are looked at.
+    def record_rssi(address, ts, dbm)
+      @rssi_data_mutex.synchronize do
+        cutoff   = Time.now.to_i - RSSI_HISTORY
+        readings = @rssi_data.delete(address) || []
+        readings.shift while readings.any? && readings.first[:ts] <= cutoff
+        readings << {ts: ts, dbm: dbm}
+        @rssi_data[address] = readings
+        @rssi_data.shift while @rssi_data.first.last.last[:ts] <= cutoff && @rssi_data.size > 1
+      end
+    end
+
+    # Every address's readings from the last RSSI_HISTORY seconds.
+    def recent_rssi
+      @rssi_data_mutex.synchronize do
+        cutoff = Time.now.to_i - RSSI_HISTORY
+        @rssi_data.each_value { |readings| readings.reject! { |reading| reading[:ts] <= cutoff } }
+        @rssi_data.reject! { |_address, readings| readings.empty? }
+        @rssi_data.transform_values(&:dup)
       end
     end
 

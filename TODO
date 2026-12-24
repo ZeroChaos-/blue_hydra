@@ -169,6 +169,8 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     being written.
   - execute3 reads the child's output while it runs. Output over 64 KiB used to
     block the child until its timeout killed it.
+  - The RSSI API's history is pruned to 120 s as readings arrive. The cleanup
+    thread discarded its own result, so nothing was ever dropped.
 
 
 ================================================================================

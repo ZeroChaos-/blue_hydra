@@ -194,4 +194,29 @@ describe "BlueHydra::Runner event-driven waits" do
       expect(BlueHydra.logger).not_to have_received(:error)
     end
   end
+
+  describe "RSSI history" do
+    before do
+      runner.instance_variable_set(:@rssi_data_mutex, Mutex.new)
+      runner.instance_variable_set(:@rssi_data, {})
+    end
+
+    let(:now)    { Time.now.to_i }
+    let(:stored) { runner.instance_variable_get(:@rssi_data) }
+
+    it "drops expired readings and addresses as new ones are recorded" do
+      runner.record_rssi("A", now - 300, -50)
+      runner.record_rssi("B", now - 200, -51)
+      runner.record_rssi("B", now - 10, -52)
+      runner.record_rssi("C", now, -53)
+      expect(stored).to eq("B" => [{ ts: now - 10, dbm: -52 }], "C" => [{ ts: now, dbm: -53 }])
+    end
+
+    it "returns only recent readings, whatever was recorded last" do
+      stored["A"] = [{ ts: now - 300, dbm: -50 }]
+      stored["B"] = [{ ts: now - 300, dbm: -51 }, { ts: now - 5, dbm: -52 }]
+      expect(runner.recent_rssi).to eq("B" => [{ ts: now - 5, dbm: -52 }])
+      expect(stored.keys).to eq(["B"])
+    end
+  end
 end

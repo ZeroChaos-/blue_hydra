@@ -198,7 +198,6 @@ begin
 
       if BlueHydra.signal_spitter
         threads << :signal_spitter_thread
-        threads << :empty_spittoon_thread
       end
 
       threads.each do |thread_key|
