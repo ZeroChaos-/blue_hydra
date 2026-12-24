@@ -47,7 +47,8 @@ next cycle.
   whose work ends or fails at once from spinning; they are not polls.
 - **Use a timer when the kernel gives no event,** and say at the site which
   event is missing and where in the source. Existing cases:
-  - `rearm_watchdog`: a refused discovery re-arm is dropped with no event.
+  - `rearm_watchdog`: a refused discovery re-arm is answered, but no event says
+    when another try would be accepted.
   - `LeConnect#wait_for_connect`: a suspended channel never reports
     `EPOLLOUT`, so link-up is read between select slices.
 - **A backstop timer never replaces the event path.** The event handles the
@@ -73,7 +74,7 @@ across.
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore at the next scan tick or phase | |
-| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm; runs the installed Device Connected callback | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
@@ -164,8 +165,12 @@ detail.
 - `Mgmt.discovery_on?`: Start Discovery answers `0x0a` BUSY when discovery is
   already running, so BUSY is success and must be neither retried nor treated as
   failure. Doing so once killed a healthy process.
-- `rearm_watchdog`: a refused discovery re-arm is dropped unread and no further
-  event retries it, so a timer re-arms as well, respecting `@discovery_suppressed`.
+- `Mgmt#pay_owed_rearm`: a re-arm skipped by the rate limit, or because a command
+  was in flight, is sent on the event that ends the reason: an LE Device
+  Connected or Connect Failed (the kernel stopped the scan for that connect,
+  `hci_le_create_conn_sync`), or the command's reply. A restore starts discovery
+  itself. `rearm_watchdog` is the backstop for the rest, a refused re-arm
+  included, respecting `@discovery_suppressed`.
 - `UNREACHABLE_ERRORS` includes `ENOSYS`: `bt_to_errno()` maps unknown HCI statuses
   to ENOSYS and has no entry for `0x3e` Connection Failed to be Established, the
   ordinary unanswered-connect outcome (about half of LE connections at the
@@ -302,7 +307,9 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   mapping, which are then dropped as `zero-address`. Both stay near 0 on current
   btmon, which resolves handles itself; `handle-unmapped` climbs only for links
   that were up before btmon started.
-- discovery re-arm: read `issued`, `rate-limited`, `watchdog`, `refused` together.
+- discovery re-arm: read `issued`, `rate-limited`, `owed-sent`, `watchdog`,
+  `refused` together. `owed-sent` is the skipped re-arms an event sent;
+  `watchdog` climbing instead means the event was missing.
 - GATT: `attempted` = `in-flight` + the ten outcome counters (`complete`,
   `partial`, `protected`, `unchanged`, `refreshed`, `hash-retry`, `busy`,
   `timeout`, `disconnected`, `error`)

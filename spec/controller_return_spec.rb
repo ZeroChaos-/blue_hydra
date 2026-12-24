@@ -971,8 +971,9 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
                                        BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO])
     end
 
-    it "sends none from its controller's Index Removed until the restore has run, then the watchdog re-arms" do
+    it "sends none from its controller's Index Removed until the restore has run, which starts discovery itself" do
       skip_settings_reapply
+      mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
       go = Queue.new
       expect(mgmt.send(:rearm_discovery?)).to be(true)
       kernel_event(BlueHydra::Mgmt::EV_INDEX_REMOVED, 1)
@@ -982,18 +983,36 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       kernel_event(BlueHydra::Mgmt::EV_INDEX_ADDED)
       expect(mgmt.send(:rearm_discovery?)).to be(false)
 
-      run_kernel(wait_on(go), short_restore, answer(success)) # the watchdog's re-arm
+      run_kernel(wait_on(go), short_restore, answer(success)) # Start Discovery
       start_tracking
       expect(mgmt.send(:rearm_discovery?)).to be(false)
       go << :restore
       eventually { mgmt.controller_generation == 1 }
       expect(mgmt.send(:rearm_discovery?)).to be(true)
 
-      mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
-      mgmt.instance_variable_set(:@discovering_since, Time.now - 10)
-      run_watchdog
-      expect(mgmt.rearm_watchdog_count).to eq(1)
       expect(opcodes).to eq(short_restore_opcodes + [BlueHydra::Mgmt::CMD_START_DISCOVERY])
+      expect([mgmt.rearm_count, mgmt.rearm_watchdog_count]).to eq([0, 0])
+    end
+
+    it "leaves discovery off after a restore inside a connect window" do
+      skip_settings_reapply
+      mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
+      mgmt.instance_variable_set(:@discovery_suppressed, true)
+      kernel_event(BlueHydra::Mgmt::EV_INDEX_REMOVED)
+      run_kernel(short_restore)
+      start_tracking
+      eventually { mgmt.controller_generation == 1 }
+      expect(opcodes).to eq(short_restore_opcodes)
+    end
+
+    it "logs a Start Discovery the restored controller refuses and finishes the restore" do
+      skip_settings_reapply
+      mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
+      kernel_event(BlueHydra::Mgmt::EV_INDEX_REMOVED)
+      run_kernel(short_restore, answer(BlueHydra::Mgmt::STATUS_REJECTED))
+      start_tracking
+      eventually { mgmt.controller_generation == 1 }
+      expect(BlueHydra.logger).to have_received(:warn).with(/restarting discovery on hci0 .* failed \(status 0x0b/)
     end
 
     # rfkill-reset runs on a controller that is still there, so discovery is

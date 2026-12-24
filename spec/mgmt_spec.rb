@@ -874,6 +874,80 @@ describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
     5.times { deliver_stopped }
     expect(mgmt.rearm_count).to eq(0)
   end
+
+  # spec/fixtures/btmon_vhci_e2e.log: Device Connected came within 0.2 ms of a
+  # rate-limited stop, and discovery then stayed off 2.0 s until the watchdog.
+  describe "a re-arm that was skipped" do
+    def deliver_connection(event, type = BlueHydra::Mgmt::LE_PUBLIC)
+      params = BlueHydra::Mgmt.pack_address("02:00:00:00:00:01") + [type, 0].pack("CC")
+      mgmt.send(:dispatch_event, event, params, 0)
+    end
+
+    def deliver_reply(opcode)
+      mgmt.send(:handle_packet, BlueHydra::Mgmt.encode_packet(BlueHydra::Mgmt::EV_CMD_COMPLETE, 0, [opcode, 0].pack("S<C")))
+    end
+
+    def pending(opcode)
+      mgmt.instance_variable_set(:@pending_opcode, opcode)
+    end
+
+    def sent
+      [mgmt.rearm_count, mgmt.rearm_owed_count]
+    end
+
+    [BlueHydra::Mgmt::EV_DEVICE_CONNECTED, BlueHydra::Mgmt::EV_CONNECT_FAILED].each do |event|
+      it "goes out on LE connection event 0x%04x, inside the rate limit" % event do
+        2.times { deliver_stopped }
+        expect(sent).to eq([1, 0])
+        deliver_connection(event)
+        expect(sent).to eq([2, 1])
+        deliver_connection(event)
+        expect(sent).to eq([2, 1]) # once per skipped re-arm
+      end
+    end
+
+    it "is not sent on a disconnect or a BR/EDR connection" do
+      2.times { deliver_stopped }
+      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED)
+      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, BlueHydra::Mgmt::ADDR_TYPE_BREDR)
+      expect(sent).to eq([1, 0])
+    end
+
+    it "is dropped once discovery is on again" do
+      2.times { deliver_stopped }
+      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, discovering_event(true), 0)
+      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
+      expect(sent).to eq([1, 0])
+    end
+
+    it "is not sent inside a connect window or during shutdown" do
+      2.times { deliver_stopped }
+      mgmt.instance_variable_set(:@discovery_suppressed, true)
+      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
+      mgmt.instance_variable_set(:@discovery_suppressed, false)
+      mgmt.stopping!
+      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
+      expect(sent).to eq([1, 0])
+    end
+
+    it "goes out on the reply to the command that was in flight, not before" do
+      pending(BlueHydra::Mgmt::CMD_ADD_DEVICE)
+      deliver_stopped
+      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
+      expect(sent).to eq([0, 0])
+      deliver_reply(BlueHydra::Mgmt::CMD_ADD_DEVICE)
+      expect(sent).to eq([1, 1])
+    end
+
+    it "is not owed for a stop during Set Powered" do
+      pending(BlueHydra::Mgmt::CMD_SET_POWERED)
+      deliver_stopped
+      deliver_reply(BlueHydra::Mgmt::CMD_SET_POWERED)
+      pending(nil)
+      deliver_connection(BlueHydra::Mgmt::EV_CONNECT_FAILED)
+      expect(sent).to eq([0, 0])
+    end
+  end
 end
 
 # The discovery-off budget has to be measured against the kernel's own state. A

@@ -159,6 +159,8 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   - hci_reset no longer sleeps 1 s after each Set Powered. The pauses were a
     2022 workaround for BlueZ 5.64's bluetoothctl. Checked against emulated
     controllers only; see item 27.
+  - A skipped discovery re-arm is sent on the connection outcome or command
+    reply that ends the reason (`owed-sent`), not 2 s later by the watchdog.
 
 
 ================================================================================
