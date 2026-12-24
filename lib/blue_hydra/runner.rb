@@ -221,8 +221,6 @@ module BlueHydra
         # ubertooth available and then initialize a thread to manage that
         # device as needed
         unless BlueHydra.config["file"]
-          #I am hoping this sleep randomly fixing the display issue in cui
-          sleep 1
           # Handle ubertooth
           # add in additional hardware detection using `lsusb -d 1d50:6002` exit code
           if ::File.executable?(`command -v lsusb 2> /dev/null`.chomp)
