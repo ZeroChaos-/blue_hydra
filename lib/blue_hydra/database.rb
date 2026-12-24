@@ -14,14 +14,20 @@ module BlueHydra
   # Opens the SQLite database, creating it, or converting one written by
   # DataMapper, first. The version is SQLite's user_version, in the file header.
   module Database
-    VERSION = 1
+    VERSION = 2
 
     DEVICES       = :blue_hydra_devices
     SYNC_VERSIONS = :blue_hydra_sync_versions
 
     # Version => the step that brings the one before it up to it. A step runs in
     # one transaction with its version number.
-    UPGRADES = {}.freeze
+    UPGRADES = {
+      # Both are looked up on every update of a device.
+      2 => lambda { |db|
+        db.add_index(DEVICES, :address, name: :blue_hydra_devices_address)
+        db.add_index(DEVICES, :uap_lap, name: :blue_hydra_devices_uap_lap)
+      }
+    }.freeze
 
     # Column => type, in order. device.rb says what the less obvious ones hold.
     DEVICE_COLUMNS = {

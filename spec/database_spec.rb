@@ -448,6 +448,22 @@ describe BlueHydra::Database do
   end
 
   describe "versions" do
+    def plan(where) = sqlite { |db| db.execute("EXPLAIN QUERY PLAN SELECT * FROM blue_hydra_devices WHERE #{where}").flatten.join(" ") }
+
+    it "2 indexes address and uap_lap, in new, converted and version 1 databases" do
+      start
+      expect(plan("address = 'x' ORDER BY id")).to include("blue_hydra_devices_address")
+      expect(plan("uap_lap = 'x' ORDER BY id")).to include("blue_hydra_devices_uap_lap")
+
+      FileUtils.rm(file)
+      datamapper_database
+      start("BlueHydra::Database.singleton_class.prepend(Module.new { def upgrade(_); Process.kill(:KILL, Process.pid); sleep; end })")
+      expect(version).to eq(1)
+      expect(start.output).to include("OPENED 2")
+      expect(version).to eq(2)
+      expect(plan("address = 'x' ORDER BY id")).to include("blue_hydra_devices_address")
+    end
+
     it "refuses a newer database and does not change it" do
       start
       sqlite { |db| db.execute("PRAGMA user_version = 99") }
