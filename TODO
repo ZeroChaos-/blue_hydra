@@ -176,6 +176,8 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     the link drop, with 1 s as the cap.
   - The CUI waits for a key, a resize or its 1 s redraw. It ran stty twice every
     0.2 s. A resize keeps the sort order.
+  - The CUI sends the terminal only what changed, not a cleared and reprinted
+    frame each second.
   - HciCommand reopens its socket at the restore, with a 2 s retry behind it.
   - bin/blue_hydra waits on a queue fed by the signal traps and by worker
     threads as they end.

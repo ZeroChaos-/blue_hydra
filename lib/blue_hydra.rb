@@ -497,6 +497,7 @@ require 'blue_hydra/runner'
 require 'blue_hydra/command'
 require 'blue_hydra/device'
 require 'blue_hydra/sync_version'
+require 'blue_hydra/screen'
 require 'blue_hydra/cli_user_interface'
 require 'blue_hydra/cli_user_interface_tracker'
 

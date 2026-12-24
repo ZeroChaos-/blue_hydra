@@ -100,6 +100,18 @@ same reason it must stay cheap: an unheld auto-connected LE link lives about 2 s
 and the discovery thread can be blocked for longer than that inside a synchronous
 mgmt command.
 
+## Drawing the CUI
+
+- The CUI loop writes to the terminal only through `Screen`
+  (`lib/blue_hydra/screen.rb`), never with `puts`: `Screen` sends what differs
+  from the frame it remembers, so other output stays until the next key press or
+  60th draw repaints every line.
+- Each line given to `Screen#draw` takes one terminal row. `render_cui` breaks
+  the status lines and clips the table.
+- Colour a whole line or expect the whole line to be sent on each change.
+- The output is no longer whole frames. `tools/vt_screen.rb` (`VtScreen`) turns
+  it back into what the terminal shows, for specs and `tools/hw`.
+
 ## Kernel facts the code depends on
 
 Verify against kernel source before changing any of these;

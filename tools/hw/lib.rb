@@ -12,6 +12,7 @@ require "socket"
 require "open3"
 require "zlib"
 require "time"
+require_relative "../vt_screen"
 
 module Hw
   BLUEZ = ENV.fetch("BLUEZ", "/opt/bluez")
@@ -389,8 +390,7 @@ module Hw
 
     def collect
       @output = @output.dup.force_encoding(Encoding::UTF_8).scrub
-      frames = @output.split("\e[H\e[2J").map { |f| f.gsub(ANSI_RE, "") }
-      @frame = frames.reverse.find { |f| f.include?("Direct LE:") } || ""
+      @frame = VtScreen.new(200, 400).feed(@output).text
       @counters = @frame.lines.each_with_object({}) do |line, acc|
         section, rest = line.split(": ", 2)
         next unless rest&.include?(": ")

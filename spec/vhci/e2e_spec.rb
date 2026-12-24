@@ -4,6 +4,7 @@ require "pty"
 require "io/console"
 require "tmpdir"
 load File.expand_path("../../tools/discovery-windows", __dir__)
+require_relative "../../tools/vt_screen"
 
 # bin/blue_hydra end to end against the emulated peers in ci/vhci/peers.rb:
 # real btmon, real sockets, a file database, the CUI on a PTY with
@@ -13,7 +14,6 @@ load File.expand_path("../../tools/discovery-windows", __dir__)
 module VhciE2E
   RUN_SECONDS = Integer(ENV.fetch("BLUE_HYDRA_VHCI_E2E_SECONDS", "100"))
   ROOT = File.expand_path("../..", __dir__)
-  ANSI_RE = /\e\[[0-9;?]*[A-Za-z]/
   EMULATED_VERSION = "Bluetooth 5.2 (0x0b) - Subversion 0 (0x0000)"
   EMULATED_MANUFACTURER = "The Linux Foundation (1521)"
   # Limits on the time discovery is off, against the same peers every run. Six
@@ -67,8 +67,7 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
     @links_after = IO.popen([File.join(Vhci.bluez, "tools/hcitool"), "-i", Vhci.scanner_device, "con"],
                             err: [:child, :out], &:read)
 
-    frames = output.split("\e[H\e[2J").map { |f| f.gsub(VhciE2E::ANSI_RE, "") }
-    @frame = frames.reverse.find { |f| f.include?("GATT: attempted") } || ""
+    @frame = VtScreen.new(200, 400).feed(output.dup.force_encoding(Encoding::UTF_8).scrub).text
     @counters = @frame.lines.each_with_object({}) do |line, acc|
       section, rest = line.split(": ", 2)
       next unless rest && rest.include?(": ")

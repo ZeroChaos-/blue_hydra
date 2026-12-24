@@ -108,9 +108,10 @@ describe "BlueHydra::CliUserInterface#render_cui in a narrow terminal" do
     expect(table(frame)[1]).to include("a.b.[2Jc")
   end
 
-  it "has the terminal clip the table, for characters two cells wide, and wrap again after it" do
-    rows = render(40, 100).lines.drop_while { |line| !line.include?("ADDRESS") }
-    expect(rows.size).to be > 1
-    expect(rows).to all(start_with("\e[?7l").and(end_with("\e[?7h\n")))
+  it "breaks the status lines itself, so that each takes one row" do
+    BlueHydra.config["log_level"] = "debug"
+    lines = plain(render(40, 60))
+    expect(lines.map(&:length).max).to be <= 60
+    expect(lines.join).to include("handle-mapped: 0, handle-unmapped: 0", "name-unknown: 0")
   end
 end

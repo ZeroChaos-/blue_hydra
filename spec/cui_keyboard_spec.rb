@@ -1,6 +1,7 @@
 require 'spec_helper'
 require 'pty'
 require 'timeout'
+require_relative '../tools/vt_screen'
 
 # The CUI loop on a real terminal (a PTY): it waits for a key, a resize or the
 # next redraw, and runs no external command.
@@ -67,6 +68,75 @@ describe "BlueHydra::CliUserInterface keyboard loop" do
     start
     @master.write("q")
     renders.pop(timeout: 2)
+  end
+
+  describe "with the real screen" do
+    let(:frame) { ["\e[34;1mBlue Hydra\e[0m : test", "device 1"] }
+    let(:shown) { +"" }
+
+    before do
+      stub_const("BlueHydra::CliUserInterface::REDRAW_INTERVAL", 0.2)
+      allow(Process).to receive(:kill).with("INT", Process.pid)
+      @stdout, $stdout = $stdout, @tty.dup
+      @tty.winsize = [24, 80]
+      allow(cui).to receive(:render_cui) do |height, width|
+        cui.instance_variable_get(:@screen).draw(frame, height, width)
+        renders << true
+        [:_seen]
+      end
+    end
+
+    after do
+      @loop&.kill
+      @loop&.join(2)
+      $stdout = @stdout
+    end
+
+    def terminal
+      shown << @master.read_nonblock(65_536) while @master.wait_readable(0.2)
+      VtScreen.new(24, 80).feed(shown.dup.force_encoding("UTF-8"))
+    end
+
+    def press(key)
+      @master.write(key)
+      sleep 0.3
+    end
+
+    it "shows that it is paused on the bottom row until it goes on" do
+      stub_const("BlueHydra::CliUserInterface::REDRAW_INTERVAL", 30)
+      start
+      press(" ")
+      expect(terminal.text).to match(/\ABlue Hydra : test\ndevice 1\n+\*\*\* paused \*\*\*\z/)
+      press(" ")
+      expect(terminal.text).to eq("Blue Hydra : test\ndevice 1")
+    end
+
+    it "repairs the screen on a key press" do
+      stub_const("BlueHydra::CliUserInterface::REDRAW_INTERVAL", 30)
+      start
+      @tty.write("\e[1;1Hstray output\nmore")
+      expect(terminal.text).to include("stray")
+      press("r")
+      expect(terminal.text).to eq("Blue Hydra : test\ndevice 1")
+    end
+
+    it "hides the cursor, and on q keeps the table and shows the cursor below it" do
+      start
+      expect(terminal.cursor_visible).to be(false)
+      press("q")
+      expect(terminal.text).to end_with("Exiting.......")
+      @loop.kill
+      @loop.join(2)
+      @tty.write("next")
+      expect(terminal.text).to eq("Blue Hydra : test\ndevice 1\nnext")
+      expect(terminal.cursor_visible).to be(true)
+    end
+
+    it "shows the cursor again when the loop fails" do
+      allow(cui).to receive(:next_key).and_raise("broken")
+      expect { cui.cui_loop(@tty) }.to raise_error("broken")
+      expect(terminal.cursor_visible).to be(true)
+    end
   end
 
   it "turns echo off, keeps Ctrl-C and newline output, and puts the terminal back" do

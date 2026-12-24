@@ -18,6 +18,7 @@ module BlueHydra
       @runner = runner
       @cui_timeout = cui_timeout
       @l2ping_threshold = (@cui_timeout - 45)
+      @screen = BlueHydra::Screen.new
     end
 
     # The display snapshot of the device table: a private copy of the runner's
@@ -109,7 +110,7 @@ module BlueHydra
     end
 
     def stop!
-      puts "Exiting......."
+      @screen.note("Exiting.......")
       # Request the same graceful shutdown as Ctrl-C instead of exiting here.
       # SIGINT sets the main loop's `done` flag; the main thread then breaks its
       # work loop and runs runner.stop in its ensure. Cleanup MUST run on the
@@ -228,6 +229,8 @@ HELP
     # the main work loop which prints the actual data to screen
     def cui_loop(input = STDIN)
       with_keyboard(input) { draw_loop(input) }
+    ensure
+      @screen.finish
     end
 
     def draw_loop(keyboard)
@@ -273,10 +276,10 @@ HELP
         when " " == input
           if paused
             paused = false
+            @screen.note(nil)
           else
             paused = true
-            print "*** paused ***" # a newline here would scroll the frame
-            $stdout.flush
+            @screen.note("*** paused ***")
           end
         when ["q","Q"].include?(input) # bail out yo
           stop!
@@ -360,6 +363,8 @@ HELP
           end
         end
 
+        @screen.repaint if input.is_a?(String)
+
         # render the cui with and get back list of currently sortable keys for
         # next iteration of loop
         unless paused
@@ -376,11 +381,6 @@ HELP
         keyboard = nil if input == :closed
       end
     end
-
-    # Turn the terminal's line wrapping off and on. Column widths count
-    # characters, and some in device names take two cells.
-    NO_WRAP = "\e[?7l"
-    WRAP    = "\e[?7h"
 
     SHORT_TITLES = { le_major_num: :major, le_minor_num: :minor }.freeze
 
@@ -410,12 +410,10 @@ HELP
       value.to_s.gsub(/[[:cntrl:]]/, ".")[0, width]
     end
 
-    # How many more lines than it has newlines +text+ takes on the terminal.
-    def wrapped_lines(text, max_width)
-      return 0 unless max_width.positive?
-      text.gsub(/\e\[[0-9;]*[A-Za-z]/, "").each_line(chomp: true).sum do |line|
-        [(line.length - 1) / max_width, 0].max
-      end
+    # Break each line of +text+ where the terminal would, colours not counted.
+    def wrap_lines(text, max_width)
+      return text unless max_width.positive?
+      text.gsub(/(?:(?:\e\[[0-9;]*m)*[^\e\n]){#{max_width}}(?=(?:\e\[[0-9;]*m)*[^\e\n])/) { |line| "#{line}\n" }
     end
 
     # this method gets called over and over in the cui loop to print the data
@@ -506,10 +504,6 @@ HELP
         # so that we know how many lines we are trying to output.
         pbuff = +""
         lines = 1
-
-        # clear screen, doesn't require line increment cause it wipes
-        # everything
-        pbuff << "\e[H\e[2J"
 
         # first line, blue hydra wrapped in blue
         pbuff << "\e[34;1mBlue Hydra\e[0m : "
@@ -610,7 +604,8 @@ HELP
 
         # the lines above are left to wrap in a narrow terminal, to keep every
         # counter readable
-        lines += wrapped_lines(pbuff, max_width)
+        pbuff = wrap_lines(pbuff, max_width)
+        lines = pbuff.count("\n") + 1
 
         # initialize a hash to track column widths, default value is 0
         max_lengths = Hash.new(0)
@@ -686,7 +681,7 @@ HELP
           header = keys.zip(titles).map{|k, title| title[0, max_lengths[k]]}.join(' | ')
 
           # underline and add to pbuff
-          pbuff << "#{NO_WRAP}\e[0;4m#{clip(header, max_width)}\e[0m#{WRAP}\n"
+          pbuff << "\e[0;4m#{clip(header, max_width)}\e[0m\n"
           lines += 1
 
           # customize some of the sort options to handle integer values
@@ -805,7 +800,7 @@ HELP
             # join the data after justifying and add to the pbuff
             #
             # We did it! :D
-            pbuff <<  "#{NO_WRAP}#{color}#{clip(x.join(' | '), max_width)}\e[0m#{WRAP}\n"
+            pbuff <<  "#{color}#{clip(x.join(' | '), max_width)}\e[0m\n"
             lines += 1
           end
         else
@@ -813,8 +808,7 @@ HELP
           pbuff <<  "No recent devices..."
         end
 
-        # print the entire pbuff to screen! ... phew
-        puts pbuff
+        @screen.draw(pbuff.split("\n"), max_height, max_width)
 
         # keys are returned back to the cui_loop so it can update its
         # pre-processing for sort etc
