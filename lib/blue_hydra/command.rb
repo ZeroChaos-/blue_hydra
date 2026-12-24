@@ -14,49 +14,45 @@ module BlueHydra::Command
   # == Parameters
   #   command ::
   #     the command to execute
+  #   timeout ::
+  #     seconds the command may run before it is sent timeout_signal, or false
   #
   # == Returns
   #   Hash containing :stdout, :stderr, :exit_code from the command
   def execute3(command, timeout=false, timeout_signal="SIGKILL")
     stdin = stdout = stderr = thread = nil
+    readers = []
 
     begin
       BlueHydra.logger.debug("Executing Command: #{command}")
       output = {}
-      if timeout
-        stop_time = Time.now.to_i + timeout.to_i
-      end
-
       stdin, stdout, stderr, thread = Open3.popen3(command)
       stdin.close
 
-      if timeout
-        until Time.now.to_i > stop_time || thread.status == false
-          sleep 0.1
-        end
+      # Both pipes are read while the child runs: one that fills a pipe
+      # (64 KiB) nobody is reading blocks until its timeout kills it.
+      readers = [stdout, stderr].map { |io| read_in_thread(io) }
 
-        # Only when we actually ran out of time. The loop above exits on EITHER
-        # condition, so logging unconditionally reported a timeout for every
-        # command that finished normally.
-        if thread.status != false
-          BlueHydra.logger.debug("Timeout on command: #{command}")
+      if timeout && !thread.join(timeout)
+        BlueHydra.logger.debug("Timeout on command: #{command}")
 
-          begin
-            Process.kill(timeout_signal, thread.pid)
-          rescue Errno::ESRCH
-            # The pid is gone only once Open3's waiter has reaped the child, so it
-            # exited on its own between the status check and the kill. Not an
-            # error: thread.value below has its real exit status.
-            BlueHydra.logger.debug("Command: #{command} had already exited when its timeout kill was sent.")
-          end
+        begin
+          Process.kill(timeout_signal, thread.pid)
+        rescue Errno::ESRCH
+          # The pid is gone only once Open3's waiter has reaped the child, so it
+          # exited on its own between the join and the kill. Not an error:
+          # thread.value below has its real exit status.
+          BlueHydra.logger.debug("Command: #{command} had already exited when its timeout kill was sent.")
         end
       end
 
-      if (out = stdout.read.chomp) != ""
+      out, err = readers.map { |reader| reader.value.chomp }
+
+      if out != ""
         output[:stdout]    = out
       end
 
-      if (err = stderr.read.chomp) != ""
+      if err != ""
         output[:stderr]    = err
       end
 
@@ -87,7 +83,7 @@ module BlueHydra::Command
       # thought of. An ensure here is what makes that true, and it is the only
       # place it can be true: the leak this closes is Runner#stop calling
       # Thread#kill on the discovery and ubertooth threads, which unwinds them
-      # wherever they happen to be - typically blocked in stdout.read above. A
+      # wherever they happen to be - typically blocked on the child above. A
       # killed Ruby thread still runs its ensure blocks (verified), so this is
       # reached; the timeout branch's Process.kill is not, because the thread
       # never gets back there.
@@ -98,7 +94,17 @@ module BlueHydra::Command
       # container that restarts blue_hydra, the replacement then finds the device
       # busy. Same reasoning and same shape as BtmonHandler#reap.
       terminate_child(thread, command)
+      readers.each(&:kill)
       close_streams(stdin, stdout, stderr)
+    end
+  end
+
+  # Read +io+ to its end on a thread of its own. An error is raised by the
+  # caller's #value, so the thread does not report it as well.
+  def read_in_thread(io)
+    Thread.new do
+      Thread.current.report_on_exception = false
+      io.read
     end
   end
 
@@ -172,6 +178,6 @@ module BlueHydra::Command
     nil
   end
 
-  module_function :execute3, :terminate_child, :signal_child, :close_streams,
+  module_function :execute3, :read_in_thread, :terminate_child, :signal_child, :close_streams,
                   :not_run?, :which
 end

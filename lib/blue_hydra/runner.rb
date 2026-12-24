@@ -1344,6 +1344,9 @@ module BlueHydra
       exit 1
     end
 
+    # Seconds one hcitool info may run.
+    HCITOOL_INFO_TIMEOUT = 4
+
     # One classic info scan: hcitool info against the queued address. Errors
     # are captured, stdout is not (what matters reaches btmon). Tried once
     # without a reset, and reset and retried only if the connection itself
@@ -1354,7 +1357,7 @@ module BlueHydra
       disable_scan_before_connect
 
       info_errors = scan_with_reset_retry do
-        result = BlueHydra::Command.execute3("hcitool -i #{BlueHydra.config["bt_device"]} info #{command[:address]}",3)
+        result = BlueHydra::Command.execute3("hcitool -i #{BlueHydra.config["bt_device"]} info #{command[:address]}", HCITOOL_INFO_TIMEOUT)
         # Present at start (start_discovery_thread checks), so removed or made
         # unexecutable since.
         hcitool_missing_fatal(result[:stderr]) if BlueHydra::Command.not_run?(result)

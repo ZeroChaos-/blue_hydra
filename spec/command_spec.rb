@@ -97,6 +97,21 @@ describe BlueHydra::Command do
     expect(BlueHydra.logger).not_to have_received(:debug).with(/Timeout on command/)
   end
 
+  # A pipe holds 64 KiB: read only after the exit, this child blocked on it and
+  # was killed at its timeout with most of its output lost.
+  it 'returns all the output of a child that writes more than a pipe holds, on both streams' do
+    result = BlueHydra::Command.execute3("head -c 200000 /dev/zero | tr '\\0' o; head -c 200000 /dev/zero | tr '\\0' e >&2; exit 3", 10)
+    expect(result[:stdout]).to eq("o" * 200_000)
+    expect(result[:stderr]).to eq("e" * 200_000)
+    expect(result[:exit_code]).to eq(3)
+  end
+
+  it 'returns as soon as the child exits' do
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    5.times { BlueHydra::Command.execute3("true", 10) }
+    expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.4
+  end
+
   it 'reports and kills a command that runs past its timeout' do
     allow(BlueHydra.logger).to receive(:debug)
     result = BlueHydra::Command.execute3("sleep 10", 1)
