@@ -186,6 +186,7 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     when the 40 s scan ends (UbertoothSurvey). Results are kept when the tool
     also writes to stderr, which any host/firmware version mismatch makes it
     do. Not yet run with an Ubertooth.
+  - The 20 s pause after a discovery loop error ends at a controller restore.
   - spec/vhci/e2e_spec.rb limits the time discovery is off. Six VM runs before
     and after all of the above: scanning 74.7 to 81.8 %, now 91.7 to 94.9 %;
     longest gap 7.2 s, now 2.2 s. The old code fails all four limits; the reset

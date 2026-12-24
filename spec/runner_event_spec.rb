@@ -62,6 +62,34 @@ describe "BlueHydra::Runner event-driven waits" do
     wake.ring
   end
 
+  describe "#pause_until_restored" do
+    let(:generation) { [0] }
+
+    before { allow(mgmt).to receive(:controller_generation) { generation.first } }
+
+    it "ends when the controller is restored, and not for the other rings" do
+      pause = background { runner.pause_until_restored(0) }
+      3.times { wake.ring }
+      expect(pause.join(0.3)).to be_nil
+
+      generation[0] = 1
+      wake.ring
+      expect(pause.join(0.5)).not_to be_nil
+    end
+
+    it "does not wait for a restore that came before the pause began" do
+      generation[0] = 1
+      expect(background { runner.pause_until_restored(0) }.join(0.5)).not_to be_nil
+    end
+
+    it "ends after DISCOVERY_ERROR_PAUSE when nothing is restored" do
+      stub_const("BlueHydra::Runner::DISCOVERY_ERROR_PAUSE", 0.3)
+      started = mono
+      runner.pause_until_restored(0)
+      expect(mono - started).to be_between(0.3, 2)
+    end
+  end
+
   it "scan_phase adds a device as soon as its info scan is queued, and removes it on its disconnect" do
     allow(BlueHydra).to receive(:info_scan).and_return(true)
     background { runner.scan_phase(30) }

@@ -74,8 +74,8 @@ module BlueHydra
       # Serialises btmon restarts (follow_controller, on the Mgmt presence
       # watcher) with stop, so a restore during shutdown starts no new btmon.
       @btmon_mutex = Mutex.new
-      # What scan_phase and connect_phase wait on: rung for a queued LE info
-      # scan, a connection event and a controller restore.
+      # What scan_phase, connect_phase and pause_until_restored wait on: rung
+      # for a queued LE info scan, a connection event and a controller restore.
       @discovery_wake = BlueHydra::WakeSignal.new
     end
 
@@ -616,6 +616,27 @@ module BlueHydra
       # nothing to wait on, whereas these are active connects we pay for.
       refresh_le_identity_if_restored
       le_direct_connect_phase unless le_direct_pending.empty?
+    end
+
+    DISCOVERY_ERROR_PAUSE = 20
+
+    def retry_pause_text
+      "retrying in #{DISCOVERY_ERROR_PAUSE}s, or once the controller is restored"
+    end
+
+    # Pause after a failed discovery loop pass, ending early if the controller
+    # has been restored since +generation+ was read at the start of that pass.
+    # @discovery_wake also rings for every LE info scan queued and connection
+    # event, so a ring alone must not end the pause.
+    def pause_until_restored(generation)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + DISCOVERY_ERROR_PAUSE
+      loop do
+        seen = @discovery_wake.count
+        return if mgmt.controller_generation != generation
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        return if remaining <= 0
+        @discovery_wake.wait(seen, remaining)
+      end
     end
 
     # SCAN phase: keep discovery on and feed the auto-connect list. Devices are
@@ -1682,6 +1703,7 @@ module BlueHydra
           end
 
           loop do
+            generation = mgmt.controller_generation
             begin
 
               # Reset before the classic connect phase, when there is classic
@@ -1769,8 +1791,8 @@ module BlueHydra
               # BlueHydra::Mgmt already emitted a specific socket-error event
               # before giving up, so don't send a duplicate generic one here.
               # Back off and let the loop retry - the adapter may re-enumerate.
-              BlueHydra.logger.error("mgmt control socket unrecoverable, sleeping 20s... (#{e.message})")
-              sleep 20
+              BlueHydra.logger.error("mgmt control socket unrecoverable, #{retry_pause_text} (#{e.message})")
+              pause_until_restored(generation)
             rescue => e
               BlueHydra.logger.error("Discovery loop crashed: #{e.message}")
               e.backtrace.each do |x|
@@ -1782,8 +1804,8 @@ module BlueHydra
               message: "Discovery loop crashed: #{e.message}",
               severity: 'ERROR'
               })
-              BlueHydra.logger.error("Sleeping 20s...")
-              sleep 20
+              BlueHydra.logger.error("Discovery loop #{retry_pause_text}")
+              pause_until_restored(generation)
             end
           end
 
