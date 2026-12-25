@@ -109,7 +109,7 @@ module BlueHydra
 
       # A character's column is its index only after plain ASCII, and a
       # non-ASCII character may combine with the one before it.
-      wide  = text.index(/[^ -~]/) || text.length
+      wide  = [text, old_text].filter_map { |t| t.index(/[^ -~]/) }.min || text.length
       first = [first, wide - 1].min.clamp(0, nil)
       if (text[first..last + 1] + old_text[first..last]).match?(/[^ -~]/)
         "#{at(row, first)}\e[K#{style}#{text[first..]}#{RESET}"

@@ -59,6 +59,29 @@ describe BlueHydra::Screen do
     expect(terminal.text).to eq("1\n2\n3\n4")
   end
 
+  it "takes a combining accent off with the character it is replaced by" do
+    terminal = VtScreen.new(24, 80).feed(draw(["cafe\u0301"])).feed(draw(["cafes"]))
+    expect(terminal.text).to eq("cafes")
+  end
+
+  # Wide, combining and plain characters in every order, on a line that fits
+  # and on one cut off at the edge.
+  [8, 3].each do |width|
+    it "updates every short line to every other of its length as a full paint would, #{width} columns wide" do
+      painted = Hash.new { |all, line| all[line] = repainted([line], 3, width).cells }
+      wrong = (1..3).flat_map do |length|
+        lines = ["a", "b", "\u6f22", "\u0301", "\u00e9"].repeated_permutation(length).map(&:join)
+        lines.product(lines).reject do |old, new|
+          screen = described_class.new
+          terminal = VtScreen.new(3, width)
+          [old, new].each { |line| terminal.feed(sent { screen.draw([line], 3, width) }) }
+          terminal.cells == painted[new]
+        end
+      end
+      expect(wrong).to eq([])
+    end
+  end
+
   # Property 1: after any sequence of frames and sizes, the terminal shows what
   # it would had the last frame been painted on a clear screen, colours included.
   it "Property 1: a series of updates ends with the same screen as a full paint" do
