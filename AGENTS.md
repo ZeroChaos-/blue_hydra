@@ -230,6 +230,10 @@ detail.
   passes the completion's `mgmt_pending_valid`, which compares addresses only,
   and is answered and dropped. Seen on an MT7925 in 1 of 1,697 power cycles, and
   reproduced on 7.3.9 with `tools/power-cycle`. It is sent again at once.
+- `Mgmt::POWER_TIMEOUT`: a power off waits for the kernel's command queue, which
+  a dead LE Link held for 8.3 s on device (2 s per unanswered command). Giving
+  up at the ordinary 6 s left the radio off, since the power off still went
+  through afterwards with no power on to follow it.
 - `Mgmt#recover_not_ready`: rfkill unblock clears the block and nothing else
   (`hci_rfkill_set_block`), and blocking powers the controller off, so
   rfkill-reset never turns a radio on by itself. A command answered NOT_POWERED

@@ -376,6 +376,39 @@ describe BlueHydra::Mgmt do
       end
     end
 
+    describe "a reply that takes longer than DEFAULT_TIMEOUT" do
+      before do
+        stub_const("BlueHydra::Mgmt::DEFAULT_TIMEOUT", 0.1)
+        stub_const("BlueHydra::Mgmt::POWER_TIMEOUT", 2)
+      end
+
+      def serve_late(reply)
+        kernel
+        @kernel_thread = Thread.new do
+          opcode, = BlueHydra::Mgmt.decode_packet(kernel.recv(4096))
+          sleep 0.3
+          body = [opcode, reply.fetch(:status)].pack("S<C") + (reply[:extra] || "").b
+          kernel.send(BlueHydra::Mgmt.encode_packet(BlueHydra::Mgmt::EV_CMD_COMPLETE, 0, body), 0)
+        end
+      end
+
+      it "is waited for after a power off" do
+        serve_late(ignored)
+        expect(mgmt.set_powered(false)).to eq(success)
+      end
+
+      it "is given up on after any other command" do
+        serve_late(status: success)
+        expect { mgmt.start_discovery }.to raise_error(Timeout::Error, /0x0023/)
+      end
+
+      it "is given up on after a power off once shutdown has started" do
+        mgmt.stopping!
+        serve_late(ignored)
+        expect { mgmt.set_powered(false) }.to raise_error(Timeout::Error, /0x0005/)
+      end
+    end
+
     describe "a command the controller is not ready for" do
       let(:rfkilled) { BlueHydra::Mgmt::STATUS_RFKILLED }
 

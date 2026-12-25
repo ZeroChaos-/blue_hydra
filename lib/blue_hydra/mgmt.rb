@@ -248,6 +248,12 @@ module BlueHydra
     # timed out here, one of which took down a discovery cycle for 20s.
     DEFAULT_TIMEOUT = 6
 
+    # The same for Set Powered, which waits for whatever the kernel is doing: a
+    # power off behind three LE Read Remote Used Features to a dead Link, 2 s
+    # each, was answered after 8.3 s on device. Given up on, it still went
+    # through, and the radio stayed off until the next cycle.
+    POWER_TIMEOUT = 20
+
     POWER_ON  = [0x01].pack("C").freeze
     POWER_OFF = [0x00].pack("C").freeze
 
@@ -1485,7 +1491,12 @@ module BlueHydra
       self.class.command_result(response)[1]
     end
 
-    # Send +opcode+ and wait (up to DEFAULT_TIMEOUT) for the reader thread to
+    # A shutdown does not wait longer for a power command than for any other.
+    def reply_timeout(opcode)
+      opcode == CMD_SET_POWERED && !@stopping ? POWER_TIMEOUT : DEFAULT_TIMEOUT
+    end
+
+    # Send +opcode+ and wait (up to reply_timeout) for the reader thread to
     # hand back the matching Command Complete/Status params. Only one command is
     # in flight at a time (@cmd_lock).
     def deliver_command(opcode, params, index = @index)
@@ -1498,7 +1509,7 @@ module BlueHydra
         begin
           send_command(opcode, params, index)
 
-          deadline = Time.now + DEFAULT_TIMEOUT
+          deadline = Time.now + reply_timeout(opcode)
           result   = nil
           @resp_mutex.synchronize do
             while @response.nil?
