@@ -2,7 +2,7 @@ require 'spec_helper'
 require 'open3'
 require 'tmpdir'
 
-# bin/rfkill-reset is the shell-out behind BlueHydra::Mgmt#rfkill_recover,
+# bin/rfkill-reset is the shell-out behind BlueHydra::Mgmt#rfkill_reset_outcome,
 # which treats any stdout as failure. These examples run the real script as a
 # child process through its own `#!/bin/sh` shebang (so whatever /bin/sh is on
 # this host runs it) with a fake `rfkill` first on PATH that records every

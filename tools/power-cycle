@@ -1,0 +1,116 @@
+#!/usr/bin/env ruby
+# Power a controller off and on again many times, as blue_hydra does each
+# cycle, and count the power ons the kernel answers with Success while the
+# settings in the same reply say the radio is off (AGENTS.md,
+# Mgmt#set_powered). Such a radio stays off until it is powered on again.
+#
+#   sudo tools/power-cycle [-n CYCLES] [-d MAX_DELAY_US] [-b] [-m] INDEX
+#
+# The power on is sent a random 0 to MAX_DELAY_US microseconds after the reply
+# to the power off (default 300). The false answer needs the power on's pending
+# command to get the address the power off's had; -b makes that likelier by
+# taking 0 to 40 blocks of its size (96 bytes, as keys) in between. Every link of the controller is dropped, so
+# stop blue_hydra first. In the test VM: ci/vhci/power-cycle.sh.
+# Exits 1 if any false answer was seen. With -m the commands go through
+# BlueHydra::Mgmt, which should turn the radio on regardless: exits 1 if it was
+# ever left off.
+require "optparse"
+require "socket"
+require "tmpdir"
+
+cycles    = 1000
+max_delay = 300
+busy      = false
+through_mgmt = false
+OptionParser.new do |opts|
+  opts.on("-n CYCLES", Integer) { |v| cycles = v }
+  opts.on("-d MAX_DELAY_US", Integer) { |v| max_delay = v }
+  opts.on("-m", "send the commands through BlueHydra::Mgmt") { through_mgmt = true }
+  opts.on("-b", "imitate a busy kernel allocator") { busy = true }
+end.parse!
+index = Integer(ARGV.fetch(0) { abort "usage: #{$PROGRAM_NAME} [-n CYCLES] [-d MAX_DELAY_US] [-b] [-m] INDEX" })
+
+SET_POWERED = 0x0005
+READ_INFO   = 0x0004
+SUCCESS     = 0x00
+POWERED     = 0x1
+
+socket = Socket.new(31, Socket::SOCK_RAW, 1) # AF_BLUETOOTH, BTPROTO_HCI
+socket.bind([31, 0xffff, 3].pack("S<S<S<"))  # HCI_DEV_NONE, HCI_CHANNEL_CONTROL
+
+command = lambda do |opcode, params|
+  socket.send([opcode, index, params.bytesize].pack("S<3") + params, 0)
+  loop do
+    abort "no reply to opcode 0x%04x in 30 s" % opcode unless socket.wait_readable(30)
+    event, from, _length, answered, status, rest = socket.recv(4096).unpack("S<S<S<S<Ca*")
+    return_value = [status, rest]
+    break return_value if [1, 2].include?(event) && from == index && answered == opcode
+  end
+end
+
+now      = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+powered  = ->(settings) { settings.bytesize >= 4 && settings.unpack1("V") & POWERED != 0 }
+false_on = 0
+refused  = Hash.new(0)
+times    = []
+
+# x86_64 add_key and keyctl(KEYCTL_CLEAR) on the process keyring. A user key's
+# payload has a 24 byte header.
+take_blocks = ->(count) { count.times { |i| syscall(248, "user", "power-cycle-#{i}", "x" * 60, 60, -2) } }
+free_blocks = -> { syscall(250, 7, -2) }
+
+if through_mgmt
+  $LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+  ENV["BLUE_HYDRA"] = "test"
+  module BlueHydra; end
+  left_off = 0
+  Dir.mktmpdir do |dir|
+    BlueHydra.class_variable_set(:@@state_dir, dir)
+    require "blue_hydra"
+    mgmt = BlueHydra::Mgmt.new(index)
+    cycles.times do
+      free_blocks.() if busy
+      mgmt.set_powered(false)
+      take_blocks.(rand(41)) if busy
+      mgmt.set_powered(true)
+      _supported, current = mgmt.read_settings
+      left_off += 1 if current & POWERED == 0
+    end
+    ignored = mgmt.respond_to?(:power_on_ignored_count) ? mgmt.power_on_ignored_count : "not counted"
+    puts "#{cycles} cycles through Mgmt: radio left off #{left_off} times, power ons ignored: #{ignored}"
+    mgmt.close
+  end
+  exit(left_off.zero? ? 0 : 1)
+end
+
+command.(SET_POWERED, "\x01")
+cycles.times do
+  free_blocks.() if busy
+  status, = command.(SET_POWERED, "\x00")
+  take_blocks.(rand(41)) if busy
+  refused["off 0x%02x" % status] += 1 unless status == SUCCESS
+  resume = now.() + rand(max_delay + 1) / 1e6
+  nil while now.() < resume
+
+  sent = now.()
+  status, settings = command.(SET_POWERED, "\x01")
+  if status != SUCCESS
+    refused["on 0x%02x" % status] += 1
+  elsif powered.(settings)
+    times << now.() - sent
+    next
+  else
+    false_on += 1
+    took = now.() - sent
+    sleep 0.05
+    _, info = command.(READ_INFO, "")
+    still = info[13, 4].unpack1("V") & POWERED == 0
+    puts "false Success after %d us; radio %s 50 ms later" % [took * 1e6, still ? "still off" : "on"] if false_on <= 5
+  end
+  command.(SET_POWERED, "\x01")
+end
+
+times.sort!
+puts "#{cycles} cycles: #{false_on} false Success, refused #{refused}, " \
+     "real power on median %.1f ms" % (times.empty? ? 0 : times[times.size / 2] * 1000)
+exit(false_on.zero? ? 0 : 1)

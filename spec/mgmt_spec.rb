@@ -306,37 +306,133 @@ describe BlueHydra::Mgmt do
 
     it "read_address returns nil when the controller info read is unsuccessful" do
       # STATUS_BUSY is not a not-ready status, so it comes back as a plain
-      # unsuccessful result rather than triggering rfkill recovery
+      # unsuccessful result rather than triggering recovery
       serve(status: BlueHydra::Mgmt::STATUS_BUSY, extra: "\x00" * 6)
       expect(mgmt.read_address).to be_nil
     end
 
-    it "recovers via rfkill and retries when the controller reports not-ready" do
-      allow(mgmt).to receive(:rfkill_recover).and_return(true)
-      serve({ status: BlueHydra::Mgmt::STATUS_NOT_POWERED },
-            { status: BlueHydra::Mgmt::STATUS_SUCCESS })
+    # Set Powered's reply carries the controller's settings after the status.
+    # Those of the reply that ended a 14 h run, where discovery was refused
+    # with NOT_POWERED 0.5 ms later.
+    def settings(powered)
+      [0x01fc0280 | (powered ? BlueHydra::Mgmt::SETTING_POWERED : 0)].pack("V")
+    end
 
-      expect(mgmt.start_discovery).to eq(BlueHydra::Mgmt::STATUS_SUCCESS)
-      expect(mgmt).to have_received(:rfkill_recover).once
+    let(:success)     { BlueHydra::Mgmt::STATUS_SUCCESS }
+    let(:not_powered) { BlueHydra::Mgmt::STATUS_NOT_POWERED }
+    let(:turned_on)   { { status: success, extra: settings(true) } }
+    let(:ignored)     { { status: success, extra: settings(false) } }
+    let(:set_powered) { BlueHydra::Mgmt::CMD_SET_POWERED }
+    let(:start)       { BlueHydra::Mgmt::CMD_START_DISCOVERY }
 
+    def sent_opcodes
       @kernel_thread.join(2)
-      expect(@received.map { |r| r[:opcode] })
-        .to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_START_DISCOVERY])
+      @received.map { |r| r[:opcode] }
     end
 
-    it "raises BluezNotReadyError when rfkill recovery fails" do
-      allow(mgmt).to receive(:rfkill_recover).and_return(false)
-      serve(status: BlueHydra::Mgmt::STATUS_RFKILLED)
+    describe "a power on answered with SUCCESS" do
+      before { allow(BlueHydra::Command).to receive(:execute3).and_return({ exit_code: 0 }) }
 
-      expect { mgmt.start_discovery }.to raise_error(BluezNotReadyError)
+      it "is sent once when the settings say the radio is on" do
+        serve(turned_on)
+
+        expect(mgmt.set_powered(true)).to eq(success)
+        expect(mgmt.power_on_ignored_count).to eq(0)
+      end
+
+      it "is sent again until the settings say so" do
+        serve(ignored, ignored, turned_on)
+
+        expect(mgmt.set_powered(true)).to eq(success)
+        expect(sent_opcodes).to eq([set_powered] * 3)
+        expect(@received.map { |r| r[:params].bytes }).to eq([[1]] * 3)
+        expect(mgmt.power_on_ignored_count).to eq(2)
+      end
+
+      it "is reported as NOT_POWERED when the radio never comes on" do
+        serve(*[ignored] * BlueHydra::Mgmt::POWER_ON_ATTEMPTS)
+
+        expect(mgmt.set_powered(true)).to eq(not_powered)
+        expect(sent_opcodes.size).to eq(BlueHydra::Mgmt::POWER_ON_ATTEMPTS)
+      end
+
+      it "is not checked for a power off, whose settings never have the bit" do
+        serve(ignored)
+
+        expect(mgmt.set_powered(false)).to eq(success)
+        expect(sent_opcodes).to eq([set_powered])
+      end
+
+      it "lets the cycle that ended that run go on to discovery" do
+        serve(ignored, ignored, turned_on, { status: success })
+        runner = BlueHydra::Runner.new
+        runner.mgmt = mgmt
+
+        runner.hci_reset
+        expect(mgmt.start_discovery).to eq(success)
+        expect(@received.map { |r| [r[:opcode], r[:params].bytes.first] })
+          .to eq([[set_powered, 0], [set_powered, 1], [set_powered, 1], [start, 7]])
+        expect(BlueHydra::Command).not_to have_received(:execute3)
+      end
     end
 
-    it "raises BluezNotReadyError when the controller stays not-ready after recovery" do
-      allow(mgmt).to receive(:rfkill_recover).and_return(true)
-      serve({ status: BlueHydra::Mgmt::STATUS_NOT_POWERED },
-            { status: BlueHydra::Mgmt::STATUS_NOT_POWERED })
+    describe "a command the controller is not ready for" do
+      let(:rfkilled) { BlueHydra::Mgmt::STATUS_RFKILLED }
 
-      expect { mgmt.start_discovery }.to raise_error(BluezNotReadyError)
+      before { allow(BlueHydra::Command).to receive(:execute3).and_return({ exit_code: 0 }) }
+
+      it "is sent again once the radio has been powered on, with no rfkill" do
+        serve({ status: not_powered }, turned_on, { status: success })
+
+        expect(mgmt.start_discovery).to eq(success)
+        expect(sent_opcodes).to eq([start, set_powered, start])
+        expect(BlueHydra::Command).not_to have_received(:execute3)
+      end
+
+      it "gets past a power on the kernel ignores" do
+        serve({ status: not_powered }, ignored, turned_on, { status: success })
+
+        expect(mgmt.start_discovery).to eq(success)
+        expect(sent_opcodes).to eq([start, set_powered, set_powered, start])
+      end
+
+      it "is sent again after rfkill and a power on when the radio is blocked" do
+        serve({ status: not_powered }, { status: rfkilled }, turned_on, { status: success })
+
+        expect(mgmt.start_discovery).to eq(success)
+        expect(sent_opcodes).to eq([start, set_powered, set_powered, start])
+        expect(BlueHydra::Command).to have_received(:execute3).once
+      end
+
+      it "needs no second power on when it is itself the power on" do
+        serve({ status: rfkilled }, turned_on)
+
+        expect(mgmt.set_powered(true)).to eq(success)
+        expect(sent_opcodes).to eq([set_powered, set_powered])
+        expect(BlueHydra::Command).to have_received(:execute3).once
+      end
+
+      it "raises BluezNotReadyError when rfkill fails" do
+        allow(BlueHydra::Command).to receive(:execute3)
+          .and_return({ stdout: "Unable to automagically fix", exit_code: 0 })
+        serve({ status: not_powered }, { status: rfkilled })
+
+        expect { mgmt.start_discovery }.to raise_error(BluezNotReadyError)
+        expect(sent_opcodes).to eq([start, set_powered])
+      end
+
+      it "raises BluezNotReadyError when the radio does not come back on after rfkill" do
+        serve({ status: not_powered }, { status: rfkilled }, { status: rfkilled })
+
+        expect { mgmt.start_discovery }.to raise_error(BluezNotReadyError)
+        expect(sent_opcodes).to eq([start, set_powered, set_powered])
+      end
+
+      it "raises BluezNotReadyError when it is still refused with the radio on" do
+        serve({ status: not_powered }, turned_on, { status: not_powered })
+
+        expect { mgmt.start_discovery }.to raise_error(BluezNotReadyError)
+      end
     end
 
     it "reopens the control socket if it is found closed before a command" do

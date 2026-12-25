@@ -68,6 +68,19 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   called, Mgmt hands a not-ready status back unretried and the shutdown reset
   logs it like any other failed status, so a FATAL for an absent controller is
   no longer followed by an rfkill-reset run against it.
+- A power on that leaves the radio off no longer ends the process. A run of
+  14 h 43 min on an MT7925 ended in the FATAL "not ready and failed to reset
+  with rfkill": Set Powered on had been answered SUCCESS after 26 us with
+  settings that said off, and rfkill-reset cannot power a radio on.
+  - Mgmt checks the settings, sends the power on again, and recovers from
+    NOT_POWERED with a Set Powered (AGENTS.md, Mgmt#power_on and
+    #recover_not_ready).
+  - The cause is a kernel race, still in Linus's tree on 2026-12-25. In the VM,
+    with usleep_range(1000, 1100) added to vhci_close_dev to stand in for a USB
+    driver, tools/power-cycle -b -m left the radio off in 117 of 5,000 cycles
+    before and in none after, with 123 ignored power ons. hci_vhci's own close
+    is too short to show it.
+  - The workaround can go once the kernels in use have a fix.
 - A missing hcitool no longer crashes the discovery loop (was item 23). Found
   by the virtual-controller spike: execute3 raised ENOENT out of every classic
   info scan, and the loop crashed and slept 20 s each cycle.

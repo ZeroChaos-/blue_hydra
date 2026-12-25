@@ -223,6 +223,18 @@ detail.
   never removed. It needs no pause around the power on: the Set Powered off reply
   is sent from `hci_dev_close_sync` after `HCI_UP` is cleared, and the power on is
   queued behind the rest of that close.
+- `Mgmt#power_on`: Set Powered can answer SUCCESS and leave the radio off; only
+  the settings in the reply show it, so the status alone is never trusted. The
+  power off's reply frees its pending command (`__mgmt_power_off`) before its
+  completion has run; a power on that is allocated at the same address meanwhile
+  passes the completion's `mgmt_pending_valid`, which compares addresses only,
+  and is answered and dropped. Seen on an MT7925 in 1 of 1,697 power cycles, and
+  reproduced on 7.3.9 with `tools/power-cycle`. It is sent again at once.
+- `Mgmt#recover_not_ready`: rfkill unblock clears the block and nothing else
+  (`hci_rfkill_set_block`), and blocking powers the controller off, so
+  rfkill-reset never turns a radio on by itself. A command answered NOT_POWERED
+  gets a Set Powered first, and rfkill-reset plus another Set Powered only if
+  that fails.
 - `Mgmt#presence_loop`: a controller drop is handled on the presence watcher
   thread, from the kernel's Index Removed or from a command's INVALID_INDEX
   (the kernel sends Index Removed only for a controller that finished setup),
@@ -315,6 +327,8 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   settles. `lost` counts entries the controller took with it when it dropped.
 - controller: `drops` and `restored` (the generation) on the debug line; drops
   one ahead means the controller is absent and commands are held.
+  `power-on-ignored` counts the power ons that left the radio off and were sent
+  again.
 - direct LE: `unreachable` (asked, no answer), `error` (never got to ask),
   `abandoned` (our budget ran out) and `conn-limit` (controller out of LE slots,
   EMLINK) are kept apart on purpose. Collapsing them hid a socket bug for a whole

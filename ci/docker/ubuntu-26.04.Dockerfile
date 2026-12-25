@@ -14,7 +14,7 @@ RUN bundle install && ci/patch-data-objects.sh
 FROM base AS vhci
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      qemu-system-x86 curl xz-utils libglib2.0-dev libdbus-1-dev libreadline-dev libical-dev \
+      qemu-system-x86 rfkill curl xz-utils libglib2.0-dev libdbus-1-dev libreadline-dev libical-dev \
  && rm -rf /var/lib/apt/lists/*
 COPY ci/vhci/bluez.version ci/vhci/bluez.sha256 ci/vhci/build-bluez-tools.sh /bluez-build/
 RUN cd /bluez-build \

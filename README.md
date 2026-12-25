@@ -225,6 +225,16 @@ plain or `.gz`) and prints how long discovery was off and how long each power
 cycle took. Run it on a capture from before and after a change to compare them.
 The virtual controller tests hold a run to limits on the same figures.
 
+`tools/power-cycle` powers a controller off and on many times and counts the
+power ons the kernel answers with success while leaving the radio off, or with
+`-m` checks that blue_hydra turns it on regardless. Stop blue_hydra first; every
+link of the controller is dropped:
+
+```
+sudo tools/power-cycle -n 5000 0        # hci0
+sudo tools/power-cycle -n 5000 -b -m 0  # likelier to hit it, through blue_hydra
+```
+
 `tools/hw-docker` runs the scripted hardware checks in `tools/hw/` from a
 container, so nothing runs as root on the host (being in the `docker` group is
 root-equivalent, but every option the container gets is in the script). It

@@ -588,13 +588,15 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       skip_settings_reapply
       allow(BlueHydra::Command).to receive(:execute3).and_return({ exit_code: 187 })
       run_kernel(answer(BlueHydra::Mgmt::STATUS_NOT_POWERED), # Start Discovery
+                 answer(BlueHydra::Mgmt::STATUS_FAILED),      # Set Powered
                  answer_absent,                               # the watcher's first read
                  send_index_added,
                  short_restore,
                  answer(success))                             # Start Discovery retry
 
       expect(within_three_seconds { mgmt.start_discovery }).to eq(success)
-      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO] +
+      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_SET_POWERED,
+                             BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO] +
                             short_restore_opcodes + [BlueHydra::Mgmt::CMD_START_DISCOVERY])
       expect(BlueHydra::Command).to have_received(:execute3).with(%r{bin/rfkill-reset hci0\z}, 45).once
       expect(BlueHydra.logger).to have_received(:warn).with(/no hci0 in rfkill list, the controller is absent/)
@@ -1024,13 +1026,17 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         { exit_code: 0 }
       end
       run_kernel(answer(BlueHydra::Mgmt::STATUS_NOT_POWERED), # Start Discovery
+                 answer(BlueHydra::Mgmt::STATUS_RFKILLED),    # Set Powered
                  answer(success),                             # the watchdog's re-arm
+                 answer(success),                             # Set Powered
                  answer(success))                             # Start Discovery retry
 
       expect(within_three_seconds { mgmt.start_discovery }).to eq(success)
       expect(mgmt.rearm_watchdog_count).to eq(1)
       expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY,
+                             BlueHydra::Mgmt::CMD_SET_POWERED,
                              BlueHydra::Mgmt::CMD_START_DISCOVERY,
+                             BlueHydra::Mgmt::CMD_SET_POWERED,
                              BlueHydra::Mgmt::CMD_START_DISCOVERY])
     end
   end
@@ -1129,14 +1135,16 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
   end
 
   describe "when the controller is present" do
-    it "retries once right after rfkill recovers a present controller, with no wait" do
+    it "powers a present controller on and retries once, with no wait and no rfkill" do
       allow(mgmt).to receive(:wait_for_index_added).and_raise(RuntimeError, "unexpected wait for Index Added")
       run_kernel(answer(BlueHydra::Mgmt::STATUS_NOT_POWERED),
+                 answer(success),
                  answer(success))
 
       expect(within_three_seconds { mgmt.start_discovery }).to eq(success)
-      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_START_DISCOVERY])
-      expect(BlueHydra::Command).to have_received(:execute3).once
+      expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::CMD_SET_POWERED,
+                             BlueHydra::Mgmt::CMD_START_DISCOVERY])
+      expect(BlueHydra::Command).not_to have_received(:execute3)
       expect(mgmt.controller_drop_count).to eq(0)
     end
 
@@ -1151,12 +1159,26 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       expect(opcodes).to eq([BlueHydra::Mgmt::CMD_START_DISCOVERY])
     end
 
-    it "raises BluezNotReadyError when the retry after a recovered rfkill-reset is still not ready" do
+    it "raises BluezNotReadyError when the retry after an rfkill-reset and a power on is still not ready" do
       run_kernel(answer(BlueHydra::Mgmt::STATUS_NOT_POWERED),
+                 answer(BlueHydra::Mgmt::STATUS_RFKILLED),
+                 answer(success),
                  answer(BlueHydra::Mgmt::STATUS_NOT_POWERED))
 
       expect { within_three_seconds { mgmt.start_discovery } }.to raise_error(BluezNotReadyError)
       expect(BlueHydra::Command).to have_received(:execute3).once
+    end
+
+    it "waits for a controller that is gone by the time it is powered on" do
+      skip_settings_reapply
+      run_kernel(answer(BlueHydra::Mgmt::STATUS_NOT_POWERED),
+                 answer_absent,      # Set Powered
+                 short_restore,
+                 answer(success))
+
+      expect(within_three_seconds { mgmt.start_discovery }).to eq(success)
+      expect(mgmt.controller_generation).to eq(1)
+      expect(BlueHydra::Command).not_to have_received(:execute3)
     end
 
   end
@@ -1235,18 +1257,23 @@ describe "BlueHydra::Mgmt without presence tracking" do
     expect(mgmt.instance_variable_get(:@presence_thread)).to be_nil
   end
 
-  it "still runs rfkill-reset for NOT_POWERED and retries once" do
-    info = BlueHydra::Mgmt.pack_address("AA:BB:CC:DD:EE:FF") + ("\x00" * 11).b
+  it "powers on for NOT_POWERED and retries once, with rfkill-reset only for a block" do
+    info  = BlueHydra::Mgmt.pack_address("AA:BB:CC:DD:EE:FF") + ("\x00" * 11).b
+    steps = [[BlueHydra::Mgmt::STATUS_NOT_POWERED, ""], [BlueHydra::Mgmt::STATUS_RFKILLED, ""],
+             [BlueHydra::Mgmt::STATUS_SUCCESS, ""], [BlueHydra::Mgmt::STATUS_SUCCESS, info]]
+    sent  = []
     Thread.new do
-      2.times do |i|
+      steps.each do |status, extra|
         opcode, = BlueHydra::Mgmt.decode_packet(kernel.recv(4096))
-        status  = i.zero? ? BlueHydra::Mgmt::STATUS_NOT_POWERED : BlueHydra::Mgmt::STATUS_SUCCESS
-        body    = [opcode, status].pack("S<C") + (i.zero? ? "" : info)
+        sent << opcode
+        body = [opcode, status].pack("S<C") + extra
         kernel.send(BlueHydra::Mgmt.encode_packet(BlueHydra::Mgmt::EV_CMD_COMPLETE, 0, body), 0)
       end
     end
 
     expect(Timeout.timeout(3) { mgmt.read_address }).to eq("AA:BB:CC:DD:EE:FF")
+    expect(sent).to eq([BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO, BlueHydra::Mgmt::CMD_SET_POWERED,
+                        BlueHydra::Mgmt::CMD_SET_POWERED, BlueHydra::Mgmt::CMD_READ_CONTROLLER_INFO])
     expect(BlueHydra::Command).to have_received(:execute3).once
   end
 end
@@ -1288,11 +1315,6 @@ describe "BlueHydra::Mgmt rfkill-reset outcomes" do
   it "reads a timed-out run with no output as recovered" do
     rfkill_reset_returns({ exit_code: nil })
     expect(mgmt.send(:rfkill_reset_outcome)).to eq(:recovered)
-  end
-
-  it "keeps rfkill_recover true for an absent controller, so a Mgmt that does not wait retries at once" do
-    rfkill_reset_returns({ exit_code: 187 })
-    expect(mgmt.send(:rfkill_recover)).to be(true)
   end
 end
 
@@ -1341,9 +1363,9 @@ describe "BlueHydra::Runner#bluez_not_ready_fatal" do
       .with('blue_hydra', hash_including(key: 'blue_hydra_bluez_error', severity: 'FATAL')).once
   end
 
-  it "keeps the rfkill message when recovery failed on a present controller" do
+  it "says the radio could not be powered on when recovery failed on a present controller" do
     allow(BlueHydra).to receive(:daemon_mode).and_return(false)
-    message = "Bluez reported hci0 not ready and failed to reset with rfkill"
+    message = "Bluez reported hci0 not ready and failed to power it back on"
 
     expect_exit_1 { runner.bluez_not_ready_fatal(BluezNotReadyError.new) }
 
@@ -1353,7 +1375,7 @@ describe "BlueHydra::Runner#bluez_not_ready_fatal" do
       { key: 'blue_hydra_bluez_error', title: 'Blue Hydra Encountered Bluez Error',
         message: message, severity: 'FATAL' }
     ).once
-    expect(@console).to eq(["Bluez reported hci0 not ready and failed to auto-reset with rfkill",
+    expect(@console).to eq(["Bluez reported hci0 not ready and failed to power it back on",
                             "Try removing and replugging the card, or toggling rfkill on and off"])
   end
 end

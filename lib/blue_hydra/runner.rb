@@ -578,7 +578,7 @@ module BlueHydra
     # bluetoothd at the kernel level instead of fighting it at the raw hci
     # layer. Starts discovery, lets it run for +discovery_time+ seconds, then
     # stops it. If the controller is not ready, BlueHydra::Mgmt recovers
-    # internally (rfkill, or holding the command while an absent controller
+    # internally (power on, rfkill, or holding the command while an absent controller
     # comes back and is restored) and, failing that, raises BluezNotReadyError
     # for us to escalate.
     def run_mgmt_discovery(discovery_time)
@@ -1458,8 +1458,8 @@ module BlueHydra
         )
         console = [message]
       else
-        message = "Bluez reported #{device} not ready and failed to reset with rfkill"
-        console = ["Bluez reported #{device} not ready and failed to auto-reset with rfkill",
+        message = "Bluez reported #{device} not ready and failed to power it back on"
+        console = ["Bluez reported #{device} not ready and failed to power it back on",
                    "Try removing and replugging the card, or toggling rfkill on and off"]
       end
       unless BlueHydra.daemon_mode
@@ -1560,7 +1560,7 @@ module BlueHydra
     # controller off clears its state (open connections, scanning) and powering
     # it back on readies it - the cooperative, kernel-level equivalent of the
     # old reset that no longer needs bluetoothd on the dbus. If the controller
-    # is not ready, BlueHydra::Mgmt recovers internally (rfkill, or holding the
+    # is not ready, BlueHydra::Mgmt recovers internally (power on, rfkill, or holding the
     # command while an absent controller comes back and is restored) and, if
     # that fails, raises BluezNotReadyError for start_discovery_thread to
     # escalate.
@@ -1586,7 +1586,8 @@ module BlueHydra
       # No pause is needed on either side of the power on. The power-off reply
       # comes from inside hci_dev_close_sync, after HCI_UP is cleared, and the
       # power on is queued behind the rest of that close (hci_cmd_sync_submit);
-      # its own reply comes once the controller is up.
+      # its own reply comes once the controller is up (see Mgmt#power_on for
+      # the exception).
       status = mgmt.set_powered(true)
       BlueHydra.logger.error("mgmt power on failed (status #{BlueHydra::Mgmt.status_label(status)})") unless status == BlueHydra::Mgmt::STATUS_SUCCESS
     end

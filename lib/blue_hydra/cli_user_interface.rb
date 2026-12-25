@@ -573,7 +573,8 @@ HELP
             # drops one ahead of restored means the controller is absent right
             # now and its commands are being held.
             pbuff << "Controller: drops: #{runner.mgmt.controller_drop_count}, " \
-                     "restored: #{runner.mgmt.controller_generation}\n"
+                     "restored: #{runner.mgmt.controller_generation}, " \
+                     "power-on-ignored: #{runner.mgmt.power_on_ignored_count}\n"
             lines += 1
           end
           # conn-limit sits here and not on the GATT line: EMLINK is the local

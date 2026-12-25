@@ -204,7 +204,7 @@ module BlueHydra
     end
 
     # statuses that mean the controller isn't ready to accept commands, which
-    # exec_command recovers from with an rfkill unblock/reset or, for an absent
+    # exec_command recovers from by powering on (recover_not_ready) or, for an absent
     # controller, by waiting for the presence watcher to bring it back.
     NOT_READY_STATUSES = [
       STATUS_NOT_POWERED,
@@ -247,6 +247,13 @@ module BlueHydra
     # controller answers more slowly, and a 47 hour run produced four commands that
     # timed out here, one of which took down a discovery cycle for 20s.
     DEFAULT_TIMEOUT = 6
+
+    POWER_ON  = [0x01].pack("C").freeze
+    POWER_OFF = [0x00].pack("C").freeze
+
+    # Times one power on is sent while the kernel answers SUCCESS and leaves
+    # the radio off (see power_on).
+    POWER_ON_ATTEMPTS = 3
 
     # how long to allow bin/rfkill-reset to run during recovery
     RFKILL_RESET_TIMEOUT = 45
@@ -430,6 +437,7 @@ module BlueHydra
       @handled_removal_count = 0
       @controller_generation = 0
       @controller_drop_count = 0
+      @power_on_ignored_count = 0
       @presence_thread       = nil
       # Called once, on the presence watcher thread, with the
       # ControllerAbsentError of a wait that timed out; see on_controller_gone.
@@ -523,6 +531,9 @@ module BlueHydra
     # the first). Each event carries its own as :seq, so the discovery thread
     # can tell an event queued before a point it recorded from one after.
     attr_reader :connection_event_seq
+
+    # Power ons answered with SUCCESS that left the radio off (see power_on).
+    attr_reader :power_on_ignored_count
 
     # True when the controller is currently discovering, per the kernel's own
     # Discovering events rather than what we last asked for.
@@ -725,7 +736,11 @@ module BlueHydra
     # `disconnected` outcome; a stale one would let a Walk connect with no Link
     # up, which asks the kernel to create one (see link_up?).
     def set_powered(powered)
-      status = status_of(exec_command(CMD_SET_POWERED, [powered ? 0x01 : 0x00].pack("C")))
+      status = if powered
+                 power_on { exec_command(CMD_SET_POWERED, POWER_ON) }
+               else
+                 status_of(exec_command(CMD_SET_POWERED, POWER_OFF))
+               end
       if powered && status == STATUS_FAILED && @address == NO_ADDRESS
         status = power_on_with_static_address
       end
@@ -929,8 +944,8 @@ module BlueHydra
     #   INVALID_INDEX, or rfkill-reset finding no such device: reported to the
     #     presence watcher, and sent again once the controller is back and
     #     restored, up to MAX_RETURNS_PER_COMMAND times.
-    #   NOT_POWERED / RFKILLED on a present controller: rfkill-reset, then one
-    #     retry.
+    #   NOT_POWERED / RFKILLED on a present controller: powered on, after an
+    #     rfkill-reset if need be (recover_not_ready), then one retry.
     # Once a wait has timed out, ControllerAbsentError is raised at once and
     # nothing is sent.
     #
@@ -942,8 +957,8 @@ module BlueHydra
       return send_and_wait(opcode, params) if on_presence_thread?
       return exec_untracked(opcode, params) unless @wait_for_controller && !@stopping
 
-      returns      = 0
-      rfkill_tried = false
+      returns   = 0
+      recovered = false
       loop do
         generation = await_controller
         response   = send_and_wait(opcode, params)
@@ -957,12 +972,9 @@ module BlueHydra
         # in net/bluetooth/hci_sync.c), so it goes straight to the watcher.
         absent = status == STATUS_INVALID_INDEX
         unless absent
-          raise BluezNotReadyError if rfkill_tried
-          rfkill_tried = true
-          BlueHydra.logger.warn(
-            format("mgmt: %s not ready (status %s), attempting rfkill recovery", device, self.class.status_label(status))
-          )
-          outcome = rfkill_reset_outcome
+          raise BluezNotReadyError if recovered
+          recovered = true
+          outcome = recover_not_ready(opcode, status)
           raise BluezNotReadyError if outcome == :failed
           absent = outcome == :controller_absent
         end
@@ -992,8 +1004,8 @@ module BlueHydra
     #
     # Without tracking, INVALID_INDEX is handed back at once: there is nothing
     # to wait with, and rfkill-reset cannot bring back a controller that is not
-    # there (see exec_command). Other not-ready answers get an rfkill-reset and
-    # one retry; an absent controller counts as recovered there, so the retry
+    # there (see exec_command). Other not-ready answers get recover_not_ready
+    # and one retry; an absent controller counts as recovered there, so the retry
     # happens at once.
     def exec_untracked(opcode, params)
       response = send_and_wait(opcode, params)
@@ -1006,10 +1018,7 @@ module BlueHydra
         return response
       end
 
-      BlueHydra.logger.warn(
-        format("mgmt: %s not ready (status %s), attempting rfkill recovery", device, self.class.status_label(status))
-      )
-      raise BluezNotReadyError unless rfkill_recover
+      raise BluezNotReadyError if recover_not_ready(opcode, status) == :failed
 
       response = send_and_wait(opcode, params)
       raise BluezNotReadyError if NOT_READY_STATUSES.include?(status_of(response))
@@ -1347,7 +1356,66 @@ module BlueHydra
       BlueHydra.logger.info(
         "mgmt: #{device} has no public or static address; set static random address #{@static_address}"
       )
-      status_of(exec_command(CMD_SET_POWERED, [0x01].pack("C")))
+      power_on { exec_command(CMD_SET_POWERED, POWER_ON) }
+    end
+
+    # Yields to send Set Powered on, and returns the status of the reply.
+    #
+    # The kernel can answer SUCCESS and leave the radio off, which only the
+    # settings in the reply show. A power off is answered, and its pending
+    # command freed, before its completion runs (__mgmt_power_off); a power on
+    # allocated at the same address meanwhile is taken for it by
+    # mgmt_pending_valid, answered and discarded. Seen on an MT7925 in 1 of
+    # 1697 power cycles. The completion that sends
+    # that reply is the last user of the old command, so sending again at once
+    # is safe.
+    def power_on
+      POWER_ON_ATTEMPTS.times do
+        response = yield
+        status   = status_of(response)
+        settings = response.byteslice(3, 4)
+        return status unless status == STATUS_SUCCESS && settings&.bytesize == 4 &&
+                             (settings.unpack1("V") & SETTING_POWERED).zero?
+        @power_on_ignored_count += 1
+        BlueHydra.logger.warn("mgmt: #{device} answered power on with SUCCESS but is still off")
+      end
+      STATUS_NOT_POWERED
+    end
+
+    # Bring a controller that refused +opcode+ with +status+ back up, so that
+    # the command can be sent again. Returns :recovered, :failed or
+    # :controller_absent.
+    #
+    # Unblocking rfkill only clears the block (hci_rfkill_set_block), and
+    # rfkill-reset blocks a controller that was not blocked, which powers it
+    # off. The radio is on again only after a Set Powered.
+    def recover_not_ready(opcode, status)
+      BlueHydra.logger.warn(
+        format("mgmt: %s not ready (status %s), attempting recovery", device, self.class.status_label(status))
+      )
+      turns_on = opcode == CMD_SET_POWERED
+      unless turns_on || status == STATUS_RFKILLED
+        outcome = power_on_outcome
+        return outcome unless outcome == :failed
+      end
+
+      outcome = rfkill_reset_outcome
+      return outcome if turns_on || outcome != :recovered
+      power_on_outcome
+    end
+
+    def power_on_outcome
+      status = power_on { send_and_wait(CMD_SET_POWERED, POWER_ON) }
+      case status
+      when STATUS_SUCCESS
+        BlueHydra.logger.info("mgmt: #{device} powered back on")
+        :recovered
+      when STATUS_INVALID_INDEX
+        :controller_absent
+      else
+        BlueHydra.logger.warn("mgmt: #{device} did not power back on (status #{self.class.status_label(status)})")
+        :failed
+      end
     end
 
     def controller_restored(index)
@@ -2064,12 +2132,6 @@ module BlueHydra
       end
       BlueHydra.logger.info("mgmt: rfkill recovery for #{device} completed")
       :recovered
-    end
-
-    # The recovery used when this Mgmt does not wait. An absent controller
-    # counts as recovered, so the caller retries at once.
-    def rfkill_recover
-      rfkill_reset_outcome != :failed
     end
 
     # Emit exactly one notification when the control socket is unrecoverable.
