@@ -9,6 +9,8 @@
 require "zlib"
 
 class DiscoveryWindows
+  DAY = 86_400
+
   # Seconds covered, every off window, every power command's time, and whether
   # the capture broke off.
   attr_reader :span, :windows, :power, :truncated
@@ -63,7 +65,9 @@ class DiscoveryWindows
 
   def capture_time(line)
     if (m = line.match(/(\d\d):(\d\d):(\d\d\.\d+)\s*$/))
-      m[1].to_i * 3600 + m[2].to_i * 60 + m[3].to_f
+      time = m[1].to_i * 3600 + m[2].to_i * 60 + m[3].to_f
+      # The day nearest the last line's: lines can be slightly out of order.
+      time + DAY * ((@last || time) - time).fdiv(DAY).round
     elsif (m = line.match(/\s(\d+\.\d{6})\s*$/))
       m[1].to_f
     end

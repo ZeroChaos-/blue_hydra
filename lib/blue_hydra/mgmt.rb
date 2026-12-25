@@ -294,19 +294,18 @@ module BlueHydra
     WATCHDOG_MIN_WAIT    = 0.1
     WATCHDOG_BUSY_WAIT   = 0.5
 
-    # Minimum gap between reader-thread discovery re-arms.
-    #
-    # The kernel stops discovery on its own whenever it needs the radio to
-    # establish a connection - that is the premise the whole connect design rests
-    # on. Re-arming the instant we see Discovering=0 therefore fights the very
-    # connection the kernel is trying to make: it stops discovery again, we re-arm
-    # again, and an on-device capture showed exactly that, Discovering=0 followed
-    # by Start Discovery within a millisecond, over and over.
-    #
-    # Rate limiting it keeps discovery continuous (its purpose) while leaving the
-    # controller room to finish a connection, and bounds the damage however the
-    # suppression state is reached.
-    REARM_MIN_INTERVAL = 2.0
+    # Minimum gap between reader-thread discovery re-arms, so that a discovery
+    # the kernel stops at once cannot make a hot loop. A connect needs no
+    # protection from a re-arm: Start Discovery waits in the kernel's cmd_sync
+    # queue until the attempt has ended (hci_le_create_conn_sync waits there for
+    # the connection complete event).
+    REARM_MIN_INTERVAL = 0.1
+
+    # When rearm_watchdog steps in: discovery off with nothing asked of the
+    # kernel (a refused re-arm), and a Start Discovery without an outcome. The
+    # longest one took on an MT7925 was 18.5 s, behind several connects.
+    WATCHDOG_INTERVAL        = 2.0
+    DISCOVERY_ANSWER_TIMEOUT = 30.0
 
     DISCOVERY_STATE_COMMANDS = [CMD_SET_POWERED, CMD_START_DISCOVERY, CMD_STOP_DISCOVERY].freeze
 
@@ -391,20 +390,22 @@ module BlueHydra
       @discovering_since = Time.now
       @scan_on_time      = 0.0
       @scan_off_time     = 0.0
-      # Re-arm bookkeeping (see REARM_MIN_INTERVAL). Counters are diagnostic:
-      # rearm_skipped_count climbing means the controller is being asked to stop
-      # discovery far more often than the rate limit allows us to answer, which is
-      # the signature of a connect fighting the scan.
+      # Re-arm bookkeeping (see REARM_MIN_INTERVAL). Counters are diagnostic.
       @last_rearm_at      = nil
       @rearm_count        = 0
       @rearm_skipped_count = 0
       # re-arms the watchdog had to issue because no Discovering event did it -
-      # see rearm_watchdog. Climbing means re-arms are being refused and lost.
+      # see rearm_watchdog. Climbing means re-arms are being refused or lost.
       @rearm_watchdog_count = 0
       # A re-arm restart_discovery skipped, to be sent by pay_owed_rearm. The
       # reader thread is its only reader and writer.
       @rearm_owed           = false
       @rearm_owed_count     = 0
+      # When the kernel was given a Start Discovery that has had no outcome yet,
+      # ours or a re-arm's, or nil. It answers only once discovery is on, and any
+      # other request BUSY until then. The reader thread is its only reader and
+      # writer.
+      @discovery_requested_at = nil
       # what the kernel said about our fire-and-forget re-arms, which used to be
       # discarded unread - see record_unawaited_completion
       @rearm_ok_count     = 0
@@ -1570,6 +1571,7 @@ module BlueHydra
         # Deliberately OUTSIDE the "did we get data" branch, and reached on a bare
         # select timeout too: the whole point is to act when nothing is arriving.
         begin
+          pay_owed_rearm
           rearm_watchdog
         rescue => e
           BlueHydra.logger.error("mgmt reader watchdog: #{e.message}")
@@ -1582,40 +1584,31 @@ module BlueHydra
     # to a Start Discovery that ends a connect window) or @reader_wake.
     def watchdog_wait
       return nil if @discovering || @discovery_address_type.nil? || !rearm_discovery?
-      since_rearm = @last_rearm_at ? Time.now - @last_rearm_at : REARM_MIN_INTERVAL
-      [REARM_MIN_INTERVAL - discovery_off_for, REARM_MIN_INTERVAL - since_rearm,
-       @pending_opcode ? WATCHDOG_BUSY_WAIT : WATCHDOG_MIN_WAIT].max
+      due = @rearm_owed && !@pending_opcode ? REARM_MIN_INTERVAL - since_rearm : watchdog_due_in
+      [due, @pending_opcode ? WATCHDOG_BUSY_WAIT : WATCHDOG_MIN_WAIT].max
     end
 
-    # Safety net for a discovery re-arm that was lost.
+    def watchdog_due_in
+      return DISCOVERY_ANSWER_TIMEOUT - (Time.now - @discovery_requested_at) if @discovery_requested_at
+      WATCHDOG_INTERVAL - [discovery_off_for, since_rearm].min
+    end
+
+    def since_rearm
+      @last_rearm_at ? Time.now - @last_rearm_at : Float::INFINITY
+    end
+
+    # Backstop for discovery that is off with no event to come.
     #
-    # restart_discovery is fire-and-forget: its Command Complete arrives with no
-    # pending command registered and is dropped, so a refused Start Discovery
-    # vanishes silently. That would still recover if anything retried - but
-    # re-arming is driven by the Discovering=0 EVENT, and discovery is already off
-    # by then, so no further event arrives and nothing tries again. Discovery stays
-    # off until the next cycle issues its own Start Discovery.
-    #
-    # Measured on a 47 hour run: 530 discovery-off windows ran over 20s, and 384 of
-    # them opened immediately after a re-arm attempt, clustering at 20-30s against
-    # a 30s discovery_time. REARM_MIN_INTERVAL did not cause that, but it did
-    # expose it - before the rate limit the re-arm thrash fired many times a
-    # second, which accidentally retried the lost attempts. Trading the thrash for
-    # one attempt per stop traded it for silent outages.
-    #
-    # So re-arm on a timer as well as on the event. This covers every way discovery
-    # can end up off when it should be on, not just a refused command.
+    # Re-arming is driven by the Discovering=0 event, and once discovery is off
+    # no further one arrives. So a re-arm the kernel refuses is tried again after
+    # WATCHDOG_INTERVAL: no event says when it would be accepted. One it has
+    # taken is left alone, however long the connects ahead of it last, until
+    # DISCOVERY_ANSWER_TIMEOUT.
     def rearm_watchdog
       return unless rearm_discovery?           # shutting down, or a connect window
       return if @discovering                   # already scanning
       return if @discovery_address_type.nil?   # never started, nothing to restore
-      return if discovery_off_for < REARM_MIN_INTERVAL
-
-      # Gate on the same interval restart_discovery enforces, so the watchdog never
-      # burns a rate-limited call. Without this it would fire on every pass and
-      # inflate rearm_skipped_count, which exists to signal a connect fighting the
-      # scan and would stop meaning that.
-      return if @last_rearm_at && (Time.now - @last_rearm_at) < REARM_MIN_INTERVAL
+      return if watchdog_due_in.positive?
       return restart_discovery if @pending_opcode # owes it, sends nothing
 
       @rearm_watchdog_count += 1
@@ -1635,6 +1628,7 @@ module BlueHydra
       end
 
       cmd_opcode, status = self.class.command_result(params)
+      note_discovery_answer(status) if cmd_opcode == CMD_START_DISCOVERY
       delivered = false
       @resp_mutex.synchronize do
         if @pending_opcode && cmd_opcode == @pending_opcode
@@ -1649,11 +1643,22 @@ module BlueHydra
         return
       end
 
-      # Nobody was waiting for this one. Report it instead of dropping it: the
-      # only command we deliberately fire and forget is the discovery re-arm, so
-      # this is the single place the kernel ever tells us whether a re-arm was
+      # Nobody was waiting for this one. Report it instead of dropping it: this
+      # is the single place the kernel ever tells us whether a re-arm was
       # accepted. Logged outside the mutex - nothing that blocks belongs in there.
       record_unawaited_completion(cmd_opcode, status)
+    end
+
+    # A Success reply comes just before Discovering=1 (start_discovery_complete
+    # in net/bluetooth/mgmt.c), and BUSY means another request is under way,
+    # whose end Discovering reports.
+    def note_discovery_answer(status)
+      if self.class.discovery_on?(status) && !@discovering
+        @discovery_requested_at ||= Time.now
+        @rearm_owed = false
+      else
+        @discovery_requested_at = nil
+      end
     end
 
     # Status of a completion no caller was waiting for.
@@ -1707,7 +1712,9 @@ module BlueHydra
       when EV_DISCOVERING
         _addr_type, discovering = params.b.unpack("CC")
         record_discovering_transition(discovering == 1)
+        @discovery_requested_at = nil
         @rearm_owed = false if discovering == 1
+        stop_late_discovery if discovering == 1 && @discovery_suppressed
         if discovering == 0 && rearm_discovery?
           BlueHydra.logger.debug("mgmt: kernel stopped discovery, restarting to keep scanning continuous")
           restart_discovery
@@ -1734,9 +1741,6 @@ module BlueHydra
         # of what the callback does (or raises).
         notify_device_connected(address) if le && event == EV_DEVICE_CONNECTED
         notify_connection_event
-        # The kernel stopped discovery for an LE connect (hci_le_create_conn_sync
-        # disables the scan) and either outcome means it is done with the radio.
-        pay_owed_rearm if le && event != EV_DEVICE_DISCONNECTED
       when EV_INDEX_ADDED
         record_index_added(index)
       when EV_INDEX_REMOVED
@@ -1832,6 +1836,7 @@ module BlueHydra
       @link_mutex.synchronize { @link_up.clear }
       record_discovering_transition(false) if @discovering
       @rearm_owed = false # the restore starts discovery itself
+      @discovery_requested_at = nil
       @index_mutex.synchronize do
         @index_removed_count += 1
         @index_removed_at ||= now
@@ -2050,9 +2055,7 @@ module BlueHydra
         return
       end
 
-      # Rate limited so a connect in progress is not fought to a standstill - see
-      # REARM_MIN_INTERVAL.
-      if @last_rearm_at && (Time.now - @last_rearm_at) < REARM_MIN_INTERVAL
+      if since_rearm < REARM_MIN_INTERVAL
         @rearm_skipped_count += 1
         @rearm_owed = true
         return
@@ -2061,24 +2064,34 @@ module BlueHydra
     end
 
     # Send a re-arm restart_discovery skipped, now that what it was skipped for
-    # is over: a connect has its outcome, or the command in flight (+answered+)
-    # has its reply. REARM_MIN_INTERVAL does not apply, because it exists to
-    # leave a connect alone until it finishes. The watchdog covers a skipped
-    # re-arm that neither event follows.
+    # is over: the command in flight (+answered+) has its reply, or
+    # REARM_MIN_INTERVAL has passed. watchdog_wait wakes the reader for the
+    # latter.
     def pay_owed_rearm(answered: nil)
       return unless @rearm_owed && rearm_discovery?
       # The caller clears @pending_opcode only once it wakes from the reply.
       pending = @pending_opcode
-      return if pending && pending != answered
+      return if (pending && pending != answered) || since_rearm < REARM_MIN_INTERVAL
 
       @rearm_owed_count += 1
       BlueHydra.logger.debug("mgmt: sending the discovery re-arm skipped earlier")
       send_rearm
     end
 
+    # Discovery came on inside a connect window: a re-arm was still waiting in
+    # the kernel when the window opened, and Stop Discovery is REJECTED until
+    # discovery is on. Fire-and-forget, like the re-arm.
+    def stop_late_discovery
+      return if @stopping || DISCOVERY_STATE_COMMANDS.include?(@pending_opcode)
+      BlueHydra.logger.debug("mgmt: discovery came on in a connect window, stopping it")
+      send_command(CMD_STOP_DISCOVERY, [@discovery_address_type].pack("C"))
+    rescue => e
+      BlueHydra.logger.error("mgmt: failed to stop discovery in a connect window: #{e.message}")
+    end
+
     def send_rearm
       @rearm_owed    = false
-      @last_rearm_at = Time.now
+      @last_rearm_at = @discovery_requested_at = Time.now
       @rearm_count  += 1
 
       send_command(CMD_START_DISCOVERY, [@discovery_address_type || discovery_type].pack("C"))

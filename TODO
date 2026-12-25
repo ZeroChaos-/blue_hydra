@@ -173,8 +173,11 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
     2022 workaround for BlueZ 5.64's bluetoothctl. On an MT7925 (tools/hw-docker
     run-check, 5 runs) a power cycle takes 0.4 s, was 1.4 s, with no power
     failure.
-  - A skipped discovery re-arm is sent on the connection outcome or command
-    reply that ends the reason (`owed-sent`), not 2 s later by the watchdog.
+  - A discovery re-arm is sent as soon as discovery stops, not held back 2 s
+    for a connect that may end without an event; the kernel queues it behind
+    the connect. One skipped for a command in flight goes out on its reply
+    (`owed-sent`). None is repeated while the kernel still has one: in 14.7 h
+    on an MT7925 the watchdog fired 811 times, 674 of them answered BUSY.
   - The result thread wakes on a result, and the scan and connect phases on a
     queued LE info scan, a connection event or a restore. The l2ping query
     moved into the 30 s device sweep; it ran every second.

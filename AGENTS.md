@@ -78,7 +78,7 @@ across.
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
-| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm and the Start Discovery without an outcome; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`) | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
@@ -183,12 +183,24 @@ detail.
 - `Mgmt.discovery_on?`: Start Discovery answers `0x0a` BUSY when discovery is
   already running, so BUSY is success and must be neither retried nor treated as
   failure. Doing so once killed a healthy process.
-- `Mgmt#pay_owed_rearm`: a re-arm skipped by the rate limit, or because a command
-  was in flight, is sent on the event that ends the reason: an LE Device
-  Connected or Connect Failed (the kernel stopped the scan for that connect,
-  `hci_le_create_conn_sync`), or the command's reply. A restore starts discovery
-  itself. `rearm_watchdog` is the backstop for the rest, a refused re-arm
-  included, respecting `@discovery_suppressed`.
+- `Mgmt#restart_discovery`: the kernel stops discovery for each LE connect, and
+  a re-arm is sent at once. It cannot disturb the connect: Start Discovery waits
+  in the `cmd_sync` queue until `hci_le_create_conn_sync` has its connection
+  complete event or timeout. Nothing else marks that moment, since an
+  auto-connect attempt that times out or is cancelled raises no mgmt event
+  (`hci_connect_le_scan_cleanup`). The reply comes only when discovery is on, up
+  to 18.5 s later on an MT7925 behind several connects, and any other Start
+  Discovery is answered BUSY until then. `@discovery_requested_at` remembers
+  that one is waiting, so none is sent twice.
+- `Mgmt#pay_owed_rearm`: a re-arm skipped because a command was in flight goes
+  out on its reply, one skipped by `REARM_MIN_INTERVAL` when that has passed. A
+  restore starts discovery itself. `rearm_watchdog` is the backstop: 2 s after a
+  refused re-arm, 30 s after one that got no outcome, never while
+  `@discovery_suppressed`.
+- `Mgmt#stop_late_discovery`: Stop Discovery is REJECTED while a Start Discovery
+  waits, which then turns discovery on inside the connect window (90 of 1,900
+  windows in one capture). Discovering=1 during a window is answered with
+  another Stop Discovery.
 - `UNREACHABLE_ERRORS` includes `ENOSYS`: `bt_to_errno()` maps unknown HCI statuses
   to ENOSYS and has no entry for `0x3e` Connection Failed to be Established, the
   ordinary unanswered-connect outcome (about half of LE connections at the
@@ -344,8 +356,9 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   btmon, which resolves handles itself; `handle-unmapped` climbs only for links
   that were up before btmon started.
 - discovery re-arm: read `issued`, `rate-limited`, `owed-sent`, `watchdog`,
-  `refused` together. `owed-sent` is the skipped re-arms an event sent;
-  `watchdog` climbing instead means the event was missing.
+  `refused` together. `owed-sent` is the skipped re-arms sent later;
+  `watchdog` stays near 0, and climbing means re-arms are refused or get no
+  outcome.
 - GATT: `attempted` = `in-flight` + the ten outcome counters (`complete`,
   `partial`, `protected`, `unchanged`, `refreshed`, `hash-retry`, `busy`,
   `timeout`, `disconnected`, `error`)

@@ -25,6 +25,7 @@ class VhciProxy
   EV_CONN_COMPLETE    = 0x03
   EV_DISCONN_COMPLETE = 0x05
   EV_CMD_COMPLETE     = 0x0e
+  EV_CMD_STATUS       = 0x0f
   EV_LE_META          = 0x3e
   LE_CONN_COMPLETE_SUBEVENTS = [0x01, 0x0a, 0x29].freeze
 
@@ -33,6 +34,12 @@ class VhciProxy
   OP_READ_LOCAL_FEATURES     = 0x1003
   OP_READ_LOCAL_EXT_FEATURES = 0x1004
   OP_READ_BD_ADDR            = 0x1009
+  OP_LE_CREATE_CONN          = 0x200d
+  OP_LE_CREATE_CONN_CANCEL   = 0x200e
+  OP_LE_EXT_CREATE_CONN      = 0x2043
+
+  LE_ENHANCED_CONN_COMPLETE = 0x0a
+  UNKNOWN_CONNECTION_ID     = 0x02
 
   MGMT_EV_CMD_COMPLETE        = 0x0001
   MGMT_EV_CMD_STATUS          = 0x0002
@@ -47,6 +54,10 @@ class VhciProxy
   READ_SIZE  = 4096
 
   attr_reader :backend, :address, :index, :dummy_index
+
+  # While true an LE connect started on Z stays pending until it is cancelled,
+  # as with a peer that advertises and then does not answer.
+  attr_accessor :silent_peers
 
   def initialize(backend, address: NO_ADDRESS, le_only: false)
     @backend = backend
@@ -181,7 +192,7 @@ class VhciProxy
       if ready.include?(@vhci)
         packet = @vhci.sysread(READ_SIZE)
         @handles.clear if command?(packet, OP_RESET)
-        @user.syswrite(packet)
+        @user.syswrite(packet) unless @silent_peers && hold_connect(packet)
       end
       if ready.include?(@user)
         packet = @user.sysread(READ_SIZE)
@@ -195,6 +206,20 @@ class VhciProxy
     end
   rescue IOError, SystemCallError
     nil
+  end
+
+  # Answer a connect command, or its cancel, in B's place.
+  def hold_connect(packet)
+    if (opcode = [OP_LE_CREATE_CONN, OP_LE_EXT_CREATE_CONN].find { |op| command?(packet, op) })
+      event(EV_CMD_STATUS, [0, 1, opcode].pack("CCv"))
+    elsif command?(packet, OP_LE_CREATE_CONN_CANCEL)
+      event(EV_CMD_COMPLETE, [1, OP_LE_CREATE_CONN_CANCEL, 0].pack("CvC"))
+      event(EV_LE_META, [LE_ENHANCED_CONN_COMPLETE, UNKNOWN_CONNECTION_ID].pack("CC") + "\x00".b * 29)
+    end
+  end
+
+  def event(code, params)
+    @vhci.syswrite([H4_EVENT, code, params.bytesize].pack("CCC") + params)
   end
 
   def command?(packet, opcode)

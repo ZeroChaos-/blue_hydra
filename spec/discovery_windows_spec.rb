@@ -6,7 +6,8 @@ describe DiscoveryWindows do
   def capture(*events)
     file = Tempfile.new("btmon")
     events.each do |at, header, body|
-      file.puts format("%-60s 2016-01-01 00:00:%09.6f", header, at)
+      minutes, seconds = at.divmod(60)
+      file.puts format("%-60s 2016-01-01 %02d:%02d:%09.6f", header, minutes / 60 % 24, minutes % 60, seconds)
       file.puts "        #{body}" if body
     end
     file.close
@@ -34,6 +35,16 @@ describe DiscoveryWindows do
     result = capture(command(1, "Set Powered"), command(2, "Set Powered"), command(2.5, "Start Discovery"),
                      command(9, "Stop Discovery"))
     expect(result.power.map { |p| p.round(3) }).to eq([1.0, 0.5])
+  end
+
+  it "measures across midnight, more than once, with lines slightly out of order" do
+    midnight = 86_400
+    result = capture(discovering(midnight - 10, true), discovering(midnight - 1, false), [midnight + 1, "> HCI Event: Unknown"],
+                     [midnight - 0.5, "> HCI Event: Unknown"], discovering(midnight + 2, true),
+                     *(1..4).map { |i| [midnight + i * midnight / 4, "> HCI Event: Unknown"] },
+                     [2 * midnight + 90, "> HCI Event: Unknown"])
+    expect(result.windows.map { |w| w.round(3) }).to eq([3.0])
+    expect(result.span).to be_within(0.001).of(midnight + 100)
   end
 
   it "counts no scanning in a capture where discovery never came on" do

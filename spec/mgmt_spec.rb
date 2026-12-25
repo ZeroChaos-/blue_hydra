@@ -955,10 +955,7 @@ describe "BlueHydra::Mgmt.identity_address?" do
   end
 end
 
-# The kernel stops discovery itself to service a connect, so re-arming on every
-# Discovering=0 fights the connection. An on-device capture showed Discovering=0
-# followed by Start Discovery a millisecond later, repeatedly.
-describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
+describe "BlueHydra::Mgmt discovery re-arms" do
   let(:sock) { instance_double("Socket") }
   let(:mgmt) { BlueHydra::Mgmt.new(0, socket: sock) }
 
@@ -983,7 +980,7 @@ describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
     expect(mgmt.rearm_skipped_count).to eq(0)
   end
 
-  it "rate-limits a burst of stops instead of fighting the connect" do
+  it "rate-limits a burst of stops" do
     10.times { deliver_stopped }
     expect(mgmt.rearm_count).to eq(1)
     expect(mgmt.rearm_skipped_count).to eq(9)
@@ -1004,68 +1001,74 @@ describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
     expect(mgmt.rearm_count).to eq(0)
   end
 
-  # spec/fixtures/btmon_vhci_e2e.log: Device Connected came within 0.2 ms of a
-  # rate-limited stop, and discovery then stayed off 2.0 s until the watchdog.
-  describe "a re-arm that was skipped" do
-    def deliver_connection(event, type = BlueHydra::Mgmt::LE_PUBLIC)
-      params = BlueHydra::Mgmt.pack_address("02:00:00:00:00:01") + [type, 0].pack("CC")
-      mgmt.send(:dispatch_event, event, params, 0)
-    end
+  def deliver_started
+    mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, discovering_event(true), 0)
+  end
 
-    def deliver_reply(opcode)
-      mgmt.send(:handle_packet, BlueHydra::Mgmt.encode_packet(BlueHydra::Mgmt::EV_CMD_COMPLETE, 0, [opcode, 0].pack("S<C")))
-    end
+  def deliver_reply(opcode, status = BlueHydra::Mgmt::STATUS_SUCCESS)
+    mgmt.send(:handle_packet, BlueHydra::Mgmt.encode_packet(BlueHydra::Mgmt::EV_CMD_COMPLETE, 0, [opcode, status].pack("S<C")))
+  end
 
-    def pending(opcode)
-      mgmt.instance_variable_set(:@pending_opcode, opcode)
-    end
+  def pending(opcode)
+    mgmt.instance_variable_set(:@pending_opcode, opcode)
+  end
 
-    def sent
-      [mgmt.rearm_count, mgmt.rearm_owed_count]
-    end
+  def age(variable, seconds)
+    mgmt.instance_variable_set(variable, Time.now - seconds)
+  end
 
-    [BlueHydra::Mgmt::EV_DEVICE_CONNECTED, BlueHydra::Mgmt::EV_CONNECT_FAILED].each do |event|
-      it "goes out on LE connection event 0x%04x, inside the rate limit" % event do
-        2.times { deliver_stopped }
-        expect(sent).to eq([1, 0])
-        deliver_connection(event)
-        expect(sent).to eq([2, 1])
-        deliver_connection(event)
-        expect(sent).to eq([2, 1]) # once per skipped re-arm
-      end
-    end
+  # What the reader loop does after every packet and every select timeout.
+  def reader_pass
+    mgmt.send(:pay_owed_rearm)
+    mgmt.send(:rearm_watchdog)
+  end
 
-    it "is not sent on a disconnect or a BR/EDR connection" do
+  def wait
+    mgmt.send(:watchdog_wait)
+  end
+
+  def sent
+    [mgmt.rearm_count, mgmt.rearm_owed_count, mgmt.rearm_watchdog_count]
+  end
+
+  describe "that was skipped" do
+    it "goes out once the rate limit has passed, and the reader wakes for it" do
+      mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
       2.times { deliver_stopped }
-      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_DISCONNECTED)
-      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED, BlueHydra::Mgmt::ADDR_TYPE_BREDR)
-      expect(sent).to eq([1, 0])
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
+      expect(wait).to be <= BlueHydra::Mgmt::REARM_MIN_INTERVAL
+      age(:@last_rearm_at, BlueHydra::Mgmt::REARM_MIN_INTERVAL + 0.01)
+      2.times { reader_pass }
+      expect(sent).to eq([2, 1, 0])
     end
 
     it "is dropped once discovery is on again" do
       2.times { deliver_stopped }
-      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING, discovering_event(true), 0)
-      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
-      expect(sent).to eq([1, 0])
+      deliver_started
+      age(:@last_rearm_at, 1)
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
     end
 
     it "is not sent inside a connect window or during shutdown" do
       2.times { deliver_stopped }
+      age(:@last_rearm_at, 1)
       mgmt.instance_variable_set(:@discovery_suppressed, true)
-      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
+      reader_pass
       mgmt.instance_variable_set(:@discovery_suppressed, false)
       mgmt.stopping!
-      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
-      expect(sent).to eq([1, 0])
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
     end
 
     it "goes out on the reply to the command that was in flight, not before" do
       pending(BlueHydra::Mgmt::CMD_ADD_DEVICE)
       deliver_stopped
-      deliver_connection(BlueHydra::Mgmt::EV_DEVICE_CONNECTED)
-      expect(sent).to eq([0, 0])
+      reader_pass
+      expect(sent).to eq([0, 0, 0])
       deliver_reply(BlueHydra::Mgmt::CMD_ADD_DEVICE)
-      expect(sent).to eq([1, 1])
+      expect(sent).to eq([1, 1, 0])
     end
 
     it "is not owed for a stop during Set Powered" do
@@ -1073,8 +1076,105 @@ describe "BlueHydra::Mgmt discovery re-arm rate limiting" do
       deliver_stopped
       deliver_reply(BlueHydra::Mgmt::CMD_SET_POWERED)
       pending(nil)
-      deliver_connection(BlueHydra::Mgmt::EV_CONNECT_FAILED)
-      expect(sent).to eq([0, 0])
+      reader_pass
+      expect(sent).to eq([0, 0, 0])
+    end
+
+    it "is dropped when the command in flight was a Start Discovery the kernel took" do
+      pending(BlueHydra::Mgmt::CMD_ADD_DEVICE)
+      deliver_stopped
+      pending(BlueHydra::Mgmt::CMD_START_DISCOVERY)
+      deliver_reply(BlueHydra::Mgmt::CMD_START_DISCOVERY)
+      pending(nil)
+      reader_pass
+      expect(sent).to eq([0, 0, 0])
+    end
+  end
+
+  # The kernel holds Start Discovery until the connects ahead of it are over,
+  # and answers any other one BUSY. On an MT7925 that took up to 18.5 s, and the
+  # watchdog asked again every 2 s: 811 times in 14.7 h.
+  describe "that the kernel holds behind a connect" do
+    before do
+      mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
+      deliver_started
+      deliver_stopped
+    end
+
+    def seconds_later(seconds)
+      age(:@discovering_since, seconds)
+      age(:@last_rearm_at, seconds)
+      age(:@discovery_requested_at, seconds) if mgmt.instance_variable_get(:@discovery_requested_at)
+    end
+
+    it "is sent once, however long the connect lasts" do
+      [1, 2.1, 6, 18.5].each { |seconds| seconds_later(seconds); reader_pass }
+      expect(sent).to eq([1, 0, 0])
+      expect(wait).to be_within(0.5).of(BlueHydra::Mgmt::DISCOVERY_ANSWER_TIMEOUT - 18.5)
+    end
+
+    it "is not repeated between its Success reply and Discovering" do
+      seconds_later(5)
+      deliver_reply(BlueHydra::Mgmt::CMD_START_DISCOVERY)
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
+      deliver_started
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
+      expect(wait).to be_nil
+    end
+
+    it "is followed by another when discovery stops again" do
+      seconds_later(5)
+      deliver_reply(BlueHydra::Mgmt::CMD_START_DISCOVERY)
+      deliver_started
+      deliver_stopped
+      expect(sent).to eq([2, 0, 0])
+    end
+
+    it "is not repeated when it was answered BUSY, a request being under way already" do
+      deliver_reply(BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::STATUS_BUSY)
+      seconds_later(10)
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
+    end
+
+    it "is tried again by the watchdog after a refusal" do
+      deliver_reply(BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::STATUS_REJECTED)
+      reader_pass
+      expect(sent).to eq([1, 0, 0])
+      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::WATCHDOG_INTERVAL)
+      seconds_later(BlueHydra::Mgmt::WATCHDOG_INTERVAL + 0.1)
+      reader_pass
+      expect(sent).to eq([2, 0, 1])
+    end
+
+    it "is tried again by the watchdog when it never gets an outcome" do
+      seconds_later(BlueHydra::Mgmt::DISCOVERY_ANSWER_TIMEOUT + 0.1)
+      2.times { reader_pass }
+      expect(sent).to eq([2, 0, 1])
+    end
+
+    it "is forgotten with the controller" do
+      mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_INDEX_REMOVED, "", 0)
+      expect(mgmt.instance_variable_get(:@discovery_requested_at)).to be_nil
+    end
+
+    # Stop Discovery is REJECTED while a Start Discovery waits in the kernel.
+    it "is stopped if it turns discovery on inside a connect window" do
+      mgmt.instance_variable_set(:@discovery_suppressed, true)
+      deliver_started
+      expect(sock).to have_received(:send)
+        .with(BlueHydra::Mgmt.encode_packet(BlueHydra::Mgmt::CMD_STOP_DISCOVERY, 0, [BlueHydra::Mgmt::ADDR_TYPE_ALL].pack("C")), 0)
+    end
+
+    it "is left to the Start or Stop Discovery that is in flight, and to shutdown" do
+      mgmt.instance_variable_set(:@discovery_suppressed, true)
+      [BlueHydra::Mgmt::CMD_STOP_DISCOVERY, BlueHydra::Mgmt::CMD_START_DISCOVERY].each { |opcode| pending(opcode); deliver_started }
+      pending(nil)
+      mgmt.stopping!
+      deliver_started
+      expect(sock).to have_received(:send).once # the re-arm
     end
   end
 
@@ -1681,11 +1781,8 @@ describe "BlueHydra::Mgmt transport enablement" do
   end
 end
 
-# restart_discovery is fire-and-forget, so a refused Start Discovery is dropped
-# silently - and because re-arming is driven by the Discovering=0 event, which has
-# already been and gone, nothing retries. Measured on a 47 hour run: 530
-# discovery-off windows over 20s, 384 of them opening right after a re-arm
-# attempt. The watchdog re-arms on a timer so a lost attempt is recoverable.
+# Re-arming is driven by the Discovering=0 event, which has already been and gone
+# when a re-arm is refused, so only a timer can try again.
 describe "BlueHydra::Mgmt discovery re-arm watchdog" do
   let(:sock) { instance_double("Socket") }
   let(:mgmt) { BlueHydra::Mgmt.new(0, socket: sock) }
@@ -1763,40 +1860,40 @@ describe "BlueHydra::Mgmt discovery re-arm watchdog" do
   end
 
   it "leaves a brief off window alone" do
-    discovery_stopped(BlueHydra::Mgmt::REARM_MIN_INTERVAL - 0.5)
+    discovery_stopped(BlueHydra::Mgmt::WATCHDOG_INTERVAL - 0.5)
     watchdog
     expect(mgmt.rearm_watchdog_count).to eq(0)
   end
 
-  # it must not burn rate-limited calls: rearm_skipped_count signals a connect
-  # fighting the scan and would stop meaning that if the watchdog inflated it
-  it "waits out the rate limit instead of spending skips" do
+  it "leaves a recent re-arm time to work, without counting skips" do
     discovery_stopped(30, last_rearm_ago: 0.1)
     10.times { watchdog }
     expect(mgmt.rearm_watchdog_count).to eq(0)
     expect(mgmt.rearm_skipped_count).to eq(0)
   end
 
-  it "fires again once the rate limit has passed" do
-    discovery_stopped(30, last_rearm_ago: BlueHydra::Mgmt::REARM_MIN_INTERVAL + 0.1)
+  it "fires again once the interval has passed" do
+    discovery_stopped(30, last_rearm_ago: BlueHydra::Mgmt::WATCHDOG_INTERVAL + 0.1)
     watchdog
     expect(mgmt.rearm_watchdog_count).to eq(1)
   end
 
-  # the regression this exists for, end to end: a lost re-arm no longer means
-  # discovery stays off until the next cycle
-  it "recovers discovery after a re-arm that was silently refused" do
-    # kernel says discovery stopped; the event-driven re-arm goes out and is lost
+  it "recovers discovery after a re-arm that was refused" do
+    # kernel says discovery stopped; the event-driven re-arm goes out
     mgmt.instance_variable_set(:@discovery_address_type, BlueHydra::Mgmt::ADDR_TYPE_ALL)
     mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DISCOVERING,
               [BlueHydra::Mgmt::ADDR_TYPE_ALL, 0].pack("CC"), 0)
     expect(mgmt.rearm_count).to eq(1)
+    mgmt.send(:handle_packet, BlueHydra::Mgmt.encode_packet(
+      BlueHydra::Mgmt::EV_CMD_COMPLETE, 0,
+      [BlueHydra::Mgmt::CMD_START_DISCOVERY, BlueHydra::Mgmt::STATUS_REJECTED].pack("S<C")
+    ))
 
     # no further Discovering event ever arrives, so without the watchdog nothing
     # would try again
     mgmt.instance_variable_set(:@discovering_since, Time.now - 30)
     mgmt.instance_variable_set(:@last_rearm_at,
-                              Time.now - (BlueHydra::Mgmt::REARM_MIN_INTERVAL + 0.1))
+                              Time.now - (BlueHydra::Mgmt::WATCHDOG_INTERVAL + 0.1))
     watchdog
 
     expect(mgmt.rearm_watchdog_count).to eq(1)
@@ -1811,9 +1908,9 @@ describe "BlueHydra::Mgmt discovery re-arm watchdog" do
 
     it "is until the watchdog is due" do
       discovery_stopped(0.5)
-      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::REARM_MIN_INTERVAL - 0.5)
+      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::WATCHDOG_INTERVAL - 0.5)
       mgmt.instance_variable_set(:@last_rearm_at, Time.now)
-      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::REARM_MIN_INTERVAL)
+      expect(wait).to be_within(0.2).of(BlueHydra::Mgmt::WATCHDOG_INTERVAL)
     end
 
     it "never spins once it is due" do
