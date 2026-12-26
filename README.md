@@ -52,6 +52,9 @@ then run `bundle install` inside the checkout directory.
 Once all dependencies are met simply run `./bin/blue_hydra` to start discovery.
 If you experience gem inconsistency try running `bundle exec ./bin/blue_hydra` instead.
 
+blue_hydra turns on YJIT, Ruby's just-in-time compiler, when Ruby was built with it, which makes it
+somewhat faster (`ruby --yjit -v` tells). On Gentoo and Pentoo that takes `USE=jit` for `dev-lang/ruby`.
+
 There are a few flags that can be passed to this script: 
 
 * `-d` or `--daemonize`: suppress CLI output and run in background
@@ -186,9 +189,10 @@ database. Without FILE it takes the largest capture in `spec/fixtures`.
 
 * It needs no root, controller or btmon, uses the default settings rather than your
   `blue_hydra.yml`, and keeps its database and logs in a temporary directory.
-* To compare two versions, use the same machine, Ruby and capture (its sha256 is printed), with
-  nothing else running, another benchmark included. The load average is printed with the result.
-  Repeat the benchmark to see how much the results vary before trusting a small difference.
+* To compare two versions, use the same machine, Ruby and capture (its sha256 and whether YJIT is on
+  are printed), with nothing else running, another benchmark included. The load average is printed
+  with the result. Repeat the benchmark to see how much the results vary before trusting a small
+  difference.
 * The chunk, write and device counts should be the same on both sides. If they are not, the two
   versions did different work.
 

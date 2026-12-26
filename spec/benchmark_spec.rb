@@ -67,6 +67,8 @@ describe BlueHydra::Benchmark do
       output, status = blue_hydra("--benchmark", File.join(root, "spec/fixtures/btmon.stdout"))
 
       expect(status.exitstatus).to eq(0), output
+      yjit = defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable) ? "on" : "off"
+      expect(output.lines.first).to end_with("ruby #{RUBY_VERSION}, YJIT #{yjit}\n")
       expect(output.scan(/^run \d: +[\d.]+ s +[\d.]+ chunks\/s +database +[\d.]+ s, 27 writes$/).size).to eq(5), output
       expect(output).to match(/^Average of 3 runs, .*: [\d.]+ s total, [\d.]+ chunks\/s$/)
       expect(output).to include("\n40 chunks, 27 writes, 3 devices\nLoad average: ")

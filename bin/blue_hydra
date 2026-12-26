@@ -62,6 +62,9 @@ OptionParser.new do |opts|
   end
 end.parse!
 
+# Only a Ruby built with YJIT has it, and 3.2 cannot turn it on at run time.
+RubyVM::YJIT.enable if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable)
+
 # Before anything that touches a running instance's files or loads the library.
 if options[:benchmark]
   require 'blue_hydra/benchmark'

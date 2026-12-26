@@ -43,8 +43,9 @@ module BlueHydra
     end
 
     def run
-      @out.puts format("Benchmark: %s (%.1f MB, sha256 %s), ruby %s", @capture, File.size(@capture) / 1e6,
-                       Digest::SHA256.file(@capture).hexdigest[0, 12], RUBY_VERSION)
+      yjit = defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? "on" : "off"
+      @out.puts format("Benchmark: %s (%.1f MB, sha256 %s), ruby %s, YJIT %s", @capture, File.size(@capture) / 1e6,
+                       Digest::SHA256.file(@capture).hexdigest[0, 12], RUBY_VERSION, yjit)
       load = load_average
       runs = (1..RUNS).map do |number|
         run_in_child.tap { |result| report_run(number, result) }
