@@ -46,6 +46,23 @@ describe BlueHydra::Chunker do
     expect(chunker.starting_chunk?(nope3)).to eq(false)
   end
 
+  it "finds the address on every kind of address line, one per line" do
+    lines = ["> HCI Event: LE Meta Event (0x3e) plen 42  2015-12-10 11:30:58.970878\r\n",
+             "        Address: 02:00:00:00:00:01 (Resolvable)\r\n",
+             "        Address type: Random (0x01)\r\n",
+             "        Peer address: 02:00:00:00:00:02\r\n",
+             "        LE Address: 02:00:00:00:00:03\r\n",
+             "        BR/EDR Address: 02-00-00-00-00-04\r\n",
+             "        Handle: 256 Address: 02:00:00:00:00:05\r\n",
+             "        Direct address: 02:00:00:00:00:06\r\n",
+             "        Local resolvable private address: 00:00:00:00:00:00\r\n",
+             "        Name (complete): 02:00:00:00:00:07\r\n",
+             "last_seen: 1449765058",
+             "        Address: 02:00:00:00:00:01\r\n"]
+    expect(BlueHydra::Chunker.addresses(lines))
+      .to eq(%w[02:00:00:00:00:01 02:00:00:00:00:02 02:00:00:00:00:03 02-00-00-00-00-04 02:00:00:00:00:05 02:00:00:00:00:01])
+  end
+
   it "treats an MGMT Device Found event as a chunk start" do
     chunker = BlueHydra::Chunker.new(Queue.new, Queue.new)
 

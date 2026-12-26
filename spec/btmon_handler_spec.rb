@@ -1,4 +1,5 @@
 require 'spec_helper'
+require 'tempfile'
 
 describe BlueHydra::BtmonHandler do
   it "a class" do
@@ -17,6 +18,23 @@ describe BlueHydra::BtmonHandler do
     end
 
     expect(queue.empty?).to eq(false)
+  end
+
+  it "strips every btmon colour from a replayed capture and no other escape sequence" do
+    colours = ["\e[0m"] + [0, 1].product((30..37).to_a).map { |bold, colour| "\e[#{bold};#{colour}m" }
+    queue   = Queue.new
+    Tempfile.create("btmon_colours") do |file|
+      file.write("\e[0;35m> HCI Event: Extended Inquiry Result (0x2f) plen 255\e[0m\n",
+                 "        Name: #{colours.join('x')}\n", "        Name: \e[4mkept\e[24m \e[2J\n")
+      file.flush
+      begin
+        BlueHydra::BtmonHandler.new("cat #{file.path}", queue)
+      rescue BtmonExitedError
+        nil
+      end
+    end
+    expect(queue.pop.map(&:chomp)).to eq(["> HCI Event: Extended Inquiry Result (0x2f) plen 255",
+                                          "        Name: #{'x' * 16}", "        Name: \e[4mkept\e[24m \e[2J"])
   end
 
   describe "#enqueue filtering" do

@@ -492,12 +492,7 @@ module BlueHydra
     end
 
     def line_depth(line)
-      whitespace = line.scan(/^([\s]+)/).flatten.first
-      if whitespace
-        whitespace.length
-      else
-        0
-      end
+      line[/\A\s+/]&.length || 0
     end
 
     def parse_single_line(line, bt_mode, timestamp)

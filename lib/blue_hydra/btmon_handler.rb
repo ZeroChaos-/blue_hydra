@@ -14,6 +14,9 @@ module BlueHydra
     # instead of scanning the line with a regex per drop code
     HCI_EVENT_CODE_RE = /\(0x([0-9a-f]+)\)/.freeze
 
+    # the colours btmon prints when it is not given --color=never
+    COLOR_RE = /\e\[(?:0m|[01];3[0-7]m)/.freeze
+
     # HCI event codes dropped unconditionally (no second-line condition):
     #   0f Command Status, 13 Number of Completed Packets
     # bluez monitor/packet.c static const struct event_data event_table
@@ -249,19 +252,7 @@ module BlueHydra
             # strip out color codes, unless we asked btmon not to emit them
             # (--color=never), in which case there is nothing to strip
             if @strip_colors
-              known_colors = [
-                "\e[0;30m", "\e[1;30m",
-                "\e[0;31m", "\e[1;31m",
-                "\e[0;32m", "\e[1;32m",
-                "\e[0;33m", "\e[1;33m",
-                "\e[0;34m", "\e[1;34m",
-                "\e[0;35m", "\e[1;35m",
-                "\e[0;36m", "\e[1;36m",
-                "\e[0;37m", "\e[1;37m",
-                "\e[0m",
-              ]
-
-              known_colors.each { |c| line = line.gsub(c, "") }
+              line = line.gsub(COLOR_RE, "") if line.include?("\e")
             end
 
             # A new message starts on a non-whitespace line. Compute once and

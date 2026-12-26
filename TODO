@@ -955,3 +955,17 @@ Open items
   never brings up the next link from the scanner. spec/vhci/probes_spec.rb
   disconnects such leftovers first (Vhci.drop_peer_links); a real peer drops
   them at its supervision timeout.
+--------------------------------------------------------------------------------
+28. Optional: run part of the pipeline in a second process
+--------------------------------------------------------------------------------
+- The pipeline's threads share one core, because Ruby runs Ruby code on one
+  thread at a time. Moving btmon and the chunker to a forked child that sends
+  chunks over a pipe (Marshal, 20 at a time) took 1.5 million lines of a
+  capture from 17.9 s to 11.4 s, without the database. Sending parsed
+  attributes instead gained nothing: the child then did all the work.
+- Measured before line_depth, Chunker.addresses and the colour stripping were
+  made cheaper, which gained more than this did. Measure again first.
+- A 14.7 hour capture replays in minutes, so only a much slower machine or a
+  much busier site would need it. It would have to carry the chunker counters,
+  log lines, events, the btmon restart after a controller move and
+  drain_pipeline across processes, and fork before the database opens.

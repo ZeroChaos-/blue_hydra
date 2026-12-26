@@ -114,7 +114,7 @@ module BlueHydra
     # non-placeholder, non-Direct addresses in a list of lines, one entry per
     # address line
     def self.addresses(lines)
-      lines.reject { |x| x =~ /Direct address/ }.join("").scan(ADDRESS_RE).flatten.reject { |a| a == NULL_ADDRESS }
+      lines.select { |x| x.include?("ddress: ") && !x.include?("Direct address") }.join("").scan(ADDRESS_RE).flatten.reject { |a| a == NULL_ADDRESS }
     end
 
     # Worker method which takes in  batches of data from the incoming queue,

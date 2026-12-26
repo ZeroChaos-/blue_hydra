@@ -19,6 +19,12 @@ describe BlueHydra::Parser do
     end
   end
 
+  it "counts tabs, takes only leading whitespace and accepts a blank line" do
+    p = BlueHydra::Parser.new
+    expect(["\t\ttwo", "none  \tinside \r\n", "      Status: Success (0x00)\r\n", "", "\r\n"].map { |l| p.line_depth(l) })
+      .to eq([2, 0, 6, 0, 2])
+  end
+
   it "groups arrays of strings by whitespace depth" do
     p = BlueHydra::Parser.new
     x, y, z = "x", " y", "  z"
@@ -43,14 +49,14 @@ describe BlueHydra::Parser do
     queue2  = Queue.new
 
     begin
-      handler = BlueHydra::BtmonHandler.new(command, queue1)
+      BlueHydra::BtmonHandler.new(command, queue1)
     rescue BtmonExitedError
       # will be raised in file mode
     end
 
     chunker = BlueHydra::Chunker.new(queue1, queue2)
 
-    t = Thread.new do
+    Thread.new do
       chunker.chunk_it_up
     end
 
