@@ -2182,7 +2182,7 @@ module BlueHydra
                   result_queue.push(attrs) unless self.stunned
                 end
               else
-                scan_results[address] = attrs
+                scan_results[address] = attrs.dup # result_queue still holds attrs
                 result_queue.push(attrs) unless self.stunned
               end
 

@@ -133,6 +133,24 @@ describe "BlueHydra::Runner event-driven waits" do
       expect(handled.pop(timeout: 2) - pushed).to be < 0.5
     end
 
+    it "stores a device's first reading although the parser has read a newer one since" do
+      results = []
+      runner.chunk_queue    = Queue.new
+      runner.cui_name_queue = Queue.new
+      runner.cui_status     = {}
+      ["LE General Discoverable Mode", "BR/EDR Not Supported"].each do |flag|
+        runner.chunk_queue.push([["> HCI Event: LE Meta Event (0x3e) plen 1  2015-12-10 11:31:08.667931\r\n",
+                                  "      LE Advertising Report (0x02)\r\n",
+                                  "        Address: #{address} (Static)\r\n",
+                                  "        Flags: 0x02\r\n", "          #{flag}\r\n",
+                                  "last_seen: 1449765068"]])
+      end
+      runner.start_parser_thread
+      within(2) { runner.result_queue.size == 2 }
+      results << runner.result_queue.pop until runner.result_queue.empty?
+      expect(results.map { |r| r[:le_flags] }).to eq([["LE General Discoverable Mode"], ["BR/EDR Not Supported"]])
+    end
+
     it "waits until the next job is due, and never less than HOT_LOOP_PAUSE" do
       now = Time.now.to_i
       runner.instance_variable_set(:@processing_timer, now)
