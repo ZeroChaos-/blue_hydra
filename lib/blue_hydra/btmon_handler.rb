@@ -79,6 +79,11 @@ module BlueHydra
     # file; periodic SYNC_FLUSH keeps everything written so far recoverable.
     LOG_FLUSH_INTERVAL = 60
 
+    # Bytes of messages btmon's socket may hold while we are behind. btmon blocks
+    # on its terminal until we read it, so its backlog waits there, and the
+    # default (212,992) held less than a second of a crowd's advertisements.
+    SOCKET_QUEUE = 4 * 1024 * 1024
+
     # initialize an instance of the class to run a command and push filtered
     # output into the parsing and processing pipeline
     #
@@ -227,6 +232,7 @@ module BlueHydra
         # lines of output will be stacked up here until a message is complete
         # and pushed into @parse_queue
         buffer = []
+        sockets = nil
         rawlog = BlueHydra.config["btmon_rawlog"] && !BlueHydra.config["file"]
 
         begin
@@ -291,6 +297,9 @@ module BlueHydra
               # @parse_queue
               if buffer.size > 0
                 enqueue(buffer)
+                # btmon prints its version before it opens its socket, and the
+                # next message came through it
+                sockets ||= adopt_sockets(pid)
               end
 
               # reset the buffer
@@ -306,9 +315,27 @@ module BlueHydra
 
           raise BtmonExitedError
         ensure
+          sockets&.each do |sock|
+            BlueHydra::SocketQueue.unwatch(:btmon, sock)
+            sock.close
+          end
           reap(pid)
         end
       end
+    end
+
+    # Give btmon's socket a longer queue and have its drops counted, best effort.
+    # Returns our descriptors for it.
+    def adopt_sockets(pid)
+      return [] unless @command.start_with?("btmon")
+      BlueHydra::SocketQueue.of_process(pid, BlueHydra::Mgmt::AF_BLUETOOTH).each do |sock|
+        BlueHydra::SocketQueue.enlarge(sock, SOCKET_QUEUE)
+        BlueHydra::SocketQueue.watch(:btmon, sock)
+      end
+    rescue SystemCallError, NotImplementedError, NoMethodError => e # Kernel#syscall is deprecated
+      BlueHydra.logger.info("btmon's socket cannot be reached (#{e.message}), so it keeps the default queue and " \
+                            "what it drops is not counted")
+      []
     end
 
     # Stop the child if it is still running and reap it, so an exiting handler

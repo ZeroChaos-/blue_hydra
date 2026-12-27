@@ -162,6 +162,12 @@ detail.
   `Mgmt::DEVICE_FOUND_FILTER` and `HciCommand::ADVERTISING_FILTER` refuse those
   messages before they are queued. A new event read from either socket must get
   past them, and one the kernel sends per advertisement belongs in them.
+  btmon has to see the advertisements. It empties its socket only as fast as we
+  read its terminal, so what waits for us waits there, and
+  `BtmonHandler#adopt_sockets` gives it a longer queue. The socket is btmon's
+  own: pidfd_getfd gives us a descriptor on it, which a container needs
+  CAP_SYS_PTRACE for. In 20 landings with too little CPU the default queue
+  dropped 1,913 messages, the longer one none.
 - Device Connected, Disconnected and Connect Failed carry an address type, and
   a dual-mode device reports its BR/EDR and LE links under one address (a
   power cycle after a classic info scan sends Connect Failed for the BR/EDR
@@ -394,7 +400,8 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   again.
 - messages dropped: what the kernel dropped because a socket's receive queue was
   full, per socket. `mgmt` and `hci` should read 0; each one may have been a
-  command's reply or a link coming up. `unknown` means it cannot be read.
+  command's reply or a link coming up. `btmon` above 0 means that we fell far
+  behind; `unknown`, that its socket cannot be reached.
 - direct LE: `unreachable` (asked, no answer), `passed-over` (timed out while
   other links kept coming up), `error` (never got to ask),
   `abandoned` (our budget ran out) and `conn-limit` (controller out of LE slots,

@@ -491,6 +491,53 @@ describe BlueHydra::BtmonHandler do
     end
   end
 
+  describe "btmon's own socket" do
+    let(:sock) { instance_double(Socket, close: nil) }
+
+    # The shipped read loop over a program called btmon that prints +output+.
+    def run_btmon(output)
+      Dir.mktmpdir("btmon_spec") do |dir|
+        File.write("#{dir}/btmon", "#!/bin/sh\nprintf '#{output}'\n", perm: 0o755)
+        path = ENV["PATH"]
+        ENV["PATH"] = "#{dir}:#{path}"
+        begin
+          BlueHydra::BtmonHandler.new("btmon -T", Queue.new)
+        rescue BtmonExitedError
+          nil
+        ensure
+          ENV["PATH"] = path
+        end
+      end
+    end
+
+    before { allow(BlueHydra::SocketQueue).to receive_messages(enlarge: nil, watch: nil, unwatch: nil) }
+
+    it "gets a longer queue and has its drops counted until btmon ends" do
+      allow(BlueHydra::SocketQueue).to receive(:of_process).and_return([sock])
+      run_btmon("Bluetooth monitor ver 5.88\\n= Note: a\\n= Note: b\\n= Note: c\\n")
+      expect(BlueHydra::SocketQueue).to have_received(:of_process).with(Integer, 31).once
+      expect(BlueHydra::SocketQueue).to have_received(:enlarge).with(sock, BlueHydra::BtmonHandler::SOCKET_QUEUE).once
+      expect(BlueHydra::SocketQueue).to have_received(:watch).with(:btmon, sock).once
+      expect(BlueHydra::SocketQueue).to have_received(:unwatch).with(:btmon, sock).once
+      expect(sock).to have_received(:close).once
+    end
+
+    it "is not looked for while only the version has been printed, or in a replay" do
+      allow(BlueHydra::SocketQueue).to receive(:of_process)
+      run_btmon("Bluetooth monitor ver 5.88\\n")
+      expect { BlueHydra::BtmonHandler.new("printf '= Note: a\\n= Note: b\\n'", Queue.new) }.to raise_error(BtmonExitedError)
+      expect(BlueHydra::SocketQueue).not_to have_received(:of_process)
+    end
+
+    it "is left as it is, and that is logged, where it cannot be reached" do
+      allow(BlueHydra::SocketQueue).to receive(:of_process).and_raise(Errno::EPERM)
+      allow(BlueHydra.logger).to receive(:info)
+      run_btmon("Bluetooth monitor ver 5.88\\n= Note: a\\n= Note: b\\n")
+      expect(BlueHydra.logger).to have_received(:info).with(/btmon's socket cannot be reached \(Operation not permitted\)/).once
+      expect(BlueHydra::SocketQueue).not_to have_received(:watch)
+    end
+  end
+
   describe "truncated/wrapped btmon output detection" do
     before { BlueHydra::CliUserInterfaceTracker.truncation_detected_count = 0 }
 

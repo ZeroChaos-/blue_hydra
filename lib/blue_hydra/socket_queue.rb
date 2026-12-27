@@ -22,6 +22,10 @@ module BlueHydra
     # struct sock_fprog: a u16 and an aligned pointer
     SOCK_FPROG = "Sx#{[nil].pack("P").bytesize - 2}P".freeze
 
+    # The same on every architecture Linux gives its shared system call table
+    SYS_PIDFD_OPEN  = 434
+    SYS_PIDFD_GETFD = 438
+
     @watched = {}
     @closed  = Hash.new(0)
     @mutex   = Mutex.new
@@ -32,6 +36,29 @@ module BlueHydra
       def filter(sock, program)
         code = program.map { |instruction| instruction.pack("SCCL") }.join
         sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_ATTACH_FILTER, [program.size, code].pack(SOCK_FPROG))
+      end
+
+      # Room for +bytes+ in the queue, twice that by the kernel's own accounting.
+      # Past net.core.rmem_max only with CAP_NET_ADMIN.
+      def enlarge(sock, bytes)
+        sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUFFORCE, bytes)
+      rescue Errno::EPERM
+        sock.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, bytes)
+      end
+
+      # The sockets of family +family+ a child process of ours has open, as
+      # descriptors of our own on the same sockets, for the caller to close.
+      # Raises a SystemCallError where that is not allowed, such as a container
+      # without CAP_SYS_PTRACE.
+      def of_process(pid, family)
+        pidfd = IO.for_fd(syscall(SYS_PIDFD_OPEN, pid, 0))
+        links = Dir.glob("/proc/#{pid}/fd/*").select { |fd| File.readlink(fd).start_with?("socket:") }
+        socks = links.map { |fd| Socket.for_fd(syscall(SYS_PIDFD_GETFD, pidfd.fileno, File.basename(fd).to_i, 0)) }
+        ours, others = socks.partition { |sock| sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_DOMAIN).int == family }
+        others.each(&:close)
+        ours
+      ensure
+        pidfd&.close
       end
 
       # Count what +sock+ drops under +name+, together with what earlier

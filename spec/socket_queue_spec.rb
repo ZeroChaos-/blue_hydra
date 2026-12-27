@@ -39,6 +39,34 @@ describe BlueHydra::SocketQueue do
     expect(received(BlueHydra::HciCommand::ADVERTISING_FILTER, adverts + others)).to eq(others)
   end
 
+  it "reaches the sockets of one family in a child process, and gives them a longer queue" do
+    ours, theirs = UNIXSocket.pair(:DGRAM)
+    ready, go = IO.pipe
+    pid = fork do
+      ours.close
+      go.write("x")
+      UDPSocket.new.tap { sleep }
+    end
+    ready.read(1)
+    theirs.close
+    begin
+      socks = queue.of_process(pid, Socket::AF_UNIX)
+    rescue Errno::EPERM, Errno::ENOSYS => e
+      skip "not allowed here: #{e.message}"
+    end
+    size = -> { socks[0].getsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF).int }
+    expect(socks.size).to eq(1)
+    expect { queue.enlarge(socks[0], 100_000) }.to change(&size).to(200_000)
+    ours.send("for the child", 0)
+    expect(socks[0].recv(100)).to eq("for the child")
+  ensure
+    if pid
+      Process.kill("KILL", pid)
+      Process.wait(pid)
+    end
+    [ours, theirs, ready, go, *socks].compact.reject(&:closed?).each(&:close)
+  end
+
   it "counts what a watched socket drops when its queue is full, also after it is closed" do
     name = :spec
     expect(queue.drops(name)).to be_nil

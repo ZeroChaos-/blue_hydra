@@ -31,6 +31,10 @@ describe "an aircraft landing", :vhci do
     expect(result[:dropped]).to include(mgmt: 0, hci: 0)
   end
 
+  it "loses nothing of what btmon has to tell either" do
+    expect(result[:dropped]).to include(btmon: 0)
+  end
+
   it "keeps discovery on for a good part of the time however many devices there are to connect to" do
     expect(result[:landed][:scanning]).to be >= 25
   end
