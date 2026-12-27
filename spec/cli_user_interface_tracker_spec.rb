@@ -259,5 +259,56 @@ describe BlueHydra::CliUserInterfaceTracker do
         expect(rows).not_to have_key(id_for("02:00:00:00:00:09", attrs))
       end
     end
+
+    context "with the ids of earlier messages' rows" do
+      let(:row_ids) { {} }
+
+      def feed(address, attrs = {}, ids = row_ids, table = rows)
+        attrs = attrs.merge(address: address, last_seen: 1).transform_values { |value| [value] }
+        run   = instance_double(BlueHydra::Runner, cui_status: table)
+        described_class.new(run, [[]], attrs, address, ids).tap(&:update_cui_status).uuid
+      end
+
+      it "is found without reading the other rows" do
+        id = feed("02:00:00:00:00:05")
+        expect(rows).not_to receive(:each_pair)
+        expect(feed("02:00:00:00:00:05")).to eq(id)
+      end
+
+      it "is not one that has gone or has another address now" do
+        gone = feed("02:00:00:00:00:05")
+        rows.delete(gone)
+        expect(feed("02:00:00:00:00:05")).not_to eq(gone)
+
+        expect(feed("02:00:00:00:00:03", beacon)).to eq("beacon")
+        expect(feed("02:00:00:00:00:06", beacon)).to eq("beacon")
+        expect(feed("02:00:00:00:00:03")).not_to eq("beacon")
+      end
+
+      # Property 1: for any sequence of messages and expiring rows, each message
+      # goes to the same row as it does when every message reads the whole table.
+      it "is the one that reading every row finds (property)" do
+        property_of {
+          Array.new(range(1, 40)) do
+            [range(1, 6), choose(:plain, :plain, :beacon, :company, :expire), range(1, 2)]
+          end
+        }.check(200) do |steps|
+          tables = [{}, {}]
+          ids    = {}
+          order  = steps.map do |number, kind, value|
+            if kind == :expire
+              tables.each { |table| table.delete(table.keys[number - 1]) }
+              next
+            end
+            attrs = { plain: {}, beacon: beacon.merge(le_minor_num: value.to_s),
+                      company: company.merge(le_company_data: value.to_s) }[kind]
+            found = [feed("02:00:00:00:00:0#{number}", attrs, ids, tables[0]),
+                     feed("02:00:00:00:00:0#{number}", attrs, {}, tables[1])]
+            found.each_with_index.map { |id, i| tables[i].keys.index(id) }
+          end
+          expect(order.compact).to all(satisfy { |with, without| with == without }), "failing input: #{steps.inspect}"
+        end
+      end
+    end
   end
 end

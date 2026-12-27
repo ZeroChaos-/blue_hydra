@@ -86,6 +86,8 @@ module BlueHydra
       # addresses waiting for their one retry, with the time it is due.
       @connect_reasons = {}
       @classic_retries = {}
+      # Owned by the parser thread: address => id of its row in cui_status.
+      @cui_row_ids = {}
     end
 
     # A callable taking nothing, run on a thread of its own when one of the
@@ -2183,7 +2185,7 @@ module BlueHydra
             if address
 
               if !BlueHydra.daemon_mode || BlueHydra.file_api
-                tracker = CliUserInterfaceTracker.new(self, chunk, attrs, address)
+                tracker = CliUserInterfaceTracker.new(self, chunk, attrs, address, @cui_row_ids)
                 tracker.update_cui_status
               end
 
@@ -2770,6 +2772,7 @@ module BlueHydra
         seen = row[:last_seen] || row[:created]
         seen.is_a?(Numeric) && seen < cutoff
       end
+      @cui_row_ids.keep_if { |address, id| cui_status[id]&.[](:address) == address }
     end
 
     # The Reset_Deferral (Requirements 3.9 to 3.12): block the discovery thread

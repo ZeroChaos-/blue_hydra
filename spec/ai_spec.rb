@@ -1821,6 +1821,19 @@ describe "BlueHydra::Runner helpers" do
       end
     end
 
+    it "forgets the row ids of addresses that have no row any more" do
+      with_file_config(false) do
+        runner = runner_with_rows("fresh"   => row("AA:BB:CC:DD:EE:50", last_seen: now),
+                                  "expired" => row("AA:BB:CC:DD:EE:52", last_seen: now - timeout - 5))
+        ids = runner.instance_variable_get(:@cui_row_ids)
+        ids.update("AA:BB:CC:DD:EE:50" => "fresh", "AA:BB:CC:DD:EE:51" => "fresh", "AA:BB:CC:DD:EE:52" => "expired")
+
+        runner.send(:prune_cui_status)
+
+        expect(ids).to eq("AA:BB:CC:DD:EE:50" => "fresh")
+      end
+    end
+
     it "falls back to :created for a row without :last_seen yet" do
       with_file_config(false) do
         runner = runner_with_rows(

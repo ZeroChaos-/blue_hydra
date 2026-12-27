@@ -252,13 +252,18 @@ module BlueHydra
     #     record attributes to update with
     #   addr ::
     #     device addr
-    def initialize(run, chnk, attrs, addr)
+    #   row_ids ::
+    #     address => id of the row it was last found in, kept by the caller
+    #     between messages
+    def initialize(run, chnk, attrs, addr, row_ids = {})
       @runner = run
       @chunk = chnk #todo, rm, deprecated
       @attrs = attrs
       @address = addr
 
-      @uuid = row_id { |row| row[:address] == @address }
+      known = row_ids[@address]
+      @uuid = known if cui_status[known]&.[](:address) == @address
+      @uuid ||= row_id { |row| row[:address] == @address }
 
       # if we don't have uuid attempt a second match using le meta info
       unless @uuid
@@ -285,10 +290,11 @@ module BlueHydra
       unless @uuid
         @uuid = SecureRandom.uuid
       end
+      row_ids[@address] = @uuid
     end
 
-    # Id of the first row the block accepts. Runs for every parsed message, over
-    # as many rows as there are devices around.
+    # Id of the first row the block accepts. Reads as many rows as there are
+    # devices around, so no message from a known address may need it.
     def row_id
       cui_status.each_pair { |id, row| return id if yield row }
       nil
