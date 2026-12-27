@@ -112,6 +112,9 @@ describe "BlueHydra::CliUserInterface#render_cui in a narrow terminal" do
     BlueHydra.config["log_level"] = "debug"
     lines = plain(render(40, 60))
     expect(lines.map(&:length).max).to be <= 60
-    expect(lines.join).to include("handle-mapped: 0, handle-unmapped: 0", "name-unknown: 0")
+    tracker = BlueHydra::CliUserInterfaceTracker
+    expect(lines.join).to include("handle-mapped: #{tracker.handle_mapped_count}",
+                                  "handle-unmapped: #{tracker.handle_unmapped_count}",
+                                  "name-unknown: #{BlueHydra::UuidNames.name_unknown_count}")
   end
 end
