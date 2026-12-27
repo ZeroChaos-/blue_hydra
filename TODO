@@ -933,11 +933,14 @@ Open items
     dual-mode peer's walk times out).
   - Per-peer LMP version, manufacturer or subversion: one -C per btvirt
     process, manufacturer fixed at 1521, subversion 0.
-  - RSSI and range changes (always -60 dBm), packet loss and RF timeouts
-    (btdev never drops), the controller's connection limit (EMLINK).
-  - Many peers per run, and a pairing initiator (btmgmt pair toward the
-    scanner is untested).
+  - Range changes while a device is on the air.
+  - A pairing initiator (btmgmt pair toward the scanner is untested).
   - ubertooth.
+- ci/vhci/crowd.rb covers what btvirt's own peers lack in numbers: hundreds of
+  devices, each with an RSSI, lost advertisements, collisions, connects that
+  fail or drop, a limit of ten links and a GATT database. It answers the scanner
+  at HCI level and is a model, so it says nothing about how a real controller
+  shares its time between scanning, connecting and inquiry.
 - A USB radio re-enumerating (item 20) is not a btvirt restart either.
   spec/support/vhci_proxy.rb gets closer: a new vhci controller forwarding to
   a spare btvirt controller over an HCI user channel, reporting the address it

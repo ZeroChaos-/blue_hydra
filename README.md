@@ -385,6 +385,28 @@ has `hci_vhci`, in a container started with `--network host --cap-add NET_ADMIN
 ones (the emulator's address prefix and manufacturer) are ever configured. Do
 not run it that way on a machine with a real adapter you care about.
 
+### Landing
+
+`ci/vhci/landing.rb` runs `bin/blue_hydra` through an aircraft landing: 180 item
+finders and iBeacons are on the air, then 180 phones and 180 laptops come on
+within four seconds. `ci/vhci/crowd.rb` answers for all 540 on one emulated
+controller: advertisements with distance, fading and collisions, connects that
+may fail or drop, GATT databases, inquiry and paging. It reports how much was on
+the air, stored and read, how long that took, how discovery and the discovery
+thread spent the time, and what blue_hydra used. `spec/vhci/landing_spec.rb` runs
+it with limits as part of the vhci suite.
+
+```sh
+ci/vhci/run-vm.sh -o out/landing <vhci image> out/kernel/bzImage /app/ci/vhci/landing.sh [--seed N] [--landed SECONDS]
+```
+
+`--phones`, `--beacons` and `--laptops` set the crowd, `--record` keeps btmon's
+output, `--log-level debug` logs every connect, and `--tree DIR` runs another
+checkout's blue_hydra. With `-t`, the checkout's own ignored `Gemfile.lock` hides
+the image's: if gems are reported missing, use a copy of the tree without it.
+`--profile DIRS` (stackprof's `lib` and extension directories, joined with `:`)
+profiles from the landing on, into `landing.stackprof`.
+
 ## Troubleshooting
 
 ### `uses a static random identity address that blue_hydra cannot determine`

@@ -431,6 +431,13 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
   of them: a new vhci controller forwarding to a spare btvirt controller over
   an HCI user channel, reporting any address (all-zero included) and coming
   back under another index on `reopen` (`spec/vhci/proxy_spec.rb`).
+- `ci/vhci/landing.rb` (README, "Landing") is where to measure scheduling and
+  load: `bin/blue_hydra` among 540 devices from `ci/vhci/crowd.rb`, whose radio
+  model has distance, collisions, lost connects and a connection limit.
+  `spec/vhci/landing_spec.rb` holds it to limits. Compare a change over several
+  `--seed`s, and with `--landed 180` for version reads: one run varies a lot.
+  Read `discovery thread` first, since the radio's time is what runs out there,
+  not the CPU's. `spec/crowd_spec.rb` checks the crowd without a controller.
 - `spec/support/fake_att_peer.rb` is the GATT harness: a scripted ATT peer and
   `GattDatabase.generate` for property tests. Walker behaviour is specified
   against it, not against a reimplementation of the walker.

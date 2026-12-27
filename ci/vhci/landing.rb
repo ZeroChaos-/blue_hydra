@@ -1,0 +1,219 @@
+# An aircraft lands: 180 item finders and iBeacons are on the air, then 180
+# phones and 180 laptops come on within a few seconds. Runs bin/blue_hydra in
+# the middle of it and compares what it stored with what was on the air.
+# See ci/vhci/crowd.rb for the devices and the radio.
+#
+# Runs in the VM (ci/vhci/run-vm.sh), as root, with nothing else using btvirt:
+#   ruby ci/vhci/landing.rb [--phones N] [--beacons N] [--laptops N] [--cruise S] [--landed S] [--seed N]
+#                           [--daemon] [--record] [--log-level LEVEL] [--profile DIRS] [--tree DIR]
+# Results go to $BLUE_HYDRA_VHCI_OUT, or a temporary directory.
+require "fileutils"
+require "io/console"
+require "json"
+require "optparse"
+require "pty"
+require "sqlite3"
+require "tmpdir"
+require "yaml"
+require_relative "crowd"
+require_relative "peers"
+
+class Landing
+  ROOT    = File.expand_path("../..", __dir__)
+  ADDRESS = "00:AA:01:0F:00:01"
+  SPREAD  = 4 # seconds in which the passengers' devices come on
+  BOOT    = 8 # seconds blue_hydra gets before the measured cruise
+
+  DEFAULTS = { phones: 180, beacons: 180, laptops: 180, cruise: 15, landed: 60, seed: 1, daemon: false, record: false,
+               tree: ROOT, log_level: "info", profile: nil }.freeze
+
+  attr_reader :result
+
+  def initialize(out: nil, **options)
+    @options = DEFAULTS.merge(options)
+    @out     = out || Dir.mktmpdir("landing-")
+    @bluez   = ENV.fetch("BLUEZ", "/opt/bluez")
+  end
+
+  def run
+    crowd = Crowd.landing(seed: @options[:seed], phones: @options[:phones], beacons: @options[:beacons],
+                          laptops: @options[:laptops])
+    with_proxy do |proxy|
+      proxy.add(crowd[:cruise], within: 2)
+      with_blue_hydra(proxy.index) do |pid|
+        sleep BOOT
+        @cruise_at = Time.now.to_f
+        sleep @options[:cruise]
+        @landed_at = Time.now.to_f
+        Process.kill("USR2", pid) if @options[:profile]
+        proxy.add(crowd[:landed], within: SPREAD)
+        sleep @options[:landed]
+        @stopped_at = Time.now.to_f
+      end
+      @result = measure(crowd.values.flatten, proxy)
+    end
+    File.write(File.join(@out, "landing.json"), JSON.pretty_generate(@result))
+    @result
+  end
+
+  def log_errors
+    path = File.join(@out, "blue_hydra.log")
+    return [] unless File.exist?(path)
+    File.foreach(path).grep(/^[EF], /).map { |line| line.scrub[/ -- : (.*)/, 1].to_s[0, 160] }.uniq
+  end
+
+  def report
+    r = @result
+    lines = ["Landing: #{r[:devices]} devices, #{r[:heard]} heard, #{r[:stored]} of those stored, exit #{r[:exit]}"]
+    %i[cruise landed].each do |phase|
+      p = r[phase]
+      lines << format("  %-7s scanning %.0f%%, %.0f reports/s (peak %d), parsed %.0f chunks/s, blue_hydra CPU %.0f%% of a core (peak %.0f%%)",
+                      phase, p[:scanning], p[:reports], p[:peak_reports], p[:chunks], p[:cpu], p[:peak_cpu])
+      lines << "          threads: " + p[:threads].map { |name, share| format("%s %.1f%%", name, share) }.join(", ")
+      lines << "          discovery thread: " + p[:phases].map { |name, share| "#{name} #{share}%" }.join(", ")
+      lines << "          deepest queues: " + p[:queues].map { |name, depth| "#{name} #{depth}" }.join(", ")
+    end
+    lines << "  logged #{r[:errors].size} different errors, first: #{r[:errors].first}" unless r[:errors].empty?
+    lines << format("  results shed: %d, memory %d MB", r[:shed], r[:rss_mb])
+    { delay: "first heard", found: "coming on" }.each do |key, from|
+      lines << "  seconds from #{from} to stored: " + r[key].map { |name, s| "#{name} #{s}" }.join(", ")
+    end
+    lines << "  connectable devices with a version read: #{r[:versions]} of #{r[:connectable]}, with a GATT walk: #{r[:walked]}"
+    lines << "  LE connects: #{r[:connects]} started, #{r[:links]} came up; discoverable classic stored: #{r[:classic_stored]} of #{r[:classic]}, inquiries: #{r[:inquiries]}"
+    lines << "  " + r[:counters].map { |name, n| "#{name} #{n}" }.join(", ") if r[:counters]
+    lines.join("\n")
+  end
+
+  private
+
+  def with_proxy
+    btmgmt = File.join(@bluez, "tools/btmgmt")
+    before = VhciPeers.emulated(btmgmt).map { |c| c[:index] }
+    btvirt = spawn(File.join(@bluez, "emulator/btvirt"), "-C", "5.2", "-l1", out: File::NULL, err: File::NULL, pgroup: true)
+    backend = nil
+    50.times do
+      break if (backend = (VhciPeers.emulated(btmgmt).map { |c| c[:index] } - before).first)
+      sleep 0.2
+    end
+    raise "btvirt brought up no controller" unless backend
+    proxy = Crowd::CrowdProxy.new(backend, address: ADDRESS, seed: @options[:seed]).start
+    yield proxy
+  ensure
+    proxy&.stop
+    if btvirt
+      Process.kill("TERM", -btvirt)
+      Process.wait(btvirt)
+    end
+  end
+
+  def with_blue_hydra(index)
+    @dir = Dir.mktmpdir("landing-run-")
+    %w[bin lib].each { |d| FileUtils.cp_r(File.join(@options[:tree], d), @dir) }
+    File.write(File.join(@dir, "blue_hydra.yml"),
+               { "bt_device" => "hci#{index}", "log_level" => @options[:log_level], "btmon_rawlog" => @options[:record] }.to_yaml)
+    @probe = File.join(@out, "probe.jsonl")
+    File.write(@probe, "")
+    env = { "BLUE_HYDRA" => nil, "BUNDLE_GEMFILE" => File.join(ROOT, "Gemfile"), "LANDING_PROBE" => @probe,
+            "LANDING_STACKPROF" => @options[:profile], "LANDING_PROFILE" => File.join(@out, "landing.stackprof") }
+    command = ["bundle", "exec", "ruby", "-r", File.join(__dir__, "landing_probe.rb"), "bin/blue_hydra"]
+    command << "--daemonize" if @options[:daemon]
+    master, slave = PTY.open
+    slave.winsize = [60, 200]
+    pid = spawn(env, *command, chdir: @dir, in: slave, out: slave, err: slave, pgroup: true)
+    drain = spawn("cat", in: master, out: File.join(@out, "cui.raw"), err: File::NULL)
+    slave.close
+    sleep 3
+    master.write("\n")
+    yield pid
+    @exit = stop(pid)
+  ensure
+    Process.kill("TERM", drain) if drain
+    Process.wait(drain) if drain
+    master&.close
+    if @dir
+      %w[blue_hydra.log blue_hydra.db].each { |f| FileUtils.cp(File.join(@dir, f), @out) if File.exist?(File.join(@dir, f)) }
+      Dir[File.join(@dir, "btmon_raw_*.log.gz")].each { |f| FileUtils.cp(f, File.join(@out, "landing_btmon.log.gz")) }
+    end
+  end
+
+  def stop(pid)
+    Process.kill("INT", pid)
+    120.times do
+      _, status = Process.wait2(pid, Process::WNOHANG)
+      return status.exitstatus || "signal #{status.termsig}" if status
+      sleep 0.5
+    end
+    Process.kill("KILL", pid)
+    Process.wait(pid)
+    "killed, still running 60 s after SIGINT"
+  rescue Errno::ESRCH, Errno::ECHILD
+    "gone before it was stopped"
+  end
+
+  def measure(devices, proxy)
+    reports = proxy.reports
+    samples = File.readlines(@probe).filter_map { |line| JSON.parse(line, symbolize_names: true) rescue nil }
+    rows    = read_devices
+    by_address  = rows.to_h { |row| [row["address"], row] }
+    heard       = devices.select(&:first_heard)
+    stored      = heard.select { |device| by_address.key?(device.address) }
+    connectable = heard.select(&:connectable)
+    created     = ->(device) { Time.new("#{by_address[device.address]['created_at']}Z").to_f }
+    delays      = stored.map { |device| created.(device) - device.first_heard }
+    found       = stored.map { |device| created.(device) - device.on_at }
+    classic     = devices.filter_map { |device| device.classic && device.classic[:address] }
+    spread      = lambda do |times|
+      { median: 0.5, p95: 0.95, max: 1.0 }.transform_values { |share| times.sort[((times.size - 1) * share).round]&.round(2) }
+    end
+    { options: @options, exit: @exit, devices: devices.size, heard: heard.size, stored: stored.size, rows: rows.size,
+      cruise: phase(samples, reports, @cruise_at, @landed_at), landed: phase(samples, reports, @landed_at, @stopped_at),
+      errors: log_errors,
+      shed: samples.map { |s| s[:shed] }.max.to_i, rss_mb: samples.map { |s| s[:rss_kb] }.max.to_i / 1024,
+      delay: spread.(delays), found: spread.(found), counters: samples.last&.fetch(:counters), inquiries: proxy.inquiries,
+      connectable: connectable.size, versions: connectable.count { |d| by_address.dig(d.address, "lmp_version") },
+      walked: connectable.count { |d| by_address.dig(d.address, "gatt_device_name") },
+      connects: devices.sum(&:connects), links: devices.sum(&:links),
+      classic: classic.size, classic_stored: classic.count { |address| by_address.key?(address) },
+      missed: (heard - stored).map(&:to_h) }
+  end
+
+  def phase(samples, reports, from, to)
+    inside = samples.select { |s| s[:at].between?(from, to) }
+    return { phases: {}, scanning: 0, reports: 0, peak_reports: 0, chunks: 0, cpu: 0, peak_cpu: 0, threads: {}, queues: {} } if inside.size < 2
+    first, last = inside.first, inside.last
+    span    = last[:at] - first[:at]
+    scanned = [first, last].map { |s| s[:scanned] }
+    seconds = (from.ceil...to.floor).map { |second| reports.fetch(second, 0) }
+    threads = last[:threads].to_h { |name, cpu| [name, (100 * (cpu - first[:threads].fetch(name, 0)) / span).round(1)] }
+    phases = inside.map { |s| s[:phase] }.tally.sort_by { |_, n| -n }.to_h { |name, n| [name, 100 * n / inside.size] }
+    { phases: phases, scanning: scanned.all? ? 100 * (scanned[1] - scanned[0]) / span : 0,
+      reports: seconds.sum / seconds.size.to_f, peak_reports: seconds.max,
+      chunks: (last[:chunks] - first[:chunks]) / span, cpu: 100 * (last[:cpu] - first[:cpu]) / span,
+      peak_cpu: inside.each_cons(4).map { |s| 100 * (s.last[:cpu] - s.first[:cpu]) / (s.last[:at] - s.first[:at]) }.max.to_f,
+      threads: threads.reject { |_, share| share.zero? }.sort_by { |_, share| -share }.to_h,
+      queues: first[:queues].keys.to_h { |q| [q, inside.map { |s| s[:queues][q] }.max] } }
+  end
+
+  def read_devices
+    db = SQLite3::Database.new(File.join(@dir, "blue_hydra.db"), readonly: true, results_as_hash: true)
+    db.execute("SELECT * FROM blue_hydra_devices")
+  ensure
+    db&.close
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  options = {}
+  OptionParser.new do |opts|
+    %i[phones beacons laptops cruise landed seed].each { |name| opts.on("--#{name} N", Integer) { |n| options[name] = n } }
+    opts.on("--daemon", "run blue_hydra without its CUI") { options[:daemon] = true }
+    opts.on("--record", "keep btmon's output as landing_btmon.log.gz") { options[:record] = true }
+    opts.on("--profile DIRS", "load path of stackprof, joined with :") { |dirs| options[:profile] = dirs }
+    opts.on("--log-level LEVEL") { |level| options[:log_level] = level }
+    opts.on("--tree DIR", "run the blue_hydra in DIR") { |dir| options[:tree] = File.expand_path(dir) }
+  end.parse!
+  landing = Landing.new(out: ENV["BLUE_HYDRA_VHCI_OUT"], **options)
+  landing.run
+  puts landing.report
+  exit(landing.result[:exit] == 0 ? 0 : 1)
+end
