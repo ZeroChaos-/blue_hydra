@@ -84,6 +84,14 @@ module BlueHydra
     # default (212,992) held less than a second of a crowd's advertisements.
     SOCKET_QUEUE = 4 * 1024 * 1024
 
+    # A terminal hands over at most a page at a time
+    READ_SIZE = 4096
+
+    # Seconds without a line after which the message being read is taken as
+    # complete. btmon prints nothing to end one, so only the next message, which
+    # may be long in coming, would say so.
+    QUIET = 0.1
+
     # initialize an instance of the class to run a command and push filtered
     # output into the parsing and processing pipeline
     #
@@ -236,8 +244,16 @@ module BlueHydra
         rawlog = BlueHydra.config["btmon_rawlog"] && !BlueHydra.config["file"]
 
         begin
+          released = nil
+
           # handle the streaming output line by line
-          stdout.each do |line|
+          each_line(stdout, pid) do |line|
+            if line.nil?
+              released = buffer.dup
+              enqueue(buffer) unless buffer.empty?
+              buffer = []
+              next
+            end
 
             # log used btmon output for review if we are in debug mode
             if rawlog
@@ -304,14 +320,19 @@ module BlueHydra
 
               # reset the buffer
               buffer = []
+            elsif buffer.empty? && released
+              # btmon was held up in the middle of the message: send it again,
+              # whole
+              buffer = released
             end
+            released = nil
 
             buffer << line
           end
         rescue Errno::EIO
           # File has completed or command has crashed, either way flush last
           # chunks to buffer
-          enqueue(buffer)
+          enqueue(buffer) unless buffer.empty?
 
           raise BtmonExitedError
         ensure
@@ -322,6 +343,36 @@ module BlueHydra
           reap(pid)
         end
       end
+    end
+
+    # Yields each line of +io+, and nil once when QUIET has passed without more
+    # and process +pid+, which writes them, is waiting for something. On a busy
+    # machine it may be stopped in the middle of a message for that long.
+    def each_line(io, pid = nil)
+      encoding = io.external_encoding || Encoding.default_external
+      partial  = "".b
+      told     = true
+      loop do
+        data = io.read_nonblock(READ_SIZE, exception: false)
+        if data == :wait_readable
+          next if IO.select([io], nil, nil, told || !partial.empty? ? nil : QUIET)
+          next if running?(pid) || IO.select([io], nil, nil, 0)
+          told = true
+          yield nil
+          next
+        end
+        break if data.nil?
+        told = false
+        lines   = (partial << data).lines
+        partial = lines.last.end_with?("\n") ? "".b : lines.pop
+        lines.each { |line| yield line.force_encoding(encoding) }
+      end
+    end
+
+    def running?(pid)
+      pid && File.read("/proc/#{pid}/stat")[/.*\) (\S)/, 1] != "S"
+    rescue SystemCallError
+      false
     end
 
     # Give btmon's socket a longer queue and have its drops counted, best effort.

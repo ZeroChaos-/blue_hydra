@@ -104,6 +104,10 @@ module BlueHydra
     # The time in a header line, without its fraction
     SECOND_RE = /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?=.\d*\s*$)/.freeze
 
+    # Seconds without a message after which the open chunk goes to the parser.
+    # Only the next device's chunk would otherwise show that it is complete.
+    QUIET = 0.1
+
     # initialize with incoming (from btmon) and outgoing (to parser) queues
     def initialize(incoming_q, outgoing_q)
       @incoming_q = incoming_q
@@ -127,24 +131,31 @@ module BlueHydra
     # Worker method which takes in  batches of data from the incoming queue,
     # treating the messages as chunks of a set of data this method will
     # group the chunked messages into a bigger set and then flush to the
-    # parser when a new device starts to appear
+    # parser when a new device starts to appear, or nothing has for QUIET
     def chunk_it_up
 
       # start with an empty working set before any messages have been received
       working_set = []
-      ts = last_second = nil
+      ts = last_second = released = nil
 
       # pop a chunk (array of lines of filtered btmon output) off the
       # incoming queue
-      while current_msg = @incoming_q.pop
+      loop do
+        current_msg = @incoming_q.pop(timeout: working_set.empty? ? nil : QUIET)
+        break if current_msg.nil? && @incoming_q.closed?
 
         # test if the message indicates the start of a new message
-        starting = starting_chunk?(current_msg)
-        attribute_handle(current_msg, starting)
+        starting = current_msg && starting_chunk?(current_msg)
+        attribute_handle(current_msg, starting) if current_msg
+
+        # A message that belongs to the chunk already released sends it again,
+        # with the message. The parser empties the arrays it is given.
+        working_set = released if current_msg && !starting && working_set.empty? && released
+        released    = current_msg ? nil : working_set.map(&:dup)
 
         # also bypass if our working set is empty as this indicates we are
         # receiving our first device of the run
-        if starting && !working_set.empty?
+        if (starting || current_msg.nil?) && !working_set.empty?
 
           # if we just got a new message shovel the working set into the
           # outgoing queue and reset it
@@ -205,6 +216,7 @@ module BlueHydra
           #always clear the working set
           working_set = []
         end
+        next unless current_msg
 
         # inject a timestamp onto the message parsed out of the first line of
         # btmon output

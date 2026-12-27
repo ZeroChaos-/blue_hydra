@@ -55,6 +55,10 @@ next cycle.
     when another try would be accepted.
   - `LeConnect#wait_for_connect`: a suspended channel never reports
     `EPOLLOUT`, so link-up is read between select slices.
+  - `BtmonHandler::QUIET` and `Chunker::QUIET`: btmon prints nothing to end a
+    message, so only the next one shows that the last is complete, and with few
+    devices around that took up to 4 s. A message or chunk is sent on after
+    0.1 s of silence. Should more of it follow, it is sent again, whole.
 - **A backstop timer never replaces the event path.** The event handles the
   normal case, and specs drive the event rather than wait for the timer.
 

@@ -134,6 +134,51 @@ describe BlueHydra::Chunker do
     expect(last_seen_line.split(': ')[1].to_i).to eq(expected)
   end
 
+  describe "when nothing more arrives" do
+    let(:incoming) { Queue.new }
+    let(:outgoing) { Queue.new }
+    let(:first)    { ["> HCI Event: Read Remote Version Complete (0x0c) plen 8  2026-07-28 16:07:58.0\r\n",
+                      "        Handle: 256 Address: 02:00:09:00:00:01 (OUI 02-00-09)\r\n"] }
+    let(:rest)     { ["> HCI Event: Encryption Change (0x08) plen 4  2026-07-28 16:07:59.0\r\n", "        Encryption: Disabled\r\n"] }
+
+    before do
+      @thread = Thread.new { BlueHydra::Chunker.new(incoming, outgoing).chunk_it_up }
+    end
+
+    after do
+      incoming.close
+      @thread.join
+    end
+
+    it "sends the open chunk to the parser" do
+      incoming.push(first.dup)
+      chunk = outgoing.pop(timeout: 5)
+      expect(chunk.map { |message| message[0..-2] }).to eq([first])
+      expect(chunk[0].last).to start_with("last_seen: ")
+    end
+
+    it "sends the chunk again, whole, with a message that belongs to it, whatever the parser did to the first" do
+      incoming.push(first.dup)
+      BlueHydra::Parser.new(outgoing.pop(timeout: 5)).parse
+      zero = BlueHydra::CliUserInterfaceTracker.zero_address_chunk_count
+      2.times do |n|
+        incoming.push(rest.dup)
+        chunk = outgoing.pop(timeout: 5)
+        expect(chunk.map { |message| message[0..-2] }).to eq([first, *[rest] * (n + 1)])
+      end
+      expect(BlueHydra::CliUserInterfaceTracker.zero_address_chunk_count).to eq(zero)
+    end
+
+    it "starts the next device's chunk afresh" do
+      incoming.push(first.dup)
+      outgoing.pop(timeout: 5)
+      other = first.map { |line| line.sub("00:01", "00:02") }
+      incoming.push(other.dup)
+      expect(outgoing.pop(timeout: 5).map { |message| message[0..-2] }).to eq([other])
+      expect(outgoing).to be_empty
+    end
+  end
+
   describe "#chunk_it_up flushing, routing and chunk logging" do
     let(:chunk_log) { double("chunk_logger", info: nil) }
 

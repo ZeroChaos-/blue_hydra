@@ -491,6 +491,88 @@ describe BlueHydra::BtmonHandler do
     end
   end
 
+  describe "a pause in btmon's output" do
+    def message(n)
+      "> HCI Event: Extended Inquiry Result (0x2f) plen 255  #1 2026-11-18 11:06:40.00000#{n}\n        Name: caf\u00e9 #{n}\n"
+    end
+
+    # Runs +script+ through the shipped read loop, yielding the queue meanwhile.
+    def handle(script)
+      queue  = Queue.new
+      thread = Thread.new { BlueHydra::BtmonHandler.new(script, queue) rescue BtmonExitedError }
+      yield queue
+    ensure
+      thread.kill
+      thread.join
+    end
+
+    it "hands on the last message without waiting for the next" do
+      handle("printf '#{message(1)}#{message(2)}'; exec sleep 30") do |queue|
+        got = Array.new(2) { queue.pop(timeout: 5)&.join&.delete("\r") }
+        expect(got).to eq([message(1), message(2)])
+      end
+    end
+
+    it "sends a message again, whole, if the pause was in the middle of it" do
+      head, body = message(2).lines
+      handle("printf '#{message(1)}#{head}'; sleep 0.4; printf '#{body}#{message(3)}'; exec sleep 30") do |queue|
+        got = Array.new(4) { queue.pop(timeout: 5)&.join&.delete("\r") }
+        expect(got).to eq([message(1), head, message(2), message(3)])
+        expect(queue).to be_empty
+      end
+    end
+
+    it "waits for a program that is held up rather than idle" do
+      head, body = message(2).lines
+      Dir.mktmpdir("btmon_spec") do |dir|
+        File.write("#{dir}/busy.rb", <<~RUBY)
+          $stdout.sync = true
+          print #{(message(1) + head).dump}
+          start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          nil while Process.clock_gettime(Process::CLOCK_MONOTONIC) - start < 0.5
+          print #{body.dump}
+          sleep 30
+        RUBY
+        handle("#{RbConfig.ruby} --disable-gems #{dir}/busy.rb") do |queue|
+          got = Array.new(2) { queue.pop(timeout: 10)&.join&.delete("\r") }
+          expect(got).to eq([message(1), message(2)])
+          expect(queue).to be_empty
+        end
+      end
+    end
+
+    # Property 1: however the output is cut into reads, and wherever it pauses,
+    # each line comes out once, whole and in order, and a pause is told once.
+    it "reads the same lines wherever the output is cut" do
+      stub_const("BlueHydra::BtmonHandler::QUIET", 0.001)
+      handler = BlueHydra::BtmonHandler.allocate
+      property_of {
+        Array.new(range(1, 12)) { [sized(range(0, 30)) { string(:alnum) } + choose("", "\u00e9", "\r") + "\n", integer(40), boolean] }
+      }.check(200) do |parts|
+        lines = parts.map(&:first)
+        bytes = lines.join.b
+        reader, writer = IO.pipe
+        writer.binmode
+        thread = Thread.new do
+          parts.each do |_, cut, pause|
+            writer.write(bytes.slice!(0, cut))
+            sleep 0.002 if pause
+          end
+          writer.write(bytes)
+        ensure
+          writer.close
+        end
+        seen = []
+        handler.each_line(reader) { |line| seen << line }
+        thread.join
+        expect(seen.compact).to eq(lines), "cut #{parts.inspect} into #{seen.inspect}"
+        expect(seen.each_cons(2)).not_to include([nil, nil])
+        expect(seen.first).not_to be_nil
+        reader.close
+      end
+    end
+  end
+
   describe "btmon's own socket" do
     let(:sock) { instance_double(Socket, close: nil) }
 

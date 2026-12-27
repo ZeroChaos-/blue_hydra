@@ -983,13 +983,11 @@ describe "BlueHydra::Chunker dispatch" do
     ]
   end
 
-  # run the chunker until it has flushed at least one working set
+  # run the chunker over the messages; the chunk still open at the end stays in it
   def drain(q_in, q_out, pushes)
-    chunker = BlueHydra::Chunker.new(q_in, q_out)
-    t = Thread.new { chunker.chunk_it_up }
     pushes.each { |m| q_in.push(m) }
-    sleep 0.5
-    t.kill
+    q_in.close
+    BlueHydra::Chunker.new(q_in, q_out).chunk_it_up
   end
 
   it "pushes a clean single-address working set downstream" do
