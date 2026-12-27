@@ -2,13 +2,14 @@
 # are on, then 180 phones and 180 laptops come on within a few seconds. Runs bin/blue_hydra in
 # the middle of it and compares what it stored with what was on the air.
 # With --walk the scanner passes the devices instead: each is in range for that
-# many seconds, at a random time.
+# many seconds, at a random time. With --complete the landing ends once every
+# device was found, and read as far as it can be, or after --landed seconds.
 # See ci/vhci/crowd.rb for the devices and the radio.
 #
 # Runs in the VM (ci/vhci/run-vm.sh), as root, with nothing else using btvirt:
 #   ruby ci/vhci/landing.rb [--phones N] [--beacons N] [--laptops N] [--headphones N]
 #                           [--le-headphones N] [--leave PERCENT] [--walk S] [--cruise S] [--landed S] [--seed N]
-#                           [--daemon] [--record] [--log-level LEVEL] [--profile DIRS] [--tree DIR]
+#                           [--complete] [--daemon] [--record] [--log-level LEVEL] [--profile DIRS] [--tree DIR]
 # Results go to $BLUE_HYDRA_VHCI_OUT, or a temporary directory.
 require "fileutils"
 require "io/console"
@@ -28,7 +29,7 @@ class Landing
   SPREAD  = 4 # seconds in which the passengers' devices come on
   BOOT    = 8 # seconds blue_hydra gets before the measured cruise
 
-  DEFAULTS = { phones: 180, beacons: 180, laptops: 180, headphones: 144, le_headphones: 36, leave: 0, walk: 0, cruise: 15, landed: 60, seed: 1, daemon: false, record: false,
+  DEFAULTS = { phones: 180, beacons: 180, laptops: 180, headphones: 144, le_headphones: 36, leave: 0, walk: 0, complete: false, cruise: 15, landed: 60, seed: 1, daemon: false, record: false,
                tree: ROOT, log_level: "info", profile: nil }.freeze
 
   attr_reader :result
@@ -54,9 +55,13 @@ class Landing
         else
           proxy.add(crowd[:landed], within: SPREAD)
         end
-        sleep @options[:landed] / 2.0
-        proxy.leave(leaving(crowd.values.flatten))
-        sleep @options[:landed] / 2.0
+        if @options[:complete]
+          wait_until_complete(crowd.values.flatten)
+        else
+          sleep @options[:landed] / 2.0
+          proxy.leave(leaving(crowd.values.flatten))
+          sleep @options[:landed] / 2.0
+        end
         @stopped_at = Time.now.to_f
       end
       @result = measure(crowd.values.flatten, proxy)
@@ -68,6 +73,39 @@ class Landing
   # --leave PERCENT of the devices, the same ones for the same seed.
   def leaving(devices)
     devices.sample((devices.size * @options[:leave] / 100.0).round, random: Random.new(@options[:seed]))
+  end
+
+  # The addresses each milestone can be reached for: a version by those that
+  # accept connections, a GATT walk by the LE ones among them.
+  def goals(devices)
+    { found: devices, version: devices.select { |d| d.connectable || !d.interval }, walk: devices.select(&:connectable) }
+      .transform_values { |group| group.map(&:address) }
+  end
+
+  # { found: { address => seconds after the landing }, ... }
+  def milestones(devices)
+    path    = "#{@probe}.milestones"
+    reached = File.exist?(path) ? File.readlines(path).filter_map { |line| JSON.parse(line) rescue nil } : []
+    reached = reached.group_by(&:first).transform_values { |all| all.to_h { |_, address, at| [address, [at - @landed_at, 0].max.round(1)] } }
+    goals(devices).to_h { |name, addresses| [name, reached.fetch(name.to_s, {}).slice(*addresses)] }
+  end
+
+  def wait_until_complete(devices)
+    wanted = goals(devices).transform_values(&:size)
+    until Time.now.to_f - @landed_at >= @options[:landed]
+      return if milestones(devices).transform_values(&:size) == wanted
+      sleep 1
+    end
+  end
+
+  # Seconds until each share of the devices got there, nil if it never did.
+  def completion(devices)
+    reached = milestones(devices)
+    goals(devices).to_h do |name, addresses|
+      times = reached[name].values.sort
+      [name, { of: addresses.size, reached: times.size, times: times, missing: (addresses - reached[name].keys),
+               shares: [50, 90, 95, 99, 100].to_h { |share| [share, times[(addresses.size * share / 100.0).ceil - 1]] } }]
+    end
   end
 
   def log_errors
@@ -98,6 +136,9 @@ class Landing
     lines << "  discoverable classic: #{r[:classic_stored]} of #{r[:classic]} stored, info read from #{r[:classic_info]} with #{r[:pages]} pages"
     lines << "  given up: " + r[:given_up].map { |request, n| "#{request} #{n}" }.join(", ") if r[:given_up]
     lines << "  tries after a device left: #{r[:late_tries]} for #{r[:left]} devices, #{r[:late_pages]} of them pages" if r[:left].positive?
+    r[:completion].each do |name, c|
+      lines << "  #{name}: #{c[:reached]} of #{c[:of]}, " + c[:shares].map { |share, s| "#{share}% #{s ? "after #{s.round} s" : 'not reached'}" }.join(", ")
+    end
     lines << "  requests: " + r[:requests].map { |request, n| "#{request} " + n.map { |k, v| "#{k} #{v}" }.join(" ") }.join(", ") if r[:requests]
     lines << "  discovery off: longest #{r[:gaps][:longest]} s, typical #{r[:gaps][:median]} s, #{r[:gaps][:count]} times" if r[:gaps]
     lines << "  " + r[:counters].map { |name, n| "#{name} #{n}" }.join(", ") if r[:counters]
@@ -187,7 +228,7 @@ class Landing
     end
     { options: @options, exit: @exit, devices: devices.size, heard: heard.size, stored: stored.size, rows: rows.size,
       cruise: phase(samples, reports, @cruise_at, @landed_at), landed: phase(samples, reports, @landed_at, @stopped_at),
-      errors: log_errors,
+      errors: log_errors, completion: completion(devices),
       shed: samples.map { |s| s[:shed] }.max.to_i, rss_mb: samples.map { |s| s[:rss_kb] }.max.to_i / 1024,
       delay: spread.(delays), found: spread.(found), counters: samples.last&.fetch(:counters), inquiries: proxy.inquiries,
       inquiries_finished: proxy.inquiries_finished, given_up: samples.last&.dig(:given_up)&.transform_values(&:size),
@@ -252,6 +293,7 @@ if $PROGRAM_NAME == __FILE__
     %i[phones beacons laptops headphones le_headphones leave walk cruise landed seed].each do |name|
       opts.on("--#{name.to_s.tr('_', '-')} N", Integer) { |n| options[name] = n }
     end
+    opts.on("--complete", "end once every device was found and read") { options[:complete] = true }
     opts.on("--daemon", "run blue_hydra without its CUI") { options[:daemon] = true }
     opts.on("--record", "keep btmon's output as landing_btmon.log.gz") { options[:record] = true }
     opts.on("--profile DIRS", "load path of stackprof, joined with :") { |dirs| options[:profile] = dirs }

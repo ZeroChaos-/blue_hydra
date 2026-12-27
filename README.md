@@ -407,7 +407,9 @@ ci/vhci/run-vm.sh -o out/landing <vhci image> out/kernel/bzImage /app/ci/vhci/la
 `--phones`, `--beacons`, `--laptops`, `--headphones` and `--le-headphones` set
 the crowd, and `--leave PERCENT` has that share of it go out of range halfway
 through. `--walk SECONDS` walks past the crowd instead: each device is in range
-for that long, at a random time. `--record` keeps btmon's output and reports how long discovery was off,
+for that long, at a random time. `--complete` ends the landing once every
+device was found, has its version read and its GATT database walked, or after
+`--landed` seconds, and the report says how long each share of them took. `--record` keeps btmon's output and reports how long discovery was off,
 `--log-level debug` logs every connect, and `--tree DIR` runs another
 checkout's blue_hydra. With `-t`, the checkout's own ignored `Gemfile.lock` hides
 the image's: if gems are reported missing, use a copy of the tree without it.

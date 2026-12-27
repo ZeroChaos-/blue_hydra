@@ -25,6 +25,39 @@ module LandingProbe
     end
   end
 
+  # What was stored about each address for the first time, and when.
+  module Milestones
+    @seen = {}
+    @lock = Mutex.new
+
+    def self.reach(what, address)
+      @lock.synchronize do
+        next if @seen[[what, address]]
+        @seen[[what, address]] = true
+        File.write("#{ENV['LANDING_PROBE']}.milestones", JSON.generate([what, address, Time.now.to_f]) + "\n", mode: "a")
+      end
+    end
+
+    module Stored
+      def update_or_create_from_result(result, *)
+        super.tap do
+          address = Array(result[:address]).first
+          LandingProbe::Milestones.reach("found", address)
+          LandingProbe::Milestones.reach("version", address) if result[:lmp_version]
+        end
+      end
+    end
+
+    module Walked
+      private
+
+      def log_walk_end(walk, outcome, report)
+        LandingProbe::Milestones.reach("walk", walk.address) if self.class::FINISHED_OUTCOMES.include?(outcome)
+        super
+      end
+    end
+  end
+
   module_function
 
   def cpu(tid)
@@ -83,7 +116,10 @@ module LandingProbe
   def start(path)
     Thread.new do
       sleep PERIOD until defined?(BlueHydra::Runner) && BlueHydra::Runner.method_defined?(:start)
+      sleep PERIOD until defined?(BlueHydra::Device) && defined?(BlueHydra::GattScanner)
       BlueHydra::Runner.prepend(CountShed)
+      BlueHydra::Device.singleton_class.prepend(Milestones::Stored)
+      BlueHydra::GattScanner.prepend(Milestones::Walked)
       runner = nil
       sleep PERIOD until (runner = ObjectSpace.each_object(BlueHydra::Runner).first)
       known = {}
