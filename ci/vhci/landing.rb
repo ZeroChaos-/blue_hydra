@@ -1,10 +1,13 @@
-# An aircraft lands: 180 item finders and iBeacons are on the air, then 180
-# phones and 180 laptops come on within a few seconds. Runs bin/blue_hydra in
+# An aircraft lands: 180 item finders and iBeacons and 180 pairs of headphones
+# are on, then 180 phones and 180 laptops come on within a few seconds. Runs bin/blue_hydra in
 # the middle of it and compares what it stored with what was on the air.
+# With --walk the scanner passes the devices instead: each is in range for that
+# many seconds, at a random time.
 # See ci/vhci/crowd.rb for the devices and the radio.
 #
 # Runs in the VM (ci/vhci/run-vm.sh), as root, with nothing else using btvirt:
-#   ruby ci/vhci/landing.rb [--phones N] [--beacons N] [--laptops N] [--cruise S] [--landed S] [--seed N]
+#   ruby ci/vhci/landing.rb [--phones N] [--beacons N] [--laptops N] [--headphones N]
+#                           [--le-headphones N] [--leave PERCENT] [--walk S] [--cruise S] [--landed S] [--seed N]
 #                           [--daemon] [--record] [--log-level LEVEL] [--profile DIRS] [--tree DIR]
 # Results go to $BLUE_HYDRA_VHCI_OUT, or a temporary directory.
 require "fileutils"
@@ -17,6 +20,7 @@ require "tmpdir"
 require "yaml"
 require_relative "crowd"
 require_relative "peers"
+load File.expand_path("../../tools/discovery-windows", __dir__) unless defined?(DiscoveryWindows)
 
 class Landing
   ROOT    = File.expand_path("../..", __dir__)
@@ -24,7 +28,7 @@ class Landing
   SPREAD  = 4 # seconds in which the passengers' devices come on
   BOOT    = 8 # seconds blue_hydra gets before the measured cruise
 
-  DEFAULTS = { phones: 180, beacons: 180, laptops: 180, cruise: 15, landed: 60, seed: 1, daemon: false, record: false,
+  DEFAULTS = { phones: 180, beacons: 180, laptops: 180, headphones: 144, le_headphones: 36, leave: 0, walk: 0, cruise: 15, landed: 60, seed: 1, daemon: false, record: false,
                tree: ROOT, log_level: "info", profile: nil }.freeze
 
   attr_reader :result
@@ -36,24 +40,34 @@ class Landing
   end
 
   def run
-    crowd = Crowd.landing(seed: @options[:seed], phones: @options[:phones], beacons: @options[:beacons],
-                          laptops: @options[:laptops])
+    crowd = Crowd.landing(**@options.slice(:seed, :phones, :beacons, :laptops, :headphones, :le_headphones))
     with_proxy do |proxy|
-      proxy.add(crowd[:cruise], within: 2)
+      proxy.add(crowd[:cruise], within: 2) unless @options[:walk].positive?
       with_blue_hydra(proxy.index) do |pid|
         sleep BOOT
         @cruise_at = Time.now.to_f
         sleep @options[:cruise]
         @landed_at = Time.now.to_f
         Process.kill("USR2", pid) if @options[:profile]
-        proxy.add(crowd[:landed], within: SPREAD)
-        sleep @options[:landed]
+        if @options[:walk].positive?
+          proxy.add(crowd.values.flatten, within: @options[:landed], stay: @options[:walk])
+        else
+          proxy.add(crowd[:landed], within: SPREAD)
+        end
+        sleep @options[:landed] / 2.0
+        proxy.leave(leaving(crowd.values.flatten))
+        sleep @options[:landed] / 2.0
         @stopped_at = Time.now.to_f
       end
       @result = measure(crowd.values.flatten, proxy)
     end
     File.write(File.join(@out, "landing.json"), JSON.pretty_generate(@result))
     @result
+  end
+
+  # --leave PERCENT of the devices, the same ones for the same seed.
+  def leaving(devices)
+    devices.sample((devices.size * @options[:leave] / 100.0).round, random: Random.new(@options[:seed]))
   end
 
   def log_errors
@@ -79,7 +93,13 @@ class Landing
       lines << "  seconds from #{from} to stored: " + r[key].map { |name, s| "#{name} #{s}" }.join(", ")
     end
     lines << "  connectable devices with a version read: #{r[:versions]} of #{r[:connectable]}, with a GATT walk: #{r[:walked]}"
-    lines << "  LE connects: #{r[:connects]} started, #{r[:links]} came up; discoverable classic stored: #{r[:classic_stored]} of #{r[:classic]}, inquiries: #{r[:inquiries]}"
+    lines << "  versions read: " + r[:kinds].map { |kind, k| "#{kind} #{k[:versions]} of #{k[:connectable]}" }.join(", ")
+    lines << "  LE connects: #{r[:connects]} started, #{r[:links]} came up; inquiries: #{r[:inquiries]}, #{r[:inquiries_finished]} finished"
+    lines << "  discoverable classic: #{r[:classic_stored]} of #{r[:classic]} stored, info read from #{r[:classic_info]} with #{r[:pages]} pages"
+    lines << "  given up: " + r[:given_up].map { |request, n| "#{request} #{n}" }.join(", ") if r[:given_up]
+    lines << "  tries after a device left: #{r[:late_tries]} for #{r[:left]} devices, #{r[:late_pages]} of them pages" if r[:left].positive?
+    lines << "  requests: " + r[:requests].map { |request, n| "#{request} " + n.map { |k, v| "#{k} #{v}" }.join(" ") }.join(", ") if r[:requests]
+    lines << "  discovery off: longest #{r[:gaps][:longest]} s, typical #{r[:gaps][:median]} s, #{r[:gaps][:count]} times" if r[:gaps]
     lines << "  " + r[:counters].map { |name, n| "#{name} #{n}" }.join(", ") if r[:counters]
     lines.join("\n")
   end
@@ -170,11 +190,35 @@ class Landing
       errors: log_errors,
       shed: samples.map { |s| s[:shed] }.max.to_i, rss_mb: samples.map { |s| s[:rss_kb] }.max.to_i / 1024,
       delay: spread.(delays), found: spread.(found), counters: samples.last&.fetch(:counters), inquiries: proxy.inquiries,
+      inquiries_finished: proxy.inquiries_finished, given_up: samples.last&.dig(:given_up)&.transform_values(&:size),
+      given_up_addresses: samples.last&.fetch(:given_up, nil), requests: samples.last&.fetch(:requests, nil), gaps: gaps,
+      kinds: kinds(devices, by_address), left: devices.count(&:left_at), late_tries: devices.sum(&:late_tries),
+      late_pages: devices.sum(&:late_pages),
       connectable: connectable.size, versions: connectable.count { |d| by_address.dig(d.address, "lmp_version") },
       walked: connectable.count { |d| by_address.dig(d.address, "gatt_device_name") },
       connects: devices.sum(&:connects), links: devices.sum(&:links),
       classic: classic.size, classic_stored: classic.count { |address| by_address.key?(address) },
+      classic_info: classic.count { |address| by_address.dig(address, "lmp_version") }, pages: devices.sum(&:pages),
       missed: (heard - stored).map(&:to_h) }
+  end
+
+  # Per kind: how many, how many blue_hydra stored, and what it read from those
+  # it could connect to.
+  def kinds(devices, by_address)
+    devices.group_by(&:kind).transform_values do |group|
+      able = group.select { |device| device.connectable || !device.interval }
+      { devices: group.size, stored: group.count { |d| by_address.key?(d.address) }, connectable: able.size,
+        versions: able.count { |d| by_address.dig(d.address, "lmp_version") },
+        walked: able.count { |d| by_address.dig(d.address, "gatt_device_name") } }
+    end
+  end
+
+  # How long the kernel had discovery off, from a recorded capture.
+  def gaps
+    capture = File.join(@out, "landing_btmon.log.gz")
+    return unless @options[:record] && File.exist?(capture)
+    windows = DiscoveryWindows.new(capture).windows.sort
+    { longest: windows.last.to_f.round(2), median: windows[windows.size / 2].to_f.round(2), count: windows.size }
   end
 
   def phase(samples, reports, from, to)
@@ -205,7 +249,9 @@ end
 if $PROGRAM_NAME == __FILE__
   options = {}
   OptionParser.new do |opts|
-    %i[phones beacons laptops cruise landed seed].each { |name| opts.on("--#{name} N", Integer) { |n| options[name] = n } }
+    %i[phones beacons laptops headphones le_headphones leave walk cruise landed seed].each do |name|
+      opts.on("--#{name.to_s.tr('_', '-')} N", Integer) { |n| options[name] = n }
+    end
     opts.on("--daemon", "run blue_hydra without its CUI") { options[:daemon] = true }
     opts.on("--record", "keep btmon's output as landing_btmon.log.gz") { options[:record] = true }
     opts.on("--profile DIRS", "load path of stackprof, joined with :") { |dirs| options[:profile] = dirs }

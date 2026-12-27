@@ -197,14 +197,17 @@ class VhciProxy
       if ready.include?(@user)
         packet = @user.sysread(READ_SIZE)
         track_links(packet)
-        begin
-          @vhci.syswrite(rewrite(packet))
-        rescue Errno::ENODEV, Errno::EINVAL
-          nil
-        end
+        to_host(rewrite(packet))
       end
     end
-  rescue IOError, SystemCallError
+  rescue IOError, SystemCallError => e
+    warn "#{self.class}: hci#{@index} stopped answering: #{e.class} #{e.message}"
+  end
+
+  # ENXIO is a controller the host has powered off, whose events are lost.
+  def to_host(packet)
+    @vhci.syswrite(packet)
+  rescue Errno::ENODEV, Errno::EINVAL, Errno::ENXIO
     nil
   end
 

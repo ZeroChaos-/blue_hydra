@@ -63,8 +63,8 @@ describe Crowd do
   it "is the same crowd for the same seed, each device with an address of its own" do
     crowds = Array.new(2) { Crowd.landing(seed: 7).values.flatten.map { |d| [d.kind, d.address, d.data, d.rssi] } }
     expect(crowds[0]).to eq(crowds[1])
-    expect(crowds[0].map(&:first).tally).to eq(beacon: 180, phone: 180, laptop: 180)
-    expect(crowds[0].map { |d| d[1] }.uniq.size).to eq(540)
+    expect(crowds[0].map(&:first).tally).to eq(beacon: 180, phone: 180, laptop: 180, headphone: 144, le_headphone: 36)
+    expect(crowds[0].map { |d| d[1] }.uniq.size).to eq(720)
     expect(Crowd.landing(seed: 8)[:cruise].first.address).not_to eq(Crowd.landing(seed: 7)[:cruise].first.address)
   end
 
@@ -130,6 +130,48 @@ describe Crowd do
     expect(result.byteslice(4, 6).reverse.unpack1("H*")).to eq("02005a000002")
     expect(result).to include("Phone 2")
     expect(packet { |p| p.getbyte(1) == 0x01 }.getbyte(3)).to eq(0)
+  end
+
+  it "finds classic headphones by inquiry only, and most answer a page" do
+    pairs = Crowd.landing(phones: 0, beacons: 0, laptops: 0, headphones: 1, le_headphones: 0).values.flatten
+    proxy.add(pairs)
+    allow(proxy.instance_variable_get(:@radio)).to receive(:receive).and_return(-50)
+    scan
+    expect(reported(0.3)).to be_empty
+    command(0x0401, "\x33\x8b\x9e\x01\x00".b)
+    expect(packet { |p| p.getbyte(1) == 0x2f }).to include("Headphones 0")
+    expect(pairs.first.heard).to eq(1)
+
+    allow(proxy.instance_variable_get(:@rng)).to receive(:rand).and_return(0.5)
+    command(0x0405, "\x00\x00\x00\x48\x00\x02".b + "\x00".b * 7)
+    expect(packet { |p| p.getbyte(1) == 0x03 }.getbyte(3)).to eq(0)
+    expect(pairs.first).to have_attributes(pages: 1, late_tries: 0)
+  end
+
+  it "takes a device it is walked past out of range after a while" do
+    passed = device(1)
+    proxy.add([passed], stay: 0.05)
+    sleep 0.2
+    expect(passed.left_at - passed.on_at).to be_between(0.04, 0.15)
+  end
+
+  it "does not answer a page while busy, or once out of range, nor advertises then" do
+    stub_const("Crowd::CrowdProxy::PAGE_TIMEOUT", 0.05)
+    pair, phone = device(3, classic: { address: "02:00:48:00:00:00", name: "Headphones 0", class: 0x240418 }), device(1)
+    proxy.add([pair, phone])
+    page = -> { command(0x0405, "\x00\x00\x00\x48\x00\x02".b + "\x00".b * 7) }
+    allow(proxy.instance_variable_get(:@rng)).to receive(:rand).and_return(0.05)
+    sleep 0.05
+    page.call
+    expect(packet { |p| p.getbyte(1) == 0x03 }.getbyte(3)).to eq(0x04)
+
+    allow(proxy.instance_variable_get(:@rng)).to receive(:rand).and_return(0.5)
+    proxy.leave([pair, phone])
+    page.call
+    expect(packet { |p| p.getbyte(1) == 0x03 }.getbyte(3)).to eq(0x04)
+    expect(pair).to have_attributes(pages: 2, late_tries: 1, late_pages: 1)
+    scan
+    expect(reported(0.2)).to be_empty
   end
 
   it "passes what is not about the crowd to the controller behind it" do

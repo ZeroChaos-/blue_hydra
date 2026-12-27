@@ -16,11 +16,12 @@ module Crowd
   Codec = BlueHydra::AttCodec
 
   # One device. +interval+ is the mean time between its advertising events in
-  # seconds, +loss+ what the way to the scanner costs in dB on top of distance.
+  # seconds, nil for a classic device, which does not advertise, +loss+ what
+  # the way to the scanner costs in dB on top of distance.
   class Device
     attr_reader :kind, :address, :connectable, :interval, :data, :scan_response, :database, :server_mtu,
-                :classic, :version, :rssi, :rng, :heard, :connects, :links
-    attr_accessor :on_at, :first_heard
+                :classic, :version, :rssi, :rng, :heard, :connects, :links, :pages
+    attr_accessor :on_at, :first_heard, :left_at
 
     def initialize(kind:, address:, interval:, data:, rssi:, rng:, connectable: true, scan_response: nil,
                    database: nil, server_mtu: 185, classic: nil, version: [0x0c, 0x004c, 0x0001])
@@ -28,7 +29,7 @@ module Crowd
       @kind, @address, @interval, @data, @rssi, @rng = kind, address, interval, data, rssi, rng
       @connectable, @scan_response, @database, @server_mtu = connectable, scan_response, database, server_mtu
       @classic, @version = classic, version
-      @heard = @connects = @links = 0
+      @heard = @connects = @links = @pages = @late_tries = @late_pages = 0
     end
 
     # The next advertising event, 0 to 10 ms late as the specification asks.
@@ -41,8 +42,22 @@ module Crowd
       @heard += 1
     end
 
+    # Tries to connect, those made once the device had left counted apart too.
+    attr_reader :late_tries, :late_pages
+
     def connect!
       @connects += 1
+      late!
+    end
+
+    def page!
+      @pages += 1
+      @late_pages += 1 if left_at
+      late!
+    end
+
+    def late!
+      @late_tries += 1 if left_at
     end
 
     def link!
@@ -68,7 +83,11 @@ module Crowd
     attr_reader :load # advertising events per second on the air
 
     def add(device)
-      @load += 1 / device.interval
+      @load += 1 / device.interval if device.interval
+    end
+
+    def remove(device)
+      @load -= 1 / device.interval if device.interval
     end
 
     # RSSI of one advertisement of +device+, or nil when it is lost. An
@@ -137,16 +156,21 @@ module Crowd
     GattDatabase.new(services, reject_secondary: reject_secondary)
   end
 
-  # +count+ of each kind. Beacons are on from the start; phones and laptops come
-  # on when the crowd lands, within a few seconds of each other.
-  def landing(seed: 1, phones: 180, beacons: 180, laptops: 180)
+  # +count+ of each kind. Beacons and headphones are on from the start; phones
+  # and laptops come on when the crowd lands, within a few seconds of each other.
+  # Each passenger has one pair of headphones, the LE ones spread among the seats.
+  def landing(seed: 1, phones: 180, beacons: 180, laptops: 180, headphones: 144, le_headphones: 36)
     make = lambda do |count, offset, extra, &block|
       Array.new(count) do |n|
         rng = Random.new(seed * 100_000 + offset + n)
         block.call(n, rng, Cabin.rssi(n, rng, extra: extra))
       end
     end
-    { cruise: make.call(beacons, 0, 8) { |n, rng, rssi| beacon(n, rng, rssi) },
+    pairs = headphones + le_headphones
+    { cruise: make.call(beacons, 0, 8) { |n, rng, rssi| beacon(n, rng, rssi) } +
+              make.call(pairs, 30_000, 6) { |n, rng, rssi|
+                (n + 1) * le_headphones / pairs > n * le_headphones / pairs ? le_headphone(n, rng, rssi) : headphone(n, rng, rssi)
+              },
       landed: make.call(phones, 10_000, 0) { |n, rng, rssi| phone(n, rng, rssi) } +
               make.call(laptops, 20_000, 4) { |n, rng, rssi| laptop(n, rng, rssi) } }
   end
@@ -192,6 +216,24 @@ module Crowd
     end
   end
 
+  # Classic only and discoverable, since nothing shows one that is not.
+  def headphone(n, rng, rssi)
+    address = format("02:00:48:00:%02X:%02X", n >> 8, n & 0xff)
+    Device.new(kind: :headphone, address: address, interval: nil, connectable: false, data: "".b, rssi: rssi, rng: rng,
+               classic: { address: address, name: "Headphones #{n}", class: 0x240418 }, version: [0x0b, 0x000a, 0x0200 + n % 5])
+  end
+
+  def le_headphone(n, rng, rssi)
+    database = GattDatabase.build do
+      primary(0x1800) { characteristic 0x2a00, value: "Buds #{n}" }
+      primary(0x180a) { characteristic 0x2a29, value: "Example Audio" }
+      primary(0x180f) { characteristic 0x2a19, value: [40 + n % 60].pack("C") }
+    end
+    Device.new(kind: :le_headphone, address: random_address(rng, n.even? ? 0b11 : 0b01), interval: 0.2 + rng.rand * 0.2,
+               data: ad(0x01, "\x06") + ad(0x09, "Buds #{n}") + ad(0x03, [0x180f].pack("v")), rssi: rssi, rng: rng,
+               database: database, version: [0x0c, 0x000a, 0x0300 + n % 5])
+  end
+
   # A link to one device of the crowd.
   Link = Struct.new(:handle, :device, :mtu, :classic)
 
@@ -200,6 +242,7 @@ module Crowd
     MAX_LINKS = 10          # LE links the controller holds at once
     CONNECT_INTERVAL = 0.03 # seconds; a request is answered on the next one but one
     PAGE_TIMEOUT     = 5.12
+    PAGE_MISSED      = 0.1  # share of pages a device does not answer, being busy
 
     H4_ACL = 0x02
     EV_INQUIRY_COMPLETE = 0x01
@@ -243,7 +286,7 @@ module Crowd
     ADV_NOT_CONNECTABLE = 0x0010
     SCAN_RESPONSE = 0x001b
 
-    attr_reader :radio, :reports, :devices, :inquiries
+    attr_reader :radio, :reports, :devices, :inquiries, :inquiries_finished
 
     # +duplicates+ is how many advertisements the controller's duplicate filter
     # remembers. Real ones hold few: with filtering on, an MT7925 reported the
@@ -256,16 +299,24 @@ module Crowd
       @devices    = []
       @reports    = Hash.new(0) # epoch second => advertising reports sent
       @inquiries  = 0
+      @inquiries_finished = 0
       @ticks      = Hash.new { |hash, tick| hash[tick] = [] }
       @tick       = tick_at(monotonic)
       @added      = Queue.new
       forget_host
     end
 
-    # Bring +devices+ on the air, each after a random share of +within+ seconds.
-    def add(devices, within: 0)
-      @added << [devices, within]
+    # Bring +devices+ on the air, each after a random share of +within+ seconds,
+    # to go out of range +stay+ seconds later if that is given.
+    def add(devices, within: 0, stay: nil)
+      @added << [devices, within, stay]
       @wake_w.write("a")
+    end
+
+    # +devices+ have gone out of range.
+    def leave(devices)
+      devices.each { |device| device.left_at = Time.now.to_f }
+      devices.each { |device| @radio.remove(device) }
     end
 
     private
@@ -308,8 +359,8 @@ module Crowd
           to_host(rewrite(packet))
         end
       end
-    rescue IOError, SystemCallError
-      nil
+    rescue IOError, SystemCallError => e
+      warn "#{self.class}: hci#{@index} stopped answering: #{e.class} #{e.message}"
     end
 
     def run_due
@@ -322,22 +373,17 @@ module Crowd
 
     def take_added
       until @added.empty?
-        devices, within = @added.pop
+        devices, within, stay = @added.pop
         devices.each do |device|
           later(device.rng.rand * within) do
             device.on_at = Time.now.to_f
             @devices << device
             @radio.add(device)
-            later(device.rng.rand * device.interval) { advertise(device) }
+            later(stay) { leave([device]) } if stay
+            later(device.rng.rand * device.interval) { advertise(device) } if device.interval
           end
         end
       end
-    end
-
-    def to_host(packet)
-      @vhci.syswrite(packet)
-    rescue Errno::ENODEV, Errno::EINVAL
-      nil
     end
 
     def event(code, params)
@@ -367,6 +413,7 @@ module Crowd
     # -- advertising
 
     def advertise(device)
+      return if device.left_at
       later(device.next_event) { advertise(device) }
       return if @links.each_value.any? { |link| link.device.equal?(device) && !link.classic }
       return connect_heard(device) if @connecting == device.address
@@ -590,7 +637,8 @@ module Crowd
       run = @inquiry = Object.new
       @devices.select(&:classic).each do |device|
         later(@rng.rand * seconds) do
-          rssi = @inquiry.equal?(run) && @radio.receive(device, @rng) or next
+          rssi = @inquiry.equal?(run) && !device.left_at && @radio.receive(device, @rng) or next
+          device.hear(Time.now.to_f) unless device.interval
           name = ad(0x09, device.classic[:name])
           event(EV_EXT_INQUIRY, "\x01".b + wire(device.classic[:address]) + "\x01\x00".b +
                                 [device.classic[:class]].pack("V").byteslice(0, 3) + "\x00\x00".b + [rssi].pack("c") +
@@ -600,6 +648,7 @@ module Crowd
       later(seconds) do
         next unless @inquiry.equal?(run)
         @inquiry = nil
+        @inquiries_finished += 1
         event(EV_INQUIRY_COMPLETE, "\x00".b)
       end
     end
@@ -620,6 +669,8 @@ module Crowd
     def page(address)
       status(OP_CREATE_CONN)
       device = classic_device(address)
+      device&.page!
+      device = nil if device&.left_at || @rng.rand < PAGE_MISSED
       run = @paging = Object.new
       later(device ? 0.3 : PAGE_TIMEOUT) do
         next unless @paging.equal?(run)

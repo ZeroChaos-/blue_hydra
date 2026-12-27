@@ -432,7 +432,7 @@ PATH=/tmp/fakebin:$PATH bundle exec rspec
   an HCI user channel, reporting any address (all-zero included) and coming
   back under another index on `reopen` (`spec/vhci/proxy_spec.rb`).
 - `ci/vhci/landing.rb` (README, "Landing") is where to measure scheduling and
-  load: `bin/blue_hydra` among 540 devices from `ci/vhci/crowd.rb`, whose radio
+  load: `bin/blue_hydra` among 720 devices from `ci/vhci/crowd.rb`, whose radio
   model has distance, collisions, lost connects and a connection limit.
   `spec/vhci/landing_spec.rb` holds it to limits. Compare a change over several
   `--seed`s, and with `--landed 180` for version reads: one run varies a lot.

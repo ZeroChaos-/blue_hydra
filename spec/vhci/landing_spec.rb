@@ -2,7 +2,7 @@ require "spec_helper"
 require "support/vhci"
 require_relative "../../ci/vhci/landing"
 
-# bin/blue_hydra among 540 devices, 360 of which come on within four seconds
+# bin/blue_hydra among 720 devices, 360 of which come on within four seconds
 # (ci/vhci/crowd.rb). The limits leave room for a slow runner; README has the
 # figures of a fast one. A result that is out of them is easiest to look into
 # with ci/vhci/landing.rb, which prints this report.
@@ -21,7 +21,7 @@ describe "an aircraft landing", :vhci do
   end
 
   it "stores nearly every device, each soon after it is first heard" do
-    expect(result[:heard]).to be >= 0.95 * result[:devices]
+    expect(result[:heard]).to be >= 0.9 * result[:devices]
     expect(result[:stored]).to be >= result[:heard] - 5
     expect(result[:shed]).to eq(0)
     expect(result[:delay][:median]).to be < 1
@@ -33,7 +33,8 @@ describe "an aircraft landing", :vhci do
 
   it "still finds classic devices, which takes an uninterrupted discovery" do
     expect(result[:inquiries]).to be >= 1
-    expect(result[:classic_stored]).to be >= 5
+    expect(result[:classic_stored]).to be >= 20
+    expect(result[:classic_info]).to be >= 1
   end
 
   it "reads versions through both ways of connecting" do

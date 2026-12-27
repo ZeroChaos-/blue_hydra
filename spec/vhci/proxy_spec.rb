@@ -53,6 +53,19 @@ module VhciProxySpec
 end
 
 describe "controllers emulated through VhciProxy", :vhci do
+  # An answer can be due after the host has powered the controller off.
+  it "goes on answering after an event the host was no longer up for" do
+    proxy = VhciProxy.new(Vhci.proxy_backends.first, address: VhciProxySpec::ADDRESS).start
+    power = ->(on) { proxy.send(:mgmt_command, VhciProxy::MGMT_OP_SET_POWERED, proxy.index, [on].pack("C")) }
+    expect(power.call(1)).to eq(VhciProxy::MGMT_STATUS_SUCCESS)
+    expect(power.call(0)).to eq(VhciProxy::MGMT_STATUS_SUCCESS)
+    disconnect_complete = [0x04, 0x05, 4, 0, 0x0801, 0x16].pack("CCCCvC")
+    expect { proxy.send(:to_host, disconnect_complete) }.not_to raise_error
+    expect(power.call(1)).to eq(VhciProxy::MGMT_STATUS_SUCCESS)
+  ensure
+    proxy&.stop
+  end
+
   # Mounted in the VM (BlueZ's test-runner), not in a host-vhci container.
   def debugfs?
     Dir.exist?("/sys/kernel/debug/bluetooth")

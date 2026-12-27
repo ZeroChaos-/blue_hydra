@@ -50,8 +50,17 @@ module LandingProbe
   end
 
   def counters
-    COUNTERS.to_h { |name| [name, BlueHydra::CliUserInterfaceTracker.public_send("#{name}_count")] }
-            .merge(struck_out: BlueHydra::ConnectTracker.struck_out_skipped)
+    COUNTERS.select { |name| BlueHydra::CliUserInterfaceTracker.respond_to?("#{name}_count") }
+            .to_h { |name| [name, BlueHydra::CliUserInterfaceTracker.public_send("#{name}_count")] }
+  end
+
+  # Addresses no longer tried after failing too often, per request type where
+  # the tree keeps them apart.
+  def given_up
+    tracker = BlueHydra::ConnectTracker
+    return tracker.given_up if tracker.respond_to?(:given_up)
+    devices = tracker.instance_variable_get(:@devices).dup
+    { version: devices.select { |_, entry| entry[:strikes] >= tracker::STRIKE_LIMIT }.keys }
   end
 
   def sample(runner, known)
@@ -66,7 +75,8 @@ module LandingProbe
     times = Process.times
     { at: Time.now.to_f, queues: QUEUES.to_h { |q| [q, runner.public_send(q)&.length.to_i] }, threads: threads,
       cpu: times.utime + times.stime, chunks: runner.chunks_parsed, shed: runner.shed.to_i,
-      phase: phase(runner), scanned: scanned(runner.mgmt), counters: counters, le_direct_pending: runner.le_direct_pending&.size.to_i, gc: GC.stat(:time) / 1000.0,
+      phase: phase(runner), scanned: scanned(runner.mgmt), counters: counters, given_up: given_up,
+      requests: (BlueHydra::ConnectTracker.counters if BlueHydra::ConnectTracker.respond_to?(:counters)), le_direct_pending: runner.le_direct_pending&.size.to_i, gc: GC.stat(:time) / 1000.0,
       rss_kb: File.read("/proc/self/status")[/VmRSS:\s+(\d+)/, 1].to_i }
   end
 
