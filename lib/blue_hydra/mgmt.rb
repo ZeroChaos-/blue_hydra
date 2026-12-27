@@ -724,12 +724,19 @@ module BlueHydra
     # stop_discovery is called. Returns the mgmt status byte.
     # Defaults to the transports actually enabled on this controller (see
     # ensure_transports_enabled) rather than unconditionally asking for both.
+    #
+    # One that gets no reply in time still waits in the kernel, behind the LE
+    # connects in flight (see restart_discovery), and turns discovery on after
+    # them. That is BUSY, the kernel's own answer to a second request meanwhile.
     def start_discovery(address_type = nil)
       address_type ||= discovery_type
       @discovery_address_type = address_type
       @discovery_suppressed   = false
       @discovery_starting     = true
       status_of(exec_command(CMD_START_DISCOVERY, [address_type].pack("C")))
+    rescue Timeout::Error => e
+      BlueHydra.logger.info("#{e.message}, discovery starts once the kernel gets to it")
+      STATUS_BUSY
     ensure
       @discovery_starting = false
     end

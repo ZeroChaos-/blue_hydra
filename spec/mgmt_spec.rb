@@ -399,7 +399,17 @@ describe BlueHydra::Mgmt do
 
       it "is given up on after any other command" do
         serve_late(status: success)
-        expect { mgmt.start_discovery }.to raise_error(Timeout::Error, /0x0023/)
+        expect { mgmt.stop_discovery }.to raise_error(Timeout::Error, /0x0024/)
+      end
+
+      # Behind several LE connects the reply took up to 18.5 s on an MT7925.
+      it "leaves a Start Discovery to the kernel, as already starting" do
+        allow(BlueHydra.logger).to receive(:info)
+        serve_late(status: success)
+        expect(mgmt.start_discovery).to eq(BlueHydra::Mgmt::STATUS_BUSY)
+        expect(BlueHydra.logger).to have_received(:info).with(/0x0023, discovery starts/)
+        expect(mgmt.instance_variable_get(:@discovery_starting)).to be(false)
+        expect(mgmt.send(:rearm_discovery?)).to be_truthy
       end
 
       it "is given up on after a power off once shutdown has started" do

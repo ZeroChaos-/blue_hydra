@@ -209,7 +209,8 @@ detail.
   (`hci_connect_le_scan_cleanup`). The reply comes only when discovery is on, up
   to 18.5 s later on an MT7925 behind several connects, and any other Start
   Discovery is answered BUSY until then. `@discovery_requested_at` remembers
-  that one is waiting, so none is sent twice.
+  that one is waiting, so none is sent twice. `start_discovery` waits 6 s for
+  that reply and then answers BUSY itself: raising ended the discovery cycle.
 - `Mgmt#pay_owed_rearm`: a re-arm skipped because a command was in flight goes
   out on its reply, one skipped by `REARM_MIN_INTERVAL` when that has passed. A
   restore starts discovery itself. `rearm_watchdog` is the backstop: 2 s after a
