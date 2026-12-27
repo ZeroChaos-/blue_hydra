@@ -20,7 +20,8 @@ module BlueHydra
   # version itself is not read here: the resulting Read Remote Version Complete
   # is captured by the existing btmon -> parser pipeline (LMP version -> VERS
   # column), exactly like the classic version reads. This class only notes that
-  # it arrived, for LeConnect to end its hold on the link (#await_version).
+  # it arrived, for LeConnect to end its hold on the link (#await_version) and
+  # for ConnectTracker, which starts the device's info_scan_rate wait with it.
   #
   # The socket is opened lazily by the reader thread and transparently reopened
   # if it is ever closed/errors, mirroring how BlueHydra::Mgmt manages its
@@ -206,11 +207,16 @@ module BlueHydra
 
     private
 
-    # Keep @links in step with one packet and wake await_version.
+    # Keep @links in step with one packet and wake await_version. A version is
+    # reported before that, so that it is known when the hold on the link ends.
     def record_link(data)
       event, ended = self.class.link_event(data)
       up = self.class.le_connection_handle(data) unless event
       return unless event || up
+      if event == EVT_REMOTE_VERSION_COMPLETE && data.getbyte(3) == 0x00
+        address, = @links_mutex.synchronize { @links[ended] }
+        BlueHydra::ConnectTracker.succeeded(address, :version) if address
+      end
       @links_mutex.synchronize do
         if up
           @links[up] = [self.class.le_connection_address(data), false]

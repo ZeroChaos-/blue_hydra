@@ -84,6 +84,9 @@ module BlueHydra
     @le_direct_error_count            = 0
     @le_direct_conn_limit_count       = 0
     @le_direct_passed_over_count      = 0
+    # le_gone_count: devices taken off either LE queue untried, not seen for
+    #   ConnectTracker::GONE_AFTER seconds
+    @le_gone_count                    = 0
 
     class << self
       attr_accessor :multi_address_chunk_count,
@@ -104,7 +107,8 @@ module BlueHydra
                     :le_direct_abandoned_count,
                     :le_direct_error_count,
                     :le_direct_conn_limit_count,
-                    :le_direct_passed_over_count
+                    :le_direct_passed_over_count,
+                    :le_gone_count
     end
 
     # Increment helpers. Each counter has a single writer thread (the chunker
@@ -164,6 +168,10 @@ module BlueHydra
 
     def self.increment_le_direct_failed_count
       @le_direct_failed_count += 1
+    end
+
+    def self.increment_le_gone_count
+      @le_gone_count += 1
     end
 
     def self.increment_le_direct_dropped_count

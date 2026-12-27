@@ -1202,18 +1202,17 @@ describe "BlueHydra::Runner helpers" do
       expect(runner.le_direct_pending["7A:BB:CC:DD:EE:01"]).to eq(BlueHydra::Mgmt::LE_RANDOM)
     end
 
-    it "re-sighting an address refreshes its queue position rather than duplicating it" do
+    it "re-sighting a waiting address neither duplicates it nor costs it its place" do
       runner = runner_with_lists
       runner.request_leinfo("7A:00:00:00:00:01", "Random")
       runner.request_leinfo("7A:00:00:00:00:02", "Random")
       runner.request_leinfo("7A:00:00:00:00:01", "Random")
 
       expect(runner.le_direct_pending.size).to eq(2)
-      # the re-sighted address moves to the back (freshest last)
-      expect(runner.le_direct_pending.keys.last).to eq("7A:00:00:00:00:01")
+      expect(runner.le_direct_pending.keys.first).to eq("7A:00:00:00:00:01")
     end
 
-    it "drops the oldest entry when the backlog is full and counts the drop" do
+    it "makes room for a new device when the backlog is full and counts the drop" do
       runner = runner_with_lists
       limit  = BlueHydra::Runner::LE_DIRECT_PENDING_LIMIT
       before = BlueHydra::CliUserInterfaceTracker.le_direct_dropped_count
@@ -1222,8 +1221,7 @@ describe "BlueHydra::Runner helpers" do
 
       expect(runner.le_direct_pending.size).to eq(limit)
       expect(BlueHydra::CliUserInterfaceTracker.le_direct_dropped_count).to eq(before + 1)
-      # the first one queued is the one that went
-      expect(runner.le_direct_pending).not_to have_key("7A:00:00:00:00:00")
+      expect(runner.le_direct_pending.keys.last).to eq("7A:00:00:%02X:%02X:%02X" % [limit / 65536, (limit / 256) % 256, limit % 256])
     end
 
     it "next_le_direct_batch takes at most the configured parallel count, oldest first" do
@@ -2762,17 +2760,15 @@ describe "BlueHydra::CliUserInterface transport labelling" do
   end
 end
 
-# Don't spend a connect on a device that cannot answer. Two independent gates,
-# both consulted in request_leinfo so they cover the kernel auto-connect path and
-# the direct-connect path alike. See BlueHydra::ConnectTracker.
-describe "BlueHydra::Runner connect gating" do
+# What becomes of the LE connections push_to_queue asks for. The rules
+# themselves are BlueHydra::ConnectTracker's.
+describe "BlueHydra::Runner connect outcomes" do
   let(:runner) { BlueHydra::Runner.new }
   let(:mac)    { "7A:BB:CC:DD:EE:FF" }   # random static => auto-connect path
   let(:rpa)    { "55:BB:CC:DD:EE:FF" }   # resolvable private => direct path
 
   before do
     BlueHydra::ConnectTracker.reset!
-    BlueHydra.config["connect_to_nonconnectable"] = false
     allow(BlueHydra.logger).to receive(:debug)
     runner.auto_connect_list = {}
     runner.le_pending        = {}
@@ -2786,69 +2782,15 @@ describe "BlueHydra::Runner connect gating" do
 
   after { BlueHydra::ConnectTracker.reset! }
 
-  describe "connectability gate" do
-    it "attempts a device we have no advertising opinion on yet" do
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to have_key(rpa)
-    end
-
-    it "attempts a device that advertised connectable" do
-      BlueHydra::ConnectTracker.record_connectable(rpa, true)
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to have_key(rpa)
-    end
-
-    it "skips a device that only ever advertised non-connectable" do
-      BlueHydra::ConnectTracker.record_connectable(rpa, false)
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to be_empty
-    end
-
-    it "attempts it anyway when connect_to_nonconnectable is on" do
-      BlueHydra.config["connect_to_nonconnectable"] = true
-      BlueHydra::ConnectTracker.record_connectable(rpa, false)
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to have_key(rpa)
-    end
-
-    # the gate sits ahead of the identity-address routing, so it covers the
-    # kernel auto-connect path too, not just direct connects
-    it "also gates the auto-connect path" do
-      BlueHydra::ConnectTracker.record_connectable(mac, false)
-      runner.request_leinfo(mac, "Random")
-      expect(runner.le_pending).to be_empty
-      expect(runner.auto_connect_list).to be_empty
-    end
-  end
-
-  describe "strike gate" do
-    it "stops attempting after three consecutive failures" do
-      2.times { BlueHydra::ConnectTracker.strike(rpa) }
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to have_key(rpa) # two strikes still tries
-
-      runner.le_direct_pending = {}
-      BlueHydra::ConnectTracker.strike(rpa)             # third
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to be_empty
-    end
-
-    it "applies to a device that advertises connectable" do
-      BlueHydra::ConnectTracker.record_connectable(rpa, true)
-      3.times { BlueHydra::ConnectTracker.strike(rpa) }
-      runner.request_leinfo(rpa, "Random")
-      expect(runner.le_direct_pending).to be_empty
-    end
-  end
-
   describe "recording outcomes" do
-    it "strikes an unreachable direct connect and clears on a connected one" do
+    it "strikes an unreachable direct connect and clears once the version is read" do
       runner.record_le_direct_results(rpa => :unreachable)
       expect(BlueHydra::ConnectTracker.strikes(rpa)).to eq(1)
 
       runner.record_le_direct_results(rpa => :error)
       expect(BlueHydra::ConnectTracker.strikes(rpa)).to eq(2)
 
+      BlueHydra::ConnectTracker.succeeded(rpa, :version)
       runner.record_le_direct_results(rpa => :connected)
       expect(BlueHydra::ConnectTracker.strikes(rpa)).to eq(0)
     end
@@ -2859,7 +2801,7 @@ describe "BlueHydra::Runner connect gating" do
       expect(BlueHydra::ConnectTracker.strikes(rpa)).to eq(0)
     end
 
-    it "strikes an auto-connect Connect Failed and clears on Connected" do
+    it "strikes an auto-connect Connect Failed, and a link that ended without a version" do
       runner.auto_connect_list[mac] = { address_type: BlueHydra::Mgmt::LE_RANDOM, connected: false }
       allow(runner.mgmt).to receive(:connection_events).and_return(
         Queue.new.tap { |q| q << { type: :failed, address: mac, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 } }
@@ -2869,10 +2811,15 @@ describe "BlueHydra::Runner connect gating" do
 
       runner.auto_connect_list[mac] = { address_type: BlueHydra::Mgmt::LE_RANDOM, connected: false }
       allow(runner.mgmt).to receive(:connection_events).and_return(
-        Queue.new.tap { |q| q << { type: :connected, address: mac, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 } }
+        Queue.new.tap do |q|
+          %i[connected disconnected].each.with_index(1) do |type, seq|
+            q << { type: type, address: mac, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: seq }
+          end
+        end
       )
+      allow(BlueHydra::ConnectTracker).to receive(:link_ended)
       runner.process_connection_events
-      expect(BlueHydra::ConnectTracker.strikes(mac)).to eq(0)
+      expect(BlueHydra::ConnectTracker).to have_received(:link_ended).with(mac).once
     end
 
     # an add the kernel never saw advertise is the same "no answer" the direct
@@ -2900,9 +2847,9 @@ describe "BlueHydra::Device.mark_offline" do
   after  { BlueHydra::ConnectTracker.reset! }
 
   it "sets the status and forgets the device's strikes" do
-    3.times { BlueHydra::ConnectTracker.strike(mac) }
+    3.times { BlueHydra::ConnectTracker.failed(mac) }
     BlueHydra::ConnectTracker.record_connectable(mac, false)
-    expect(BlueHydra::ConnectTracker.struck_out?(mac)).to eq(true)
+    expect(BlueHydra::ConnectTracker.given_up?(mac)).to eq(true)
 
     device = BlueHydra::Device.new
     device.address = mac
@@ -2919,97 +2866,6 @@ describe "BlueHydra::Device.mark_offline" do
     device.address = mac
     expect(device).not_to receive(:save)
     BlueHydra::Device.mark_offline(device)
-  end
-end
-
-# push_to_queue stamps query_history when a scan is ENQUEUED, not when it
-# succeeds, so a single failed connect used to cost the device the whole
-# info_scan_rate (600s default) before anyone tried again - and for the private
-# addresses that dominate the LE path, the address has usually rotated by then.
-describe "BlueHydra::Runner failed-connect retry cadence" do
-  let(:runner) { BlueHydra::Runner.new }
-  let(:mac)    { "55:BB:CC:DD:EE:FF" }
-
-  before do
-    BlueHydra::ConnectTracker.reset!
-    BlueHydra.config["info_scan_rate"] = 600
-    allow(BlueHydra.logger).to receive(:debug)
-    runner.query_history      = {}
-    runner.le_info_scan_queue = Queue.new
-  end
-
-  after { BlueHydra::ConnectTracker.reset! }
-
-  # pretend the last enqueue happened +ago+ seconds back
-  def stamp(ago)
-    runner.query_history[mac] = { le: Time.now.to_i - ago }
-  end
-
-  it "makes a device with no failures wait the full info_scan_rate" do
-    stamp(30)
-    runner.push_to_queue(:le, mac, "Random")
-    expect(runner.le_info_scan_queue).to be_empty
-
-    stamp(601)
-    runner.push_to_queue(:le, mac, "Random")
-    expect(runner.le_info_scan_queue.size).to eq(1)
-  end
-
-  it "re-queues a device whose connect failed after only FAILED_RETRY_INTERVAL" do
-    BlueHydra::ConnectTracker.strike(mac)
-    stamp(BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL + 1)
-
-    runner.push_to_queue(:le, mac, "Random")
-    expect(runner.le_info_scan_queue.size).to eq(1)
-  end
-
-  it "still honours the short floor rather than re-queueing on every sighting" do
-    BlueHydra::ConnectTracker.strike(mac)
-    stamp(BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL - 5)
-
-    runner.push_to_queue(:le, mac, "Random")
-    expect(runner.le_info_scan_queue).to be_empty
-  end
-
-  # the short interval exists to get the three attempts over with quickly; once
-  # the device is written off there is no work left to enqueue
-  it "goes back to the full cadence once the device has struck out" do
-    3.times { BlueHydra::ConnectTracker.strike(mac) }
-    stamp(BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL + 1)
-
-    runner.push_to_queue(:le, mac, "Random")
-    expect(runner.le_info_scan_queue).to be_empty
-  end
-
-  it "goes back to the full cadence after a successful connect" do
-    BlueHydra::ConnectTracker.strike(mac)
-    BlueHydra::ConnectTracker.success(mac)
-    stamp(BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL + 1)
-
-    runner.push_to_queue(:le, mac, "Random")
-    expect(runner.le_info_scan_queue).to be_empty
-  end
-
-  # three attempts at the short interval instead of three at 600s: about half a
-  # minute to resolve a device rather than half an hour
-  it "resolves three strikes inside a minute of wall clock" do
-    worst_case = BlueHydra::ConnectTracker::STRIKE_LIMIT *
-                 BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL
-    expect(worst_case).to be < 60
-    expect(worst_case).to be < BlueHydra.config["info_scan_rate"]
-  end
-
-  # Every strike comes from an LE connect, and the tracker is keyed on the full
-  # address, so without an explicit mode check a dual-mode device's LE failures
-  # would shorten its classic cadence too - which an LE failure is no evidence
-  # for. This spec is the guard on that.
-  it "leaves the classic cadence alone even when the address has LE strikes" do
-    runner.info_scan_queue = Queue.new
-    BlueHydra::ConnectTracker.strike(mac)
-    runner.query_history[mac.split(":")[2, 4].join(":")] = { classic: Time.now.to_i - 30 }
-
-    runner.push_to_queue(:classic, mac)
-    expect(runner.info_scan_queue).to be_empty
   end
 end
 

@@ -134,6 +134,12 @@ module BlueHydra
     # Resume_State.
     INTERRUPTED_OUTCOMES = GattWalker::INTERRUPTED_OUTCOMES
 
+    # What each outcome means to ConnectTracker, :failed if not named here. A
+    # hash that could not be read is owed one early connection
+    # (GattTracker.request_hash_retry).
+    WALK_RESULTS = { complete: :succeeded, partial: :succeeded, protected: :succeeded, unchanged: :succeeded,
+                     refreshed: :succeeded, "hash-retry": :retry }.freeze
+
     # Outcomes that put a result on result_queue (Requirement 11.1). refreshed
     # carries the values re-read. unchanged learnt nothing new, hash-retry
     # learnt nothing at all, busy and error never got to ask.
@@ -293,6 +299,7 @@ module BlueHydra
         # the caller's rescue logs it (Requirement 2.8).
         walk   = Walk.new(address, address_type, source, plan, started_at)
         thread = Thread.new { run_walk(walk) }
+        BlueHydra::ConnectTracker.walk_started(address)
         # finish_walk accounts for every exit, and run_walk logs what escapes
         # the walker; Ruby's stderr dump would only duplicate it (as in
         # LeConnect#connect_batch).
@@ -584,6 +591,7 @@ module BlueHydra
         entry = @walks[address]
         # Not ours only after reset!; the counters it zeroed are left alone.
         if own_entry?(entry)
+          BlueHydra::ConnectTracker.walk_ended(address, WALK_RESULTS.fetch(outcome || :error, :failed))
           @counters[:"in-flight"]      -= 1
           @counters[outcome || :error] += 1
           @walks.delete(address)

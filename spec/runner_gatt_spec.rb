@@ -472,12 +472,10 @@ describe "BlueHydra::Runner GATT integration" do
     end
 
     it "logs a scanner that raises at error level, keeps the reader dispatching and the event queued, and " \
-       "the discovery pass still marks connected, counts it and records the success (2.8)" do
+       "the discovery pass still marks connected and counts it (2.8)" do
       runner.add_to_auto_connect(tracked_random, "Random")
       runner.add_to_auto_connect(tracked_public, "Public")
       allow(scanner).to receive(:handoff).with(tracked_random, le_random, source: :auto).and_raise(RuntimeError, "boom")
-      BlueHydra::ConnectTracker.strike(tracked_random)
-      BlueHydra::ConnectTracker.strike(tracked_public)
       connected_before = tracker.auto_connect_connected_count
 
       reader = on_reader_thread do
@@ -495,33 +493,28 @@ describe "BlueHydra::Runner GATT integration" do
       runner.process_connection_events
 
       expect(tracker.auto_connect_connected_count - connected_before).to eq(2)
-      expect(BlueHydra::ConnectTracker.strikes(tracked_random)).to eq(0)
-      expect(BlueHydra::ConnectTracker.strikes(tracked_public)).to eq(0)
       expect(runner.auto_connect_list.transform_values { |e| e[:connected] })
         .to eq(tracked_random => true, tracked_public => true)
       expect(logs(:error).size).to eq(1)
     end
 
-    it "process_connection_events marks the entry connected, counts it and records the success, and makes " \
+    it "process_connection_events marks the entry connected, counts it, and makes " \
        "no handoff of its own: one Device Connected is one GattScanner#handoff (2.11)" do
       runner.add_to_auto_connect(tracked_random, "Random")
-      BlueHydra::ConnectTracker.strike(tracked_random)
       connected_before = tracker.auto_connect_connected_count
 
       on_reader_thread { connection_event(tracked_random, le_random) }
 
       expect(handed_off).to eq([[tracked_random, le_random, :auto]])
-      # the three discovery-pass effects have not happened yet
+      # the discovery-pass effects have not happened yet
       expect(runner.auto_connect_list[tracked_random][:connected]).to be(false)
       expect(tracker.auto_connect_connected_count - connected_before).to eq(0)
-      expect(BlueHydra::ConnectTracker.strikes(tracked_random)).to eq(1)
 
       runner.process_connection_events
 
       expect(scanner).to have_received(:handoff).once
       expect(runner.auto_connect_list[tracked_random][:connected]).to be(true)
       expect(tracker.auto_connect_connected_count - connected_before).to eq(1)
-      expect(BlueHydra::ConnectTracker.strikes(tracked_random)).to eq(0)
       expect(mgmt.connection_events).to be_empty
       # connected keeps the entry pending, as before the feature
       expect(runner.auto_connect_list.keys).to eq([tracked_random])
@@ -624,14 +617,13 @@ describe "BlueHydra::Runner GATT integration" do
     end
 
     it "with no scanner (gatt_scan false) the reader queues the event and the discovery pass counts " \
-       "connected and records the success, with nothing logged (1.3)" do
+       "connected, with nothing logged (1.3)" do
       BlueHydra.config["gatt_scan"] = false
       runner.gatt_scanner = nil
       mgmt.on_device_connected = nil     # undo the outer before's install, then
       runner.send(:install_gatt_handoff) # install with no scanner: sets nothing (2.13)
       expect(mgmt.on_device_connected).to be_nil
       runner.add_to_auto_connect(tracked_random, "Random")
-      BlueHydra::ConnectTracker.strike(tracked_random)
       connected_before = tracker.auto_connect_connected_count
 
       on_reader_thread { connection_event(tracked_random, le_random) }
@@ -641,7 +633,6 @@ describe "BlueHydra::Runner GATT integration" do
 
       expect(handoffs).to be_empty
       expect(tracker.auto_connect_connected_count - connected_before).to eq(1)
-      expect(BlueHydra::ConnectTracker.strikes(tracked_random)).to eq(0)
       expect(runner.auto_connect_list[tracked_random][:connected]).to be(true)
       expect(logs(:error)).to be_empty
       expect(logs(:warn)).to be_empty
@@ -1414,7 +1405,7 @@ describe "BlueHydra::Runner GATT integration" do
     after { [limited, unreachable, errored, connected].each { |a| BlueHydra::ConnectTracker.forget(a) } }
 
     it "counts :conn_limit on its own counter, records no strike and logs the controller limit (18.2)" do
-      expect(BlueHydra::ConnectTracker).not_to receive(:strike)
+      expect(BlueHydra::ConnectTracker).not_to receive(:failed)
       before = counters
 
       runner.record_le_direct_results(limited => :conn_limit)

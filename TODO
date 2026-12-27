@@ -545,69 +545,20 @@ Open items
   per-device teardown. Sequence after items 4 (classic-info rework) land.
 
 --------------------------------------------------------------------------------
-9. Success-gate info/leinfo scan timing (don't rate-limit before a success)
+9. Success-gated info scans: what is left
 --------------------------------------------------------------------------------
-- THE GOAL, stated plainly: a device that simply FAILED its connect attempt must
-  not then wait the entire info-scan timeout before we try again. info_scan_rate
-  is the cadence for re-scanning a device we already have data for. It was never
-  meant to be the penalty for one failed connect, and using it as both is the bug.
-- Why it matters, measured over a 47 hour run: the gap between consecutive
-  failures of the same address was min 571s, median 617s - precisely
-  info_scan_rate (600s). Every retry in that run paid the full success cadence.
-  Worse, the LE path is dominated by private addresses that rotate (RPA default
-  ~15 min), so a 600s wait routinely lands after the address we wanted has
-  changed: the "retry" never reached the device at all. Three attempts spaced
-  600s apart also meant ~30 minutes to establish that a device was hopeless.
-- Problem, mechanically: push_to_queue rate-limits re-scans using
-  query_history[mode], stamped when a scan is ENQUEUED (an attempt), not when it
-  SUCCEEDS. So an attempt that failed is indistinguishable from one that worked.
-- PARTIALLY LANDED. The specific case above is fixed: ConnectTracker::
-  FAILED_RETRY_INTERVAL (15s) replaces info_scan_rate in push_to_queue while a
-  device is mid-strike-streak (ConnectTracker.retry_soon? - at least one failure,
-  not yet struck out). Three strikes now resolve in ~30s instead of ~30 minutes,
-  and a retry lands while a private address is still likely valid. Scoped to :le,
-  because every strike comes from an LE connect and the tracker is keyed on the
-  full address, so without the mode check a dual-mode device's LE failures would
-  shorten its classic cadence too - which an LE failure is no evidence for.
-  This is only safe because STRIKE_LIMIT bounds it; a short interval with no
-  ceiling would spin forever on a device that never answers.
-  NB that `mode == :le` check is a stopgap. The intended shape is per-mode
-  strikes on their own backoff timer, which removes the special case and gives
-  classic the same treatment - see item 13, which now carries that design.
-- STILL OPEN, the broader item: gate on last-SUCCESS rather than last-attempt.
-  What landed keys off "did the last connect fail", which is not the same as "have
-  we ever got data from this device". A device that connects fine but never yields
-  a version still looks like a success and still waits the full 600s. Also still
-  open: reduce the minimum-interval floor from 45s to 15s (named constant; update
-  the validation floor in blue_hydra.rb, currently 45) so the config cannot be set
-  below what the failure path now uses.
-- Sequencing note: the floor change and the failure backoff stop interacting at
-  all once item 13's separate per-mode failure timer lands, because the failure
-  path will no longer share query_history or info_scan_rate. Do item 13's timer
-  first and this item shrinks to just the last-SUCCESS gating.
-- Design: define "success" per mode (leinfo -> lmp_version/features populated;
-  classic info -> name/features/version). Known in the RESULT thread when
-  parsing; record last-success there in the in-memory query_history (no DB off
-  the result thread). Gate becomes: enqueue if (never succeeded AND now -
-  last_attempt >= MIN_INFO_SCAN_INTERVAL) OR (now - last_success >=
-  info_scan_rate). Interacts with the event-driven flow: a connected-but-no-
-  version case should count as not-yet-success and retry sooner.
-- BOUNDED BY THE STRIKE RULE, deliberately. ConnectTracker stops attempting an
-  address after STRIKE_LIMIT (3) consecutive failures; the streak resets on a
-  successful connect and the entry is dropped when the device is marked offline.
-  The retry loop this item asks for is therefore capped at 3 attempts while a
-  device stays continuously online. That cap is the price of the fast retry above
-  - the two were designed together and should not be separated without thought:
-    * a device that goes offline and returns starts clean, so intermittent
-      devices are unaffected. The case to verify on-device is a device that stays
-      ONLINE continuously and never connects: 3 quick attempts, then nothing
-      until it times out of online status.
-    * if that proves too tight, the options are (a) never-succeeded devices get a
-      larger ceiling than devices we already have data for, or (b) the strike
-      counter decays with time rather than only on success/offline. Measure
-      first - the run that motivated the rule had exactly ONE address of 1329
-      that would have hit the ceiling while online, so the ceiling is close to
-      free today, and the fast retry made reaching it cheap rather than costly.
+- LANDED: info_scan_rate counts from the last SUCCESS, separately for the LE
+  version, the GATT walk and the classic info scan (BlueHydra::ConnectTracker). A
+  failure costs FAILED_RETRY_INTERVAL (5 s) from its end, and then the device has
+  to be seen again. Before, one stamp per device was written when a scan was
+  queued: over a 47 hour run the gap between two failures of one address was min
+  571 s, median 617 s, by when most private addresses had changed.
+- To check on device: STRIKE_LIMIT with the short cooldown. Three quick failures
+  give a device up until it goes offline, so one that stays online and is only
+  briefly out of reach is lost. `given-up` on the debug line shows it. If it is
+  too tight, let strikes decay with time, or let the cooldown grow with them.
+- Still open: the config floor of info_scan_rate is 45 s. Nothing depends on it
+  any more, so it can be lowered.
 
 --------------------------------------------------------------------------------
 12. Rate-limit LE Read Remote Version to the info-scan cadence
@@ -632,14 +583,8 @@ Open items
   on each reconnect (that is what rescues flaky devices whose read races the
   disconnect). Consider folding info scan / l2ping / version read into one shared
   per-device scan cadence (with item 9).
-- BlueHydra::ConnectTracker is now the obvious home for that shared per-device
-  state: it already holds an in-memory, mutex-guarded, address-keyed entry
-  written by the result thread and read by the discovery thread, which is exactly
-  the thread boundary this item describes as the hard part. Adding a
-  last-version-read stamp (and item 9's last-success stamp) to that entry avoids
-  inventing a third registry, and it inherits the forget-on-offline behaviour for
-  free. Note it is deliberately NOT persisted; if any of this state needs to
-  survive a restart, that is a separate decision.
+- BlueHydra::ConnectTracker now keeps the last successful version read of each
+  address, told by the HciCommand reader, so the gate is a lookup there.
 
 --------------------------------------------------------------------------------
 13. Finish the connect-attempt gating (connectability + strikes)
@@ -654,48 +599,13 @@ Open items
   dropped when Device.mark_offline runs. Measured basis: over a 47 hour run, 733
   of 1329 attempted addresses had never advertised connectable (~27% of attempts
   wasted), and one address burned 107 attempts for zero successes.
-- Remaining, and the biggest piece: MODE-SPECIFIC STRIKES WITH THEIR OWN BACKOFF.
-  Both LE and classic should keep strikes, independently per mode, on a backoff
-  timer that is not info_scan_rate. Two changes, and they belong together:
-  * Key strikes on (address, MODE), not on address alone. Today ConnectTracker
-    keys on address and every strike comes from an LE connect, which is exactly
-    why push_to_queue has to special-case `mode == :le` before applying the fast
-    retry - without that guard a dual-mode device's LE failures would suppress and
-    re-cadence its classic scans, which an LE failure is no evidence for. Keying
-    per mode deletes that special case and lets the two paths hold independent
-    streaks for the same device: a phone that refuses LE connects but answers a
-    classic page (or the reverse) gets written off on one transport only. Expect
-    per-mode STRIKE_LIMIT too - a classic page is slower and more expensive than
-    an LE connect, so the ceilings and intervals probably should not match.
-  * Give the failure path its own timer, separate from info_scan_rate. Today
-    FAILED_RETRY_INTERVAL is consulted INSIDE push_to_queue's info_scan_rate gate
-    and shares its query_history stamp, so "how often do we refresh a device we
-    already have data for" and "how long do we wait after a failed connect" are
-    entangled in one number written in one place. They are different things and
-    should be measured separately: hold a per-(address, mode) last_failure_at in
-    ConnectTracker and back off on its own schedule, ideally progressive across
-    the strikes (e.g. 15s / 30s / 60s) rather than one flat interval, so a
-    genuinely flaky device gets a fair third attempt without a hopeless one being
-    retried hard. Once that exists the failure path neither reads nor writes
-    query_history, and info_scan_rate goes back to meaning only what its name says.
-  * Classic's failure signal has to come from somewhere first. The classic info
-    scan reports a subprocess stderr string (hcitool info) rather than an mgmt
-    event, so the cleanest sequencing is after item 4 replaces it with our own
-    HCI reads and classic failures become mgmt/HCI statuses like the LE paths.
-    In the meantime two usable signals already exist: RESET_WORTHY_CONNECT_ERROR
-    / the stderr matching in scan_with_reset_retry, and BlueHydra::L2Ping's
-    outcome, which is already a clean reachable/unreachable. Either could seed
-    classic strikes before item 4 lands.
+- Landed too: strikes per request type, classic info scans included, with the
+  failure cooldown of item 9. Classic failures are hcitool's exit code until item
+  4 replaces it.
+- Remaining:
   * Connectability does NOT generalise: classic devices do not advertise, so there
     is no equivalent signal and the connect_to_nonconnectable gate stays LE-only.
     Only the strike half of this item is cross-mode.
-  * :abandoned deliberately does not strike (budget ran out, no evidence about
-    the device). Revisit if abandoned counts ever climb - a device that is always
-    abandoned is never actually evaluated, which is its own bug.
-  * No CUI visibility. ConnectTracker counts nonconnectable_skipped and
-    struck_out_skipped and logs each skip at debug, but nothing is on the debug
-    CUI line next to the auto-connect / direct-LE counters. Add it when the next
-    on-device run needs to show the gates are working without grepping a log.
   * The "advertised both ways" case is treated as connectable on purpose, so a
     dual-mode advertiser that never connects is caught by strikes rather than by
     the connectability gate. If a real device turns out to advertise connectable

@@ -915,7 +915,8 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       @counters = %i[auto_connect_lost_count auto_connect_timeout_count].to_h do |name|
         [name, BlueHydra::CliUserInterfaceTracker.public_send(name)]
       end
-      allow(BlueHydra::ConnectTracker).to receive(:strike)
+      allow(BlueHydra::ConnectTracker).to receive(:failed)
+      allow(BlueHydra::ConnectTracker).to receive(:dropped)
       runner.mgmt = instance_double(BlueHydra::Mgmt, controller_generation: 1, connection_event_seq: 0)
       allow(runner.mgmt).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     end
@@ -933,8 +934,9 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
       expect(runner.mgmt).to have_received(:remove_device).once
       expect(runner.mgmt).to have_received(:remove_device).with(current, BlueHydra::Mgmt::LE_PUBLIC)
       expect([counted(:auto_connect_lost_count), counted(:auto_connect_timeout_count)]).to eq([1, 1])
-      expect(BlueHydra::ConnectTracker).to have_received(:strike).with(current).once
-      expect(BlueHydra::ConnectTracker).not_to have_received(:strike).with(lost)
+      expect(BlueHydra::ConnectTracker).to have_received(:failed).with(current).once
+      expect(BlueHydra::ConnectTracker).not_to have_received(:failed).with(lost)
+      expect(BlueHydra::ConnectTracker).to have_received(:dropped).with(lost).once
     end
 
     it "records the generation an entry was added in" do

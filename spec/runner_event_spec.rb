@@ -169,19 +169,22 @@ describe "BlueHydra::Runner event-driven waits" do
   end
 
   describe "an auto-connect entry that never connected" do
-    before { runner.auto_connect_list = { address => { address_type: BlueHydra::Mgmt::LE_PUBLIC, connected: false } } }
+    before do
+      runner.auto_connect_list = { address => { address_type: BlueHydra::Mgmt::LE_PUBLIC, connected: false } }
+      @failed_before = BlueHydra::ConnectTracker.counters.dig(:version, :failed)
+    end
 
     it "is a strike when the kernel had time to hear it" do
       runner.clear_auto_connect
       expect(BlueHydra::ConnectTracker.strikes(address)).to eq(1)
     end
 
-    it "is a missed turn, tried again soon, while other devices kept connecting" do
+    it "is a missed turn, not a failure, while other devices kept connecting" do
       events << { type: :connected, address: "02:00:00:00:00:02", address_type: BlueHydra::Mgmt::LE_PUBLIC, seq: 1 }
       runner.process_connection_events
       runner.clear_auto_connect
       expect(BlueHydra::ConnectTracker.strikes(address)).to eq(0)
-      expect(BlueHydra::ConnectTracker.retry_soon?(address)).to be(true)
+      expect(BlueHydra::ConnectTracker.counters.dig(:version, :failed)).to eq(@failed_before)
     end
   end
 

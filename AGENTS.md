@@ -77,10 +77,10 @@ across.
 | chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk | touch the DB |
 | result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
-| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
+| discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, `@gatt_only`, `@classic_retries`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm and the Start Discovery without an outcome; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
-| `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`) | touch the DB |
+| `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`); reports each version to `ConnectTracker` | touch the DB |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | ubertooth, and `Command.execute3`'s stdout reader for it | nothing; pushes each address to `result_queue` and `info_scan_queue` as the tool prints it | touch the DB or `cui_status` |
 | Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight`, `oldest_walk_age` and `walk_cost` |
@@ -99,6 +99,24 @@ exists to report it instead. The GATT handoff runs on the reader thread for the
 same reason it must stay cheap: an unheld auto-connected LE link lives about 2 s,
 and the discovery thread can be blocked for longer than that inside a synchronous
 mgmt command.
+
+### When a device is asked
+
+`ConnectTracker` holds the backoff for every active request (`:version`, `:gatt`,
+`:info`); l2ping alone keeps a timer in `query_history`, because it looks for
+devices that are no longer seen.
+
+- Only a success starts the `info_scan_rate` wait. Never stamp a request when it
+  is queued or tried.
+- A failed LE device is not queued again. It is asked when it is next seen,
+  `FAILED_RETRY_INTERVAL` later at the earliest, so that devices that have left,
+  or that we have driven past, cost no radio time. Two explicit retries exist:
+  one per classic device (`Runner#queue_classic_retries`), since a discoverable
+  device may not turn up in the next inquiry, and the one early connection for an
+  unreadable GATT Database Hash.
+- `ask_le` and `ask_info` mark the device as waiting. Every way off a queue has
+  to report an outcome, exceptions included, or the device is not asked again
+  until it goes offline.
 
 ## Drawing the CUI
 
@@ -208,6 +226,9 @@ detail.
   time, and one to a device that advertises every 2 s keeps it for 2 s or more.
   A device that got no answer while others kept connecting was not asked, so it
   is `passed-over`, not a strike. Three missed turns make one strike.
+- `ConnectTracker.ask_le`: an LE link always gets a version read and is always
+  offered to the GATT scanner, so there is one kind of LE connect, asked for
+  while either is missing.
 - `Mgmt#stop_late_discovery`: Stop Discovery is REJECTED while a Start Discovery
   waits, which then turns discovery on inside the connect window (90 of 1,900
   windows in one capture). Discovering=1 during a window is answered with
@@ -367,6 +388,11 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   mapping, which are then dropped as `zero-address`. Both stay near 0 on current
   btmon, which resolves handles itself; `handle-unmapped` climbs only for links
   that were up before btmon started.
+- requests: `asked` = `ok` + `failed` + missed turns, refusals and drops, per
+  request type. `failed` counts strikes, so `version ok` can exceed what was
+  asked for it: every link reads a version, whatever it was raised for.
+  `given-up` climbing while devices stay online means the limit or
+  `FAILED_RETRY_INTERVAL` is too tight. `gone` devices left the queue untried.
 - discovery re-arm: read `issued`, `rate-limited`, `owed-sent`, `watchdog`,
   `refused` together. `owed-sent` is the skipped re-arms sent later;
   `watchdog` stays near 0, and climbing means re-arms are refused or get no

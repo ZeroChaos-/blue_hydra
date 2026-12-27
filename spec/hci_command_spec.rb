@@ -267,6 +267,26 @@ describe "BlueHydra::HciCommand#await_version" do
     expect(waiter.join(1)&.value).to be(true)
   end
 
+  it "tells ConnectTracker of a version before anyone waiting for it, and not of a refusal" do
+    BlueHydra::ConnectTracker.reset!
+    link_up
+    version_read(status: 0x1a)
+    expect(BlueHydra::ConnectTracker.counters.dig(:version, :succeeded)).to eq(0)
+    link_down
+
+    link_up
+    seen = nil
+    allow(BlueHydra::ConnectTracker).to receive(:succeeded).with(address, :version).and_wrap_original do |original, *args|
+      seen = hci.await_version(address, 0)
+      original.call(*args)
+    end
+    version_read
+    expect(seen).to be(false)
+    expect(BlueHydra::ConnectTracker.counters.dig(:version, :succeeded)).to eq(1)
+  ensure
+    BlueHydra::ConnectTracker.reset!
+  end
+
   it "waits for a link the reader has not seen yet" do
     waiter = waiting
     link_up

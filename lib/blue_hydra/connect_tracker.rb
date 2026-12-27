@@ -1,74 +1,236 @@
 module BlueHydra
-  # Per-device policy for "should we bother trying to connect to this address",
-  # held in memory only and deliberately not persisted.
+  # Per-device policy for "should we connect to this address now", held in
+  # memory only and deliberately not persisted.
   #
-  # Two independent questions, both answered here because both are keyed on
-  # address and both are consulted at the same decision point (Runner#
-  # request_leinfo):
+  # Three things are asked of a device, each with its own record here:
   #
-  #   1. Did the device ever advertise itself as connectable? A device
-  #      advertising ADV_NONCONN_IND / ADV_SCAN_IND cannot accept a connection at
-  #      all, so attempting one is a guaranteed failure. Measured over a 47 hour
-  #      run: 733 of 1329 addresses we attempted had never once advertised as
-  #      connectable, about 27% of all direct-connect attempts thrown away on
-  #      devices that could not have answered. Gated by the
-  #      connect_to_nonconnectable config so the old behaviour is one flag away.
+  #   :version  the remote version of an LE device
+  #   :gatt     a walk of its GATT database, on the same LE connection
+  #   :info     hcitool info of a classic device
   #
-  #   2. How many times in a row have we failed to connect? Some devices
-  #      advertise as connectable and still never complete a connection. The same
-  #      run had one such device: 15195 advertising sightings, 107 connect
-  #      attempts, zero successes, zero version reads - 42% of all the direct-
-  #      connect errors in the run came from that single address. Nothing in its
-  #      advertising predicted it, so the only available signal is our own
-  #      history.
+  # An LE connection always reads the version and is always offered to the GATT
+  # scanner, so there is one LE connection to ask for whichever is missing.
   #
-  # Nothing here is persisted on purpose. Both signals are cheap to rebuild from
-  # a few advertisements, a stale strike count would silently suppress a device
-  # that has since been power-cycled or replaced, and the addresses in question
-  # are mostly private ones that rotate anyway. Strikes are dropped outright when
-  # a device is marked offline (Device.mark_old_devices_offline), so a device that
-  # goes away and comes back starts clean.
+  # The rules, applied each time a device is seen (#ask):
   #
-  # THREADING: the result thread records connectability and forgets offline
-  # devices; the discovery thread records strikes and reads both. Every access
-  # goes through the mutex.
+  #   * A request that succeeded is due again after info_scan_rate. Nothing but a
+  #     success starts that wait.
+  #   * One that failed, or that our own side refused, is due again after
+  #     FAILED_RETRY_INTERVAL. Nothing is queued for it: the device has to be seen
+  #     again, since one that has left is not worth radio time. The Runner makes
+  #     one exception, for classic devices.
+  #   * One that never got its turn is due at once.
+  #   * STRIKE_LIMIT failures in a row and the request is given up until the
+  #     device goes offline.
+  #   * A device already waiting for its connection is not asked for twice.
+  #
+  # Whoever takes a device off a queue must report how that ended, with one of
+  # failed, refused, missed_turn, dropped, link_ended or, for :info, succeeded.
+  # Without that the device stays waiting until it goes offline.
+  #
+  # Connectability is kept here too. A device advertising ADV_NONCONN_IND or
+  # ADV_SCAN_IND cannot accept a connection at all. Measured over a 47 hour run:
+  # 733 of 1329 addresses we attempted had never once advertised as connectable,
+  # about 27% of all direct connects. Gated by the connect_to_nonconnectable
+  # config. The same run had a device that did advertise as connectable and
+  # answered none of 107 connects, 42% of all the run's connect errors, which
+  # nothing but our own history could predict: hence the strikes.
+  #
+  # Nothing here is persisted on purpose. A stale strike would silently suppress
+  # a device that has since been power-cycled or replaced, and most of these
+  # addresses are private ones that rotate anyway.
+  #
+  # THREADING: the result thread asks, records connectability and forgets offline
+  # devices; the discovery thread reports how connects ended; the HciCommand
+  # reader reports version reads; the GATT scanner's callers and Walk threads
+  # report Walks. Every access goes through the mutex.
   module ConnectTracker
-    # Consecutive failed connects before we stop attempting an address. Three, so
-    # a device gets two retries past a first failure before being written off -
-    # single failures are common and usually transient (the device stopped
-    # advertising, the controller was busy).
+    # Failures in a row before a request is given up. Three, so a device gets two
+    # retries past a first failure: single ones are common and usually transient.
     STRIKE_LIMIT = 3
 
-    # Minimum seconds before re-queueing a device whose last connect FAILED.
-    #
-    # Those retries must not wait the full info_scan_rate (default 600s). Two
-    # reasons, both measured:
-    #   * A first failure is usually transient, and 600s later the device may be
-    #     gone. In a 47 hour run the gap between consecutive failures of the same
-    #     address was min 571s / median 617s - i.e. exactly info_scan_rate, so
-    #     every retry in that run was paying the full success cadence.
-    #   * Most of these addresses are private and rotate (RPA default ~15 min), so
-    #     a 600s wait often means the retry lands after the identity we wanted has
-    #     already changed. We never actually got a second attempt at that device.
-    #
-    # Only safe BECAUSE of STRIKE_LIMIT: prompt retries are bounded at three
-    # attempts, so a device resolves in ~30s instead of ~30 minutes, rather than
-    # being hammered forever.
-    FAILED_RETRY_INTERVAL = 15
+    # Seconds from the end of a failed attempt until the next may be asked for.
+    # Only keeps a device that fails at once from being tried in a hot loop.
+    FAILED_RETRY_INTERVAL = 5
 
     # Missed turns that add up to one strike. A device that is present and never
     # answers uses up radio time each round, so it must be written off in a
     # crowd too, only later.
     MISSED_TURNS_PER_STRIKE = 3
 
+    # Seconds without a sighting after which a waiting LE device is taken to have
+    # left. Longer than the time between two whole discovery passes
+    # (Runner::FULL_PASS_INTERVAL and Mgmt::FULL_PASS), so one that is still
+    # here will have been seen.
+    GONE_AFTER = 60
+
+    REQUESTS = %i[version gatt info].freeze
+
+    # Seconds between two looks for records nothing needs any more.
+    PRUNE_INTERVAL = 60
+
+    MONOTONIC = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+    # What is known of one request to one device.
+    Request = Struct.new(:strikes, :missed, :succeeded_at) do
+      def given_up?
+        strikes >= STRIKE_LIMIT
+      end
+    end
+
+    # One device on one transport. +asked+ is the request its connection was
+    # asked for, nil when it is not waiting for one.
+    Entry = Struct.new(:connectable, :nonconnectable, :seen_at, :asked, :asked_at, :failed_at, :walking,
+                       :skip_noted, :forgotten, :requests)
+
     @mutex = Mutex.new
-    # address => { connectable: bool_seen, nonconnectable: bool_seen, strikes: n }
-    @devices = {}
-    @nonconnectable_skipped = 0
-    @struck_out_skipped     = 0
+    @clock = MONOTONIC
 
     class << self
-      attr_reader :nonconnectable_skipped, :struck_out_skipped
+      # -> Float monotonic seconds; tests inject a fake.
+      attr_writer :clock
+      attr_reader :nonconnectable_skipped
+
+      # The LE device was seen. Returns what to connect to it for, :version or
+      # :gatt, after noting that it waits for that connection, or nil when there
+      # is nothing to do.
+      #
+      # +gatt+ says whether walks are done at all. +hash_retry+ is the GATT
+      # tracker's one early connection, which is due whatever the strikes.
+      def ask_le(address, gatt: false, hash_retry: false)
+        ask(address, :le) do |entry|
+          next if entry.walking || !connectable_enough?(address, entry)
+          version, walk = entry.requests.values_at(:version, :gatt)
+          next if version.given_up?
+          next :version if version.succeeded_at.nil?
+          walk_fresh = fresh?(walk)
+          if fresh?(version)
+            :gatt if gatt && !walk_fresh && (hash_retry || !walk.given_up?)
+          elsif !(gatt && walk_fresh)
+            # A walk ends seconds after the version read on its connection.
+            # Waiting for both to be due keeps them on one.
+            :version
+          end
+        end
+      end
+
+      # The classic device was seen: :info when it is to be asked, or nil.
+      def ask_info(address)
+        ask(address, :classic) do |entry|
+          info = entry.requests[:info]
+          :info unless info.given_up? || fresh?(info)
+        end
+      end
+
+      # +request+ was answered. Starts its info_scan_rate wait.
+      def succeeded(address, request)
+        update(address, request) do |entry|
+          record = entry.requests[request]
+          record.strikes = record.missed = 0
+          record.succeeded_at = now
+          @counters[request][:succeeded] += 1
+          release(entry) if request == :info
+        end
+        nil
+      end
+
+      # The attempt was made and failed. Returns the failures in a row of the
+      # request it was made for. +retrying+ keeps the device waiting, for a
+      # caller that will try once more by itself.
+      def failed(address, transport = :le, retrying: false)
+        update(address, transport) do |entry|
+          record = strike(entry, entry.asked || (transport == :le ? :version : :info))
+          entry.failed_at = now
+          release(entry) unless retrying
+          record.strikes
+        end
+      end
+
+      # Our own side refused before the device was asked: no slot, or an Add
+      # Device error. Says nothing about the device, but comes back at once, so
+      # the next try waits as after a failure.
+      def refused(address, transport = :le)
+        update(address, transport) do |entry|
+          entry.failed_at = now
+          release(entry)
+        end
+        nil
+      end
+
+      # The round ended without this device getting its turn: the controller
+      # makes one LE connection at a time and was busy with others.
+      def missed_turn(address, transport = :le)
+        update(address, transport) do |entry|
+          record = entry.requests[entry.asked || :version]
+          record.missed += 1
+          strike(entry, entry.asked || :version) if record.missed >= MISSED_TURNS_PER_STRIKE
+          release(entry)
+        end
+        nil
+      end
+
+      # Taken off its queue untried.
+      def dropped(address, transport = :le)
+        update(address, transport) { |entry| release(entry) }
+        nil
+      end
+
+      # The LE link asked for came up and we are done with it. Whether it was of
+      # use is known by now: without the version it was asked for it failed. One
+      # asked for a walk that never started (the scanner was full, or had no use
+      # for it) only waits a moment.
+      def link_ended(address)
+        update(address, :le) do |entry|
+          request = entry.asked or next
+          if request == :version && (entry.requests[:version].succeeded_at || -1) < entry.asked_at
+            strike(entry, :version)
+            entry.failed_at = now
+          elsif request == :gatt && !entry.walking && (entry.requests[:gatt].succeeded_at || -1) < entry.asked_at
+            entry.failed_at = now if (entry.failed_at || -1) < entry.asked_at
+          end
+          release(entry)
+        end
+        nil
+      end
+
+      # A GATT Walk of the address is running: its link is still in use.
+      def walk_started(address)
+        update(address, :le) { |entry| entry.walking = true }
+        nil
+      end
+
+      # The Walk is over. +result+ is :succeeded, :failed, or :retry for one that
+      # is owed another connection without counting as a failure.
+      def walk_ended(address, result)
+        update(address, :le) do |entry|
+          entry.walking = nil
+          record = entry.requests[:gatt]
+          if result == :succeeded
+            record.strikes = record.missed = 0
+            record.succeeded_at = now
+            @counters[:gatt][:succeeded] += 1
+          else
+            strike(entry, :gatt) if result == :failed
+            entry.failed_at = now
+          end
+        end
+        nil
+      end
+
+      # Has a waiting LE device not been seen for so long that it must have left?
+      def gone?(address)
+        @mutex.synchronize do
+          entry = @devices[key(address, :le)]
+          !!entry&.seen_at && now - entry.seen_at >= GONE_AFTER
+        end
+      end
+
+      # The one of +addresses+ (LE) that was not seen for the longest time.
+      def least_recently_seen(addresses)
+        @mutex.synchronize do
+          addresses.min_by { |address| @devices[key(address, :le)]&.seen_at || -Float::INFINITY }
+        end
+      end
 
       # Record what one advertisement said about connectability. +connectable+ is
       # true, false, or nil when the advertisement carried no opinion (a scan
@@ -76,14 +238,10 @@ module BlueHydra
       # ignored rather than recorded as "not connectable".
       def record_connectable(address, connectable)
         return if address.nil? || connectable.nil?
-        @mutex.synchronize do
-          entry = (@devices[address] ||= new_entry)
-          if connectable
-            entry[:connectable] = true
-          else
-            entry[:nonconnectable] = true
-          end
+        update(address, :le) do |entry|
+          connectable ? entry.connectable = true : entry.nonconnectable = true
         end
+        nil
       end
 
       # true when this address has told us it is not connectable and has NEVER
@@ -95,113 +253,64 @@ module BlueHydra
       # device, if it never actually connects, is caught by the strike rule
       # instead - which is the signal that does not care what it advertised.
       def unconnectable?(address)
-        @mutex.synchronize do
-          entry = @devices[address]
-          !!(entry && entry[:nonconnectable] && !entry[:connectable])
-        end
+        connectable(address) == false
       end
 
       # nil when we have never seen an advertisement that said either way, so
       # callers can distinguish "not connectable" from "do not know yet".
       def connectable(address)
         @mutex.synchronize do
-          entry = @devices[address]
+          entry = @devices[key(address, :le)]
           next nil unless entry
-          next true  if entry[:connectable]
-          next false if entry[:nonconnectable]
+          next true  if entry.connectable
+          next false if entry.nonconnectable
           nil
         end
       end
 
-      # Count one failed connect. Returns the new consecutive-failure count.
-      def strike(address)
-        return 0 if address.nil?
-        @mutex.synchronize do
-          entry = (@devices[address] ||= new_entry)
-          entry[:missed]   = 0
-          entry[:strikes] += 1
-        end
+      def strikes(address, request = :version)
+        peek(address, request) { |entry| entry.requests[request].strikes } || 0
       end
 
-      # The round ended without this device getting its turn: the controller
-      # makes one LE connection at a time and was busy with others. Asked for
-      # again on FAILED_RETRY_INTERVAL.
-      def missed_turn(address)
-        return if address.nil?
+      def given_up?(address, request = :version)
+        !!peek(address, request) { |entry| entry.requests[request].given_up? }
+      end
+
+      def waiting?(address, transport = :le)
+        !!peek(address, transport, &:asked)
+      end
+
+      # request => addresses it is given up for.
+      def given_up
         @mutex.synchronize do
-          entry = (@devices[address] ||= new_entry)
-          entry[:missed] += 1
-          if entry[:missed] >= MISSED_TURNS_PER_STRIKE
-            entry[:missed]   = 0
-            entry[:strikes] += 1
+          REQUESTS.to_h do |request|
+            [request, @devices.select { |_, entry| entry.requests[request]&.given_up? }.map { |(_, address), _| address }]
           end
         end
       end
 
-      # A connect succeeded: the device is reachable after all, so the streak
-      # resets. Connectability observations are left alone - they are facts about
-      # what it advertised, not a running tally.
-      def success(address)
-        return if address.nil?
-        @mutex.synchronize do
-          entry = @devices[address]
-          entry[:strikes] = entry[:missed] = 0 if entry
-        end
+      # request => { asked:, succeeded:, failed:, given_up: } since the start.
+      # failed counts strikes, so three missed turns are one.
+      def counters
+        @mutex.synchronize { @counters.transform_values(&:dup) }
       end
 
-      def strikes(address)
-        @mutex.synchronize { (e = @devices[address]) ? e[:strikes] : 0 }
-      end
-
-      def struck_out?(address)
-        @mutex.synchronize do
-          entry = @devices[address]
-          !!(entry && entry[:strikes] >= STRIKE_LIMIT)
-        end
-      end
-
-      # true when this address is mid-streak: its last connect failed or missed
-      # its turn, and it has attempts left. Such a device is re-queued on FAILED_RETRY_INTERVAL instead
-      # of the full info_scan_rate (see Runner#push_to_queue).
-      #
-      # False once struck out, so a written-off device does not spin on the short
-      # interval - attempt? refuses it anyway, but there is no reason to keep
-      # enqueueing work that will be thrown away. Also false at zero strikes,
-      # which is both a device we have never failed on and one that has since
-      # succeeded (success resets the streak).
-      def retry_soon?(address)
-        @mutex.synchronize do
-          entry = @devices[address]
-          !!(entry && (entry[:strikes] > 0 || entry[:missed] > 0) && entry[:strikes] < STRIKE_LIMIT)
-        end
-      end
-
-      # Drop everything we know about an address. Called when a device is marked
-      # offline, so its strikes do not outlive the sighting that earned them.
+      # The device went offline: strikes and connectability do not outlive the
+      # sighting that earned them. A success does, so that one flapping at the
+      # edge of our range is not read again each time. The last sighting of one
+      # still on a queue is kept as well, for #gone?.
       def forget(address)
         return if address.nil?
-        @mutex.synchronize { @devices.delete(address) }
-      end
-
-      # Should we attempt a connect to this address at all? Returns true to
-      # attempt. Logs (debug) the reason for a skip and counts it, so a run can
-      # be audited afterwards without guessing.
-      def attempt?(address)
-        if !BlueHydra.config["connect_to_nonconnectable"] && unconnectable?(address)
-          @mutex.synchronize { @nonconnectable_skipped += 1 }
-          BlueHydra.logger.debug("connect_tracker: #{address} advertises non-connectable, skipping")
-          return false
+        @mutex.synchronize do
+          %i[le classic].each do |transport|
+            entry = @devices.delete(key(address, transport)) or next
+            next unless entry.asked || entry.walking || entry.requests.each_value.any? { |record| fresh?(record) }
+            kept = (@devices[key(address, transport)] = new_entry(transport))
+            kept.forgotten, kept.seen_at, kept.walking = true, entry.seen_at, entry.walking
+            entry.requests.each { |request, record| kept.requests[request].succeeded_at = record.succeeded_at }
+          end
+          prune
         end
-
-        if struck_out?(address)
-          @mutex.synchronize { @struck_out_skipped += 1 }
-          BlueHydra.logger.debug(
-            "connect_tracker: #{address} failed #{STRIKE_LIMIT} connects in a row, skipping"
-          )
-          return false
-        end
-
-        true
       end
 
       # size of the tracked set, for the specs and for a sanity check that this
@@ -213,17 +322,106 @@ module BlueHydra
       # test hook only
       def reset!
         @mutex.synchronize do
-          @devices = {}
+          @clock     = MONOTONIC
+          @devices   = {} # [transport, address] => Entry
+          @counters  = REQUESTS.to_h { |request| [request, { asked: 0, succeeded: 0, failed: 0, given_up: 0 }] }
+          @pruned_at = nil
           @nonconnectable_skipped = 0
-          @struck_out_skipped     = 0
         end
       end
 
       private
 
-      def new_entry
-        { connectable: false, nonconnectable: false, strikes: 0, missed: 0 }
+      # Everything below runs with the mutex held, or takes it.
+
+      def now
+        @clock.call
+      end
+
+      def transport_of(request)
+        case request
+        when :version, :gatt then :le
+        when :info           then :classic
+        else request
+        end
+      end
+
+      # A classic device is known by its UAP and LAP: ubertooth does not hear the
+      # rest of the address.
+      def key(address, transport)
+        [transport, transport == :classic ? address.split(":")[2, 4].join(":") : address]
+      end
+
+      def new_entry(transport)
+        requests = transport == :le ? %i[version gatt] : %i[info]
+        Entry.new(requests: requests.to_h { |request| [request, Request.new(0, 0)] })
+      end
+
+      def update(address, request)
+        return if address.nil?
+        transport = transport_of(request)
+        @mutex.synchronize { yield(@devices[key(address, transport)] ||= new_entry(transport)) }
+      end
+
+      def peek(address, request)
+        @mutex.synchronize { (entry = @devices[key(address, transport_of(request))]) && yield(entry) }
+      end
+
+      def ask(address, transport)
+        update(address, transport) do |entry|
+          entry.seen_at   = now
+          entry.forgotten = nil
+          next if entry.asked || (entry.failed_at && now - entry.failed_at < FAILED_RETRY_INTERVAL)
+          request = yield(entry) or next
+          entry.asked, entry.asked_at = request, now
+          @counters[request][:asked] += 1
+          request
+        end
+      end
+
+      def release(entry)
+        entry.asked = entry.asked_at = nil
+      end
+
+      def fresh?(record)
+        !record.succeeded_at.nil? && now - record.succeeded_at < rate
+      end
+
+      def rate
+        BlueHydra.config["info_scan_rate"].to_i
+      end
+
+      def strike(entry, request)
+        record = entry.requests[request]
+        record.missed   = 0
+        record.strikes += 1
+        @counters[request][:failed]   += 1
+        @counters[request][:given_up] += 1 if record.strikes == STRIKE_LIMIT
+        record
+      end
+
+      def connectable_enough?(address, entry)
+        return true if BlueHydra.config["connect_to_nonconnectable"] || entry.connectable || !entry.nonconnectable
+        unless entry.skip_noted
+          entry.skip_noted = true
+          @nonconnectable_skipped += 1
+          BlueHydra.logger.debug("connect_tracker: #{address} advertises non-connectable, skipping")
+        end
+        false
+      end
+
+      # Drop what #forget kept, for its successes and for #gone?, once it is as
+      # old as info_scan_rate.
+      def prune
+        return if @pruned_at && now - @pruned_at < PRUNE_INTERVAL
+        @pruned_at = now
+        @devices.delete_if do |_, entry|
+          entry.forgotten && !entry.asked && !entry.walking && entry.requests.each_value.none? { |record| fresh?(record) } &&
+            now - (entry.seen_at || now - rate) >= rate
+        end
       end
     end
+
+    reset!
   end
 end

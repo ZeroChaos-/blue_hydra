@@ -1360,6 +1360,28 @@ describe BlueHydra::GattScanner do
       end
     end
 
+    describe "what ConnectTracker is told" do
+      let(:connects) { BlueHydra::ConnectTracker }
+
+      before { connects.reset! }
+      after  { connects.reset! }
+
+      described_class::OUTCOMES.each do |outcome|
+        it "#{outcome}: that the Walk ran and how it ended" do
+          allow(connects).to receive(:walk_started).and_call_original
+          allow(connects).to receive(:walk_ended).and_call_original
+          finish(start_walk(mac), report(outcome))
+          expect(connects).to have_received(:walk_started).with(mac).once
+          expected = case outcome
+                     when :complete, :partial, :protected, :unchanged, :refreshed then :succeeded
+                     when :"hash-retry" then :retry
+                     else :failed
+                     end
+          expect(connects).to have_received(:walk_ended).with(mac, expected).once
+        end
+      end
+    end
+
     describe "hash-retry" do
       # A complete Walk's hash, its finish record aged: the next Link reads
       # only the hash.

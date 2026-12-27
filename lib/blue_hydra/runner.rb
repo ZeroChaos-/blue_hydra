@@ -81,6 +81,11 @@ module BlueHydra
       # What scan_phase, connect_phase and pause_until_restored wait on: rung
       # for a queued LE info scan, a connection event and a controller restore.
       @discovery_wake = BlueHydra::WakeSignal.new
+      # Owned by the discovery thread: devices in le_pending and
+      # le_direct_pending that are wanted for a GATT walk only, and classic
+      # addresses waiting for their one retry, with the time it is due.
+      @gatt_only       = Set.new
+      @classic_retries = {}
     end
 
     # A callable taking nothing, run on a thread of its own when one of the
@@ -156,10 +161,7 @@ module BlueHydra
         # addresses - see BlueHydra::Mgmt.identity_address?), keyed by
         # address => mgmt address_type. Drained by the direct-connect phase.
         #
-        # Unlike le_pending these ARE dropped when the list overflows, oldest
-        # first: a private address is only valid until the device rotates it
-        # (typically every 15 minutes), so a stale entry is worthless while a
-        # fresh sighting is not.
+        # Unlike le_pending its length is limited (request_le_direct_connect).
         self.le_direct_pending = {}
 
         # Stunned
@@ -753,7 +755,7 @@ module BlueHydra
     def service_le_info_scans
       until le_info_scan_queue.empty?
         request = le_info_scan_queue.pop
-        request_leinfo(request[:address], request[:le_address_type])
+        request_leinfo(request[:address], request[:le_address_type], request[:reason])
       end
     end
 
@@ -961,8 +963,7 @@ module BlueHydra
     LE_DIRECT_CONNECT_PARALLEL = (BlueHydra.config["le_connect_parallel"] || 10).to_i
 
     # Cap on the direct-connect backlog. Devices rotate private addresses (often
-    # every 15 minutes), so a deep queue is mostly entries that have already gone
-    # stale; past this the oldest are dropped in favour of fresher sightings.
+    # every 15 minutes), so the end of a deep queue would be tried too late.
     LE_DIRECT_PENDING_LIMIT = 256
 
     # hcitool/l2ping connect errors that a controller reset may clear, as
@@ -987,11 +988,11 @@ module BlueHydra
     # is full (AUTO_CONNECT_LIMIT) the device waits in le_pending (a FIFO,
     # deduped by address) until a slot frees up. Devices already in the
     # auto-connect list are ignored (already being handled).
-    def request_leinfo(address, le_address_type)
-      # Single gate for BOTH LE paths (kernel auto-connect and direct connect):
-      # skip a device that advertises itself as non-connectable, and skip one that
-      # has failed STRIKE_LIMIT connects in a row. See BlueHydra::ConnectTracker.
-      return unless BlueHydra::ConnectTracker.attempt?(address)
+    #
+    # +reason+ is what the connection is for (ConnectTracker.ask_le). One wanted
+    # only for a GATT walk lets every device without a version go first.
+    def request_leinfo(address, le_address_type, reason = :version)
+      reason == :gatt ? @gatt_only.add(address) : @gatt_only.delete(address)
 
       unless BlueHydra::Mgmt.identity_address?(address, mgmt_le_address_type(le_address_type))
         request_le_direct_connect(address, le_address_type)
@@ -999,24 +1000,38 @@ module BlueHydra
       end
 
       return if self.auto_connect_list.key?(address)
-      # Hash keeps insertion order (FIFO) and dedupes by address; re-requests
-      # just refresh the stored address type without losing queue position.
+      # Hash keeps insertion order (FIFO) and dedupes by address.
       self.le_pending[address] = le_address_type
       fill_auto_connect
     end
 
-    # Queue a private-address LE device for a direct connect. Deduped by address;
-    # a re-sighting refreshes position (delete + re-insert) because a fresher
-    # sighting is more likely to still be at that address. Over LE_DIRECT_PENDING_
-    # LIMIT the oldest entry is dropped - see le_direct_pending.
+    # Queue a private-address LE device for a direct connect. When
+    # LE_DIRECT_PENDING_LIMIT devices are waiting, the one not seen for the
+    # longest time makes room: it is the likeliest to be out of range. The one
+    # waiting longest is about to be tried.
     def request_le_direct_connect(address, le_address_type)
-      self.le_direct_pending.delete(address)
-      self.le_direct_pending[address] = mgmt_le_address_type(le_address_type)
-
-      while self.le_direct_pending.size > LE_DIRECT_PENDING_LIMIT
-        stale = self.le_direct_pending.keys.first
-        self.le_direct_pending.delete(stale)
+      if self.le_direct_pending.size >= LE_DIRECT_PENDING_LIMIT && !self.le_direct_pending.key?(address)
+        out = BlueHydra::ConnectTracker.least_recently_seen(self.le_direct_pending.keys)
+        self.le_direct_pending.delete(out)
+        @gatt_only.delete(out)
+        BlueHydra::ConnectTracker.dropped(out)
         BlueHydra::CliUserInterfaceTracker.increment_le_direct_dropped_count
+      end
+      self.le_direct_pending[address] = mgmt_le_address_type(le_address_type)
+    end
+
+    # The next [address, address type] to connect to from le_pending or
+    # le_direct_pending, or nil: the one that has waited longest, those that
+    # still lack a version first. A device not seen for a while has left, and is
+    # dropped here; it is asked for again if it is seen.
+    def take_waiting(pending)
+      until pending.empty?
+        address = pending.each_key.find { |waiting| !@gatt_only.include?(waiting) } || pending.each_key.first
+        type    = pending.delete(address)
+        @gatt_only.delete(address)
+        return [address, type] unless BlueHydra::ConnectTracker.gone?(address)
+        BlueHydra::ConnectTracker.dropped(address)
+        BlueHydra::CliUserInterfaceTracker.increment_le_gone_count
       end
     end
 
@@ -1026,10 +1041,8 @@ module BlueHydra
     # are removed event-driven during the CONNECT phase, not by aging here.
     def fill_auto_connect
       return if @hold_connects || @auto_connect_waits
-      while self.auto_connect_list.size < CONNECT_PENDING_LIMIT && !self.le_pending.empty?
-        address         = self.le_pending.keys.first
-        le_address_type = self.le_pending.delete(address)
-        add_to_auto_connect(address, le_address_type)
+      while self.auto_connect_list.size < CONNECT_PENDING_LIMIT && (waiting = take_waiting(self.le_pending))
+        add_to_auto_connect(*waiting)
       end
     end
 
@@ -1045,7 +1058,7 @@ module BlueHydra
     # propagated out of scan_phase as "Discovery loop crashed: mgmt: timed out
     # awaiting reply to opcode 0x0033" and cost a 20s sleep plus a restart of the
     # cycle for one slow device. The address is not re-queued: like a
-    # non-success status it is re-requested on the next info_scan_rate cycle.
+    # non-success status it is asked for again when next seen.
     # Any other exception still reaches the discovery loop's handler.
     def add_to_auto_connect(address, le_address_type)
       addr_type = mgmt_le_address_type(le_address_type)
@@ -1061,6 +1074,7 @@ module BlueHydra
           "mgmt add device for #{address} timed out after " \
           "#{BlueHydra::Mgmt::DEFAULT_TIMEOUT}s awaiting the kernel's reply; skipping it this cycle"
         )
+        BlueHydra::ConnectTracker.refused(address)
         return
       end
       if status == BlueHydra::Mgmt::STATUS_SUCCESS
@@ -1073,15 +1087,16 @@ module BlueHydra
         @auto_connect_mirror_mutex.synchronize { @auto_connect_mirror[address] = addr_type }
         BlueHydra::CliUserInterfaceTracker.increment_auto_connect_added_count
       else
-        # a mgmt-level add failure is logged and not re-queued (it would be
-        # re-requested next info_scan_rate cycle anyway); the pending-queue hold
-        # is only for the capacity case, which fill_auto_connect handles.
+        # a mgmt-level add failure is logged and not re-queued (it is asked for
+        # again when next seen); the pending-queue hold is only for the capacity
+        # case, which fill_auto_connect handles.
         #
         # INVALID_PARAMS here should now be unreachable: request_leinfo routes
         # non-identity addresses to the direct-connect path instead of letting
         # them reach Add Device. If it shows up again, the address classifier and
         # the kernel have diverged.
         BlueHydra::CliUserInterfaceTracker.increment_auto_connect_add_failed_count
+        BlueHydra::ConnectTracker.refused(address)
         BlueHydra.logger.error("mgmt add device failed for #{address} (status #{BlueHydra::Mgmt.status_label(status)})")
       end
     end
@@ -1211,7 +1226,6 @@ module BlueHydra
         when :connected
           entry[:connected] = true
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_connected_count
-          BlueHydra::ConnectTracker.success(address)
         when :disconnected
           # queries done for this device -> remove now, beating any timeout
           #
@@ -1222,10 +1236,11 @@ module BlueHydra
           # capture - 1073 adds, 930 disconnects of tracked devices, zero of them
           # for a device that had not connected first, and the three counters
           # summed to exactly 1073.
+          BlueHydra::ConnectTracker.link_ended(address)
           remove_from_auto_connect(address)
         when :failed
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_failed_count
-          BlueHydra::ConnectTracker.strike(address)
+          BlueHydra::ConnectTracker.failed(address)
           remove_from_auto_connect(address)
         end
       end
@@ -1259,13 +1274,15 @@ module BlueHydra
         # Unless the controller dropped since the add: the kernel's list went
         # with it, so the device was never given its chance. That is counted
         # apart as lost, and is no evidence about the device.
-        next if entry[:connected]
-        if lost_with_controller?(entry)
+        if entry[:connected]
+          BlueHydra::ConnectTracker.link_ended(address)
+        elsif lost_with_controller?(entry)
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_lost_count
+          BlueHydra::ConnectTracker.dropped(address)
         else
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_timeout_count
           if connects_went_quiet?
-            BlueHydra::ConnectTracker.strike(address)
+            BlueHydra::ConnectTracker.failed(address)
           else
             BlueHydra::ConnectTracker.missed_turn(address)
           end
@@ -1326,11 +1343,8 @@ module BlueHydra
         off_for  = mgmt ? mgmt.discovery_off_for : 0.0
         deadline = Time.now + [DISCOVERY_OFF_BUDGET - off_for, 0.5].max
 
-        batch    = next_le_direct_batch
         batches += 1
-        results  = le_connect.connect_batch(batch, deadline) { self.le_direct_pending.shift }
-        devices += results.size
-        record_le_direct_results(results)
+        devices += run_le_direct_batch(deadline)
       end
 
       # Instrumentation: the on-device capture showed windows far longer than this
@@ -1466,7 +1480,13 @@ module BlueHydra
     # are captured, stdout is not (what matters reaches btmon). Tried once
     # without a reset, and reset and retried only if the connection itself
     # failed (stage B).
+    #
+    # A first failure is tried once more by itself (queue_classic_retries): a
+    # discoverable device may not turn up in the next inquiries.
     def run_classic_info_scan(command)
+      address  = command[:address]
+      reported = false
+      answered = nil
       # stop scanning before the classic connection (stage C will revisit
       # whether classic connects actually need this).
       disable_scan_before_connect
@@ -1476,7 +1496,17 @@ module BlueHydra
         # Present at start (start_discovery_thread checks), so removed or made
         # unexecutable since.
         hcitool_missing_fatal(result[:stderr]) if BlueHydra::Command.not_run?(result)
+        answered = result[:exit_code] == 0
         result[:stderr]
+      end
+
+      reported = true
+      if answered
+        BlueHydra::ConnectTracker.succeeded(address, :info)
+      else
+        first = BlueHydra::ConnectTracker.strikes(address, :info).zero?
+        BlueHydra::ConnectTracker.failed(address, :classic, retrying: first)
+        @classic_retries[address] = Time.now + BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL if first
       end
 
       return unless info_errors
@@ -1489,6 +1519,17 @@ module BlueHydra
         info_errors.split("\n").each do |ln|
           BlueHydra.logger.error(ln)
         end
+      end
+    ensure
+      BlueHydra::ConnectTracker.dropped(address, :classic) unless reported
+    end
+
+    # Put classic devices whose one retry is due back on info_scan_queue.
+    def queue_classic_retries
+      due = @classic_retries.select { |_, at| at <= Time.now }.keys
+      due.each do |address|
+        @classic_retries.delete(address)
+        info_scan_queue.push({command: :info, address: address})
       end
     end
 
@@ -1549,15 +1590,29 @@ module BlueHydra
       exit 1
     end
 
-    # Take up to LE_DIRECT_CONNECT_PARALLEL entries off the front of the backlog
-    # (oldest sighting first). Removing them up front means a device that is
-    # still around simply gets re-queued by its next advertisement, rather than
-    # being retried forever from the queue.
+    # Connect to one batch from the backlog, refilled from it as connects end, and
+    # return how many devices that was. Whatever ends it, no device that was taken
+    # off the backlog may stay behind as waiting.
+    def run_le_direct_batch(deadline)
+      taken   = next_le_direct_batch
+      results = {}
+      return 0 if taken.empty?
+      results = le_connect.connect_batch(taken.dup, deadline) do
+        take_waiting(self.le_direct_pending)&.tap { |address, type| taken[address] = type }
+      end
+      record_le_direct_results(results)
+      results.size
+    ensure
+      (taken.keys - results.keys).each { |address| BlueHydra::ConnectTracker.dropped(address) }
+    end
+
+    # Take up to LE_DIRECT_CONNECT_PARALLEL entries off the backlog. A device
+    # that is still around is asked for again when it is next seen, rather than
+    # being retried from the queue.
     def next_le_direct_batch
       batch = {}
-      while batch.size < LE_DIRECT_CONNECT_PARALLEL && !self.le_direct_pending.empty?
-        address        = self.le_direct_pending.keys.first
-        batch[address] = self.le_direct_pending.delete(address)
+      while batch.size < LE_DIRECT_CONNECT_PARALLEL && (waiting = take_waiting(self.le_direct_pending))
+        batch.store(*waiting)
       end
       batch
     end
@@ -1576,7 +1631,7 @@ module BlueHydra
         case outcome
         when :connected
           BlueHydra::CliUserInterfaceTracker.increment_le_direct_connected_count
-          BlueHydra::ConnectTracker.success(address)
+          BlueHydra::ConnectTracker.link_ended(address)
         when :abandoned
           BlueHydra::CliUserInterfaceTracker.increment_le_direct_abandoned_count
           # deliberately NOT a strike: we ran out of budget and stopped waiting,
@@ -1595,6 +1650,7 @@ module BlueHydra
           # which is the LOCAL controller refusing because it has no slot left.
           # We never got as far as asking the device, so this is no evidence
           # about it; striking would write off devices for the Walks' held Links.
+          BlueHydra::ConnectTracker.refused(address)
           BlueHydra.logger.debug("le_connect: #{address} -> conn_limit (controller connection limit)")
         when :error
           # Kept apart from unreachable deliberately. An error is a local socket
@@ -1603,11 +1659,11 @@ module BlueHydra
           # bug for a whole device run: every connect was reported "failed" while
           # the links were actually coming up fine.
           BlueHydra::CliUserInterfaceTracker.increment_le_direct_error_count
-          BlueHydra::ConnectTracker.strike(address)
+          BlueHydra::ConnectTracker.failed(address)
           BlueHydra.logger.debug("le_connect: #{address} -> error")
         else
           BlueHydra::CliUserInterfaceTracker.increment_le_direct_failed_count
-          BlueHydra::ConnectTracker.strike(address)
+          BlueHydra::ConnectTracker.failed(address)
           BlueHydra.logger.debug("le_connect: #{address} -> #{outcome}")
         end
       end
@@ -1793,6 +1849,7 @@ module BlueHydra
               # progress for the power cycle to interrupt. Restores the clean
               # controller state classic connects benefit from (same rationale
               # as the pre-discovery reset).
+              queue_classic_retries
               unless info_scan_queue.empty? && l2ping_queue.empty?
                 hci_reset
               end
@@ -2024,69 +2081,37 @@ module BlueHydra
       end
     end
 
-    # pre-processing
+    # A device was seen: queue it for a connection if there is anything to ask
+    # it that has not succeeded within info_scan_rate, failed a moment ago or
+    # failed too often. BlueHydra::ConnectTracker holds those rules, and from
+    # here on the device as waiting, until the discovery thread reports how the
+    # connection ended.
     def push_to_queue(mode, address, le_address_type = nil)
+      return unless BlueHydra.info_scan && BlueHydra.config["info_scan_rate"].to_i > 0
+
       case mode
       when :classic
-        command = :info
-        queue   = info_scan_queue
         # use uap_lap for tracking classic devices
-        track_addr = address.split(":")[2,4].join(":")
+        track_addr = address.split(":")[2,4]
 
         # do not send local adapter to be scanned y(>_<)y
-        return if track_addr == BlueHydra::LOCAL_ADAPTER_ADDRESS.split(":")[2,4].join(":")
+        return if track_addr == BlueHydra::LOCAL_ADAPTER_ADDRESS.split(":")[2,4]
+        return unless BlueHydra::ConnectTracker.ask_info(address)
+        info_scan_queue.push({command: :info, address: address, le_address_type: le_address_type})
       when :le
-        command = :leinfo
+        # do not send local adapter to be scanned y(>_<)y
+        return if address == BlueHydra::LOCAL_ADAPTER_ADDRESS
+        reason = BlueHydra::ConnectTracker.ask_le(address, gatt: !gatt_scanner.nil?,
+                                                  hash_retry: BlueHydra::GattTracker.hash_retry_connect_due?(address))
+        return unless reason
+        # The flag is spent here, so a retry connection that never yields a Walk
+        # is not asked for again.
+        BlueHydra::GattTracker.hash_retry_connect_issued(address)
         # LE goes on its own queue, serviced during discovery (auto-connect
         # wants scanning on), separate from the classic queue which is drained
         # in a discovery-off phase.
-        queue      = le_info_scan_queue
-        track_addr = address
-
-        # do not send local adapter to be scanned y(>_<)y
-        return if address == BlueHydra::LOCAL_ADAPTER_ADDRESS
-      end
-
-      # only scan if the info scan rate timeframe has elapsed. info_scan_rate is
-      # in SECONDS (matching its documented unit and default), applied directly -
-      # no minutes conversion.
-      self.query_history[track_addr] ||= {}
-      last_info = self.query_history[track_addr][mode].to_i
-      return unless BlueHydra.info_scan && BlueHydra.config["info_scan_rate"].to_i > 0
-
-      # A device whose last connect FAILED does not wait the full info_scan_rate
-      # to be tried again. The stamp above is written when a scan is ENQUEUED, not
-      # when it succeeds, so without this a single failed connect costs the device
-      # the entire success cadence (600s by default) before anyone looks at it
-      # again - and for the private addresses that dominate this path, the address
-      # itself has likely rotated by then, so that retry never reaches the device
-      # we were after. Bounded by ConnectTracker::STRIKE_LIMIT, which is what
-      # keeps a short interval from becoming a spin.
-      #
-      # Scoped to :le on purpose. Every strike in the tracker comes from an LE
-      # connect attempt, and the tracker is keyed on the full address, so a
-      # dual-mode device's LE failures would otherwise shorten its CLASSIC cadence
-      # as well - and a failed LE connect is no evidence at all about whether the
-      # device answers a classic page. Classic gets its own accounting if and when
-      # TODO item 13 extends strikes to it.
-      #
-      # A GATT Walk that expected a Database Hash and could not read it asks
-      # for one early Link too (GattTracker.request_hash_retry), so the retry
-      # does not wait a whole info_scan_rate. The flag is spent when the
-      # address is enqueued, so a retry Link that never yields a Walk cannot
-      # keep the short interval.
-      interval = if mode == :le && (BlueHydra::ConnectTracker.retry_soon?(address) ||
-                                    BlueHydra::GattTracker.hash_retry_connect_due?(address))
-                   BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL
-                 else
-                   BlueHydra.config["info_scan_rate"].to_i
-                 end
-
-      if (Time.now.to_i - interval) >= last_info
-        queue.push({command: command, address: address, le_address_type: le_address_type})
-        self.query_history[track_addr][mode] = Time.now.to_i
-        BlueHydra::GattTracker.hash_retry_connect_issued(address) if mode == :le
-        @discovery_wake.ring if mode == :le
+        le_info_scan_queue.push({command: :leinfo, address: address, le_address_type: le_address_type, reason: reason})
+        @discovery_wake.ring
       end
     end
 
@@ -2485,7 +2510,7 @@ module BlueHydra
                 #
                 # Done for every result rather than only the ones we are about to
                 # scan, so the observation still accumulates while a device sits
-                # inside its info_scan_rate cooldown.
+                # inside its info_scan_rate wait.
                 #
                 # This reads the raw per-chunk values, which is why it is not
                 # replaced by device.le_connectable: the column holds the

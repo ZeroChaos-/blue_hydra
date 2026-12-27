@@ -406,40 +406,40 @@ describe "GATT re-walk policy" do
       runner.info_scan_queue    = Queue.new
     end
 
-    # pretend the last enqueue in +mode+ happened +ago+ seconds back
-    def stamp(ago, mode = :le)
-      key = mode == :le ? address : address.split(":")[2, 4].join(":")
-      runner.query_history[key] = { mode => Time.now.to_i - ago }
+    # The version was read and the walk ended hash-retry, +ago+ seconds back.
+    def read(ago)
+      connects = BlueHydra::ConnectTracker
+      at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      connects.clock = -> { at - ago }
+      connects.succeeded(address, :version)
+      connects.walk_ended(address, :retry)
+      connects.clock = connects::MONOTONIC
+    end
+
+    before do
+      allow(runner).to receive(:gatt_scanner).and_return(double("scanner"))
     end
 
     it "enqueues a pending hash retry after FAILED_RETRY_INTERVAL, once" do
       tracker.request_hash_retry(address)
-      stamp(retry_interval + 1)
+      read(retry_interval - 1)
       runner.push_to_queue(:le, address, "Random")
+      expect(runner.le_info_scan_queue).to be_empty
 
+      read(retry_interval + 1)
+      runner.push_to_queue(:le, address, "Random")
       expect(runner.le_info_scan_queue.size).to eq(1)
+      expect(runner.le_info_scan_queue.pop).to include(address: address, reason: :gatt)
       expect(tracker.hash_retry_connect_due?(address)).to be(false)
 
-      stamp(retry_interval + 1)
       runner.push_to_queue(:le, address, "Random")
-      expect(runner.le_info_scan_queue.size).to eq(1)
-    end
-
-    it "keeps the full cadence once the device has been forgotten" do
-      tracker.request_hash_retry(address)
-      tracker.forget(address)
-      stamp(retry_interval + 1)
-      runner.push_to_queue(:le, address, "Random")
-
       expect(runner.le_info_scan_queue).to be_empty
     end
 
-    it "leaves the classic cadence alone" do
+    it "is not spent by a classic info scan" do
       tracker.request_hash_retry(address)
-      stamp(retry_interval + 1, :classic)
       runner.push_to_queue(:classic, address)
-
-      expect(runner.info_scan_queue).to be_empty
+      expect(runner.info_scan_queue.size).to eq(1)
       expect(tracker.hash_retry_connect_due?(address)).to be(true)
     end
   end
