@@ -158,9 +158,7 @@ describe "BlueHydra::Runner event-driven waits" do
 
   it "scan_phase gives the auto-connect list every other cycle while private addresses are waiting" do
     stub_const("BlueHydra::Runner::MIN_SCAN_TIME", 0)
-    BlueHydra::Runner::LE_DIRECT_CONNECT_PARALLEL.times do |n|
-      runner.le_direct_pending["7A:00:00:00:00:%02X" % n] = BlueHydra::Mgmt::LE_RANDOM
-    end
+    BlueHydra::Runner::LE_DIRECT_CONNECT_PARALLEL.times { |n| runner.request_leinfo("7A:00:00:00:00:%02X" % n, "Random") }
     runner.le_pending[address] = "Public"
     runner.scan_phase(30)
     expect(runner.auto_connect_list).to be_empty

@@ -114,6 +114,10 @@ devices that are no longer seen.
   one per classic device (`Runner#queue_classic_retries`), since a discoverable
   device may not turn up in the next inquiry, and the one early connection for an
   unreadable GATT Database Hash.
+- No read is repeated while a device in range still lacks its first one
+  (`ConnectTracker.first_read_wanted?`), LE or classic, since they share the
+  radio. Whatever keeps a device unread without a strike must end that wait some
+  other way (`FRUITLESS_LIMIT`), or it holds back every repeat.
 - `ask_le` and `ask_info` mark the device as waiting. Every way off a queue has
   to report an outcome, exceptions included, or the device is not asked again
   until it goes offline.
@@ -391,8 +395,10 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   btmon, which resolves handles itself; `handle-unmapped` climbs only for links
   that were up before btmon started.
 - requests: `asked` = `ok` + `failed` + missed turns, refusals and drops, per
-  request type. `failed` counts strikes, so `version ok` can exceed what was
-  asked for it: every link reads a version, whatever it was raised for.
+  request type. `repeats` is how many of `ok` were not the device's first; read
+  it before calling a steady `ok` progress. `failed` counts strikes, so
+  `version ok` can exceed what was asked for it: every link reads a version,
+  whatever it was raised for.
   A request given up is tried again `GIVEN_UP_RETRY` after its last failure.
   `given-up` climbing while devices stay online means the limit or
   `FAILED_RETRY_INTERVAL` is too tight. `gone` devices left the queue untried.

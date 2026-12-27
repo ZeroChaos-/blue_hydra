@@ -596,12 +596,13 @@ HELP
                    BlueHydra::GattScanner::COUNTERS.map { |name| "#{name}: #{counters[name]}" }.join(", ") +
                    ", name-unknown: #{BlueHydra::UuidNames.name_unknown_count}\n"
           lines += 1
-          # asked: connections wanted for it, failed: strikes against it, given
+          # asked: connections wanted for it, repeats: how many of ok were not
+          # the device's first, failed: strikes against it, given
           # up: devices past the limit. gone is LE devices not seen for a while
           # when their turn came.
           pbuff << "Requests: " +
                    BlueHydra::ConnectTracker.counters.map { |request, n|
-                     "#{request} asked: #{n[:asked]} ok: #{n[:succeeded]} failed: #{n[:failed]} given-up: #{n[:given_up]}"
+                     "#{request} asked: #{n[:asked]} ok: #{n[:succeeded]} repeats: #{n[:repeats]} failed: #{n[:failed]} given-up: #{n[:given_up]}"
                    }.join(", ") + ", gone: #{BlueHydra::CliUserInterfaceTracker.le_gone_count}\n"
           lines += 1
         end

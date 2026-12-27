@@ -87,7 +87,7 @@ describe BlueHydra::ConnectTracker do
       now[0] += rate - 1
       expect(described_class.ask_le(mac)).to be_nil
       now[0] += 1
-      expect(described_class.ask_le(mac)).to eq(:version)
+      expect(described_class.ask_le(mac)).to eq(:repeat)
     end
 
     it "waits FAILED_RETRY_INTERVAL from the end of a failed attempt" do
@@ -225,7 +225,9 @@ describe BlueHydra::ConnectTracker do
       now[0] += rate - 2
       expect(described_class.ask_le(mac, gatt: true)).to be_nil
       now[0] += 2
-      expect(described_class.ask_le(mac, gatt: true)).to eq(:version)
+      expect(described_class.ask_le(mac, gatt: true)).to eq(:repeat)
+      described_class.failed(mac)
+      expect(described_class.strikes(mac)).to eq(1)
     end
 
     it "stops connecting for the walk alone after three failures, but not for the version" do
@@ -236,7 +238,9 @@ describe BlueHydra::ConnectTracker do
       expect(described_class.ask_le(mac, gatt: true)).to be_nil
       expect(described_class.given_up?(mac)).to be(false)
       now[0] += rate
-      expect(described_class.ask_le(mac, gatt: true)).to eq(:version)
+      expect(described_class.ask_le(mac, gatt: true)).to eq(:gatt)
+      described_class.failed(mac)
+      expect(described_class.strikes(mac)).to eq(1)
     end
 
     it "owes an unreadable database hash its connection whatever the strikes" do
@@ -246,7 +250,7 @@ describe BlueHydra::ConnectTracker do
       described_class.walk_ended(mac, :retry)
       expect(described_class.strikes(mac, :gatt)).to eq(described_class::STRIKE_LIMIT)
       now[0] += described_class::FAILED_RETRY_INTERVAL
-      expect(described_class.ask_le(mac, gatt: true, hash_retry: true)).to eq(:gatt)
+      expect(described_class.ask_le(mac, gatt: true, hash_retry: true)).to eq(:repeat)
     end
 
     it "charges a connection that failed to what it was wanted for" do
@@ -294,6 +298,170 @@ describe BlueHydra::ConnectTracker do
     end
   end
 
+  # Among 720 emulated devices 96% of the version reads after 45 minutes were
+  # repeats, while a tenth of the devices had not been read once.
+  describe "a repeat" do
+    let(:classic) { "02:00:48:00:00:01" }
+
+    def read(address)
+      described_class.ask_le(address)
+      described_class.succeeded(address, :version)
+      described_class.link_ended(address)
+    end
+
+    def repeat_due?
+      asked = described_class.ask_le(mac)
+      described_class.dropped(mac)
+      asked == :repeat
+    end
+
+    before do
+      read(mac)
+      now[0] += rate
+    end
+
+    it "waits until the other device is read" do
+      described_class.ask_le(other)
+      expect(repeat_due?).to be(false)
+      read(other)
+      expect(repeat_due?).to be(true)
+    end
+
+    it "waits until the other device is given up, and again once that one is due its next try" do
+      described_class::STRIKE_LIMIT.times do
+        expect(described_class.ask_le(other)).to eq(:version)
+        described_class.failed(other)
+        now[0] += described_class::FAILED_RETRY_INTERVAL
+      end
+      expect(repeat_due?).to be(true)
+      now[0] += described_class::GIVEN_UP_RETRY
+      described_class.ask_le(other)
+      expect(repeat_due?).to be(false)
+    end
+
+    it "waits until the other device has left, or went offline" do
+      [-> { now[0] += described_class::GONE_AFTER }, -> { described_class.forget(other) }].each do |leave|
+        described_class.ask_le(other)
+        expect(repeat_due?).to be(false)
+        leave.call
+        expect(repeat_due?).to be(true)
+      end
+    end
+
+    it "does not wait for a device that cannot be connected to" do
+      described_class.ask_le(other)
+      described_class.record_connectable(other, false)
+      expect(repeat_due?).to be(true)
+    end
+
+    it "waits for the first walk of another device, if walks are on" do
+      read(other)
+      described_class.ask_le(other, gatt: true)
+      described_class.dropped(other)
+      expect(described_class.ask_le(mac, gatt: true)).to eq(:gatt)
+      described_class.walk_ended(mac, :succeeded)
+      described_class.link_ended(mac)
+      now[0] += rate
+      described_class.ask_le(other, gatt: true)
+      expect(described_class.ask_le(mac, gatt: true)).to be_nil
+      expect(repeat_due?).to be(true)
+    end
+
+    # Neither is a strike, so without a limit such a device would hold every
+    # repeat back for as long as it is in range.
+    it "does not wait for one that is only ever refused, or whose links never start a walk" do
+      described_class::FRUITLESS_LIMIT.times do
+        expect(described_class.ask_le(other)).to eq(:version)
+        expect(repeat_due?).to be(false)
+        described_class.refused(other)
+        now[0] += described_class::FAILED_RETRY_INTERVAL
+      end
+      expect(repeat_due?).to be(true)
+
+      described_class.walk_ended(mac, :succeeded)
+      now[0] += rate
+      described_class.succeeded(other, :version)
+      described_class::FRUITLESS_LIMIT.times do
+        now[0] += described_class::FAILED_RETRY_INTERVAL
+        expect(described_class.ask_le(other, gatt: true)).to eq(:gatt)
+        expect(described_class.ask_le(mac, gatt: true)).to be_nil
+        described_class.link_ended(other)
+      end
+      expect(described_class.ask_le(mac, gatt: true)).to eq(:repeat)
+    end
+
+    it "makes way across transports, and while it already waits" do
+      described_class.ask_info(classic)
+      expect(repeat_due?).to be(false)
+      described_class.succeeded(classic, :info)
+      now[0] += rate
+      expect(described_class.ask_le(mac)).to eq(:repeat)
+      expect(described_class.ask_info(classic)).to eq(:info)
+      expect([described_class.held?(mac), described_class.held?(classic, :classic)]).to eq([false, false])
+
+      described_class.ask_le(other)
+      expect([described_class.held?(mac), described_class.held?(classic, :classic)]).to eq([true, true])
+      expect(described_class.held?(other)).to be(false)
+    end
+
+    it "is counted apart" do
+      described_class.succeeded(mac, :version)
+      read(other)
+      expect(described_class.counters[:version]).to include(succeeded: 3, repeats: 1)
+    end
+  end
+
+  # Property: no repeat is asked for while a device seen in the last GONE_AFTER
+  # seconds could still be given its first read, and once none could, the repeats
+  # that are due are asked for.
+  it "asks for no repeat while a first read is wanted, and for all of them after" do
+    srand(2)
+    devices = (1..5).map { |n| "7A:BB:CC:DD:EE:%02X" % n }
+    300.times do
+      described_class.reset!
+      described_class.clock = -> { now[0] }
+      state = devices.to_h { |address| [address, { seen: nil, read_at: nil, strikes: 0, struck: 0, fruitless: 0, waiting: false }] }
+      wanted = -> do
+        state.any? do |_, s|
+          s[:seen] && now[0] - s[:seen] < described_class::GONE_AFTER && s[:read_at].nil? && s[:fruitless] < 3 &&
+            !(s[:strikes] >= 3 && now[0] - s[:struck] < described_class::GIVEN_UP_RETRY)
+        end
+      end
+      trace = []
+      80.times do
+        address = devices.sample
+        s       = state[address]
+        step    = s[:waiting] ? %i[read read failed refused missed wait].sample : %i[see see see wait long_wait].sample
+        trace << [step, address[-1]]
+        case step
+        when :wait      then now[0] += 6
+        when :long_wait then now[0] += 200
+        when :see
+          s[:seen] = now[0]
+          asked = described_class.ask_le(address)
+          expect(asked).not_to eq(:repeat), "repeat too early after #{trace.inspect}" if wanted.call
+          due = s[:read_at] && now[0] - s[:read_at] >= rate && now[0] - s[:struck] >= 5 && s[:strikes] < 3
+          expect(asked).to eq(:repeat), "repeat held after #{trace.inspect}" if due && !wanted.call
+          s[:waiting] = !asked.nil?
+        when :read
+          described_class.succeeded(address, :version)
+          described_class.link_ended(address)
+          s.update(read_at: now[0], strikes: 0, fruitless: 0, waiting: false)
+        when :failed
+          described_class.failed(address)
+          s.update(strikes: s[:strikes] + 1, struck: now[0], fruitless: 0, waiting: false)
+        when :refused
+          described_class.refused(address)
+          s.update(fruitless: s[:fruitless] + 1, waiting: false)
+          now[0] += described_class::FAILED_RETRY_INTERVAL
+        when :missed
+          described_class.missed_turn(address)
+          s[:waiting] = false
+        end
+      end
+    end
+  end
+
   it "takes a waiting device for gone GONE_AFTER seconds after its last sighting, offline or not" do
     expect(described_class.gone?(mac)).to be(false)
     described_class.ask_le(mac)
@@ -325,9 +493,9 @@ describe BlueHydra::ConnectTracker do
     described_class.ask_info(mac)
     described_class.succeeded(mac, :info)
     expect(described_class.counters).to eq(
-      version: { asked: 3, succeeded: 0, failed: 3, given_up: 1 },
-      gatt:    { asked: 0, succeeded: 0, failed: 0, given_up: 0 },
-      info:    { asked: 1, succeeded: 1, failed: 0, given_up: 0 }
+      version: { asked: 3, succeeded: 0, repeats: 0, failed: 3, given_up: 1 },
+      gatt:    { asked: 0, succeeded: 0, repeats: 0, failed: 0, given_up: 0 },
+      info:    { asked: 1, succeeded: 1, repeats: 0, failed: 0, given_up: 0 }
     )
   end
 
@@ -343,7 +511,7 @@ describe BlueHydra::ConnectTracker do
     300.times do
       described_class.reset!
       described_class.clock = -> { now[0] }
-      waiting, blocked_until, fresh_until, retry_at, strikes, trace = false, -1, -1, -1, 0, []
+      waiting, blocked_until, fresh_until, retry_at, strikes, reasons, trace = false, -1, -1, -1, 0, [:version], []
       60.times do
         step = steps.sample
         next if %i[failed refused missed_turn dropped came_up read].include?(step) && !waiting
@@ -353,17 +521,19 @@ describe BlueHydra::ConnectTracker do
         when :see
           due = !waiting && now[0] >= blocked_until && now[0] >= fresh_until && (strikes < 3 || now[0] >= retry_at)
           asked = described_class.ask_le(mac)
-          expect(asked).to eq(due ? :version : nil), "wrong after #{trace.inspect}"
+          expect(due ? reasons : [nil]).to include(asked), "wrong after #{trace.inspect}"
           waiting ||= due
           next
         when :offline
           described_class.forget(mac)
+          # An old success is forgotten with the next prune, sooner or later.
+          reasons = %i[version repeat] if reasons == [:repeat] && now[0] >= fresh_until
           waiting, blocked_until, strikes = false, -1, 0
           next
         when :read
           described_class.succeeded(mac, :version)
           described_class.link_ended(mac)
-          fresh_until, strikes = now[0] + rate, 0
+          fresh_until, strikes, reasons = now[0] + rate, 0, [:repeat]
         when :came_up, :failed
           described_class.public_send(step == :failed ? :failed : :link_ended, mac)
           blocked_until, retry_at = now[0] + 5, now[0] + described_class::GIVEN_UP_RETRY

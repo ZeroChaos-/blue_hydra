@@ -25,6 +25,10 @@ module BlueHydra
   #     again GIVEN_UP_RETRY after its last failure, or once the device has been
   #     offline.
   #   * A device already waiting for its connection is not asked for twice.
+  #   * A read that has succeeded before is not repeated while another device in
+  #     range still lacks its first (#wanted?), LE or classic: they share the
+  #     radio. Among 720 emulated devices 96% of the version reads after 45
+  #     minutes were repeats, while a tenth of the devices had not been read once.
   #
   # Whoever takes a device off a queue must report how that ended, with one of
   # failed, refused, missed_turn, dropped, link_ended or, for :info, succeeded.
@@ -65,6 +69,11 @@ module BlueHydra
     # here will have been seen.
     GONE_AFTER = 60
 
+    # Times in a row a device may be refused, or have its link end without the
+    # walk it was for, before repeats stop waiting for it. Neither is a strike,
+    # so nothing else would end that wait.
+    FRUITLESS_LIMIT = 3
+
     REQUESTS = %i[version gatt info].freeze
 
     # Seconds between two looks for records nothing needs any more.
@@ -76,9 +85,10 @@ module BlueHydra
     Request = Struct.new(:strikes, :struck_at, :succeeded_at)
 
     # One device on one transport. +asked+ is the request its connection was
-    # asked for, nil when it is not waiting for one.
-    Entry = Struct.new(:connectable, :nonconnectable, :seen_at, :asked, :asked_at, :failed_at, :walking,
-                       :skip_noted, :forgotten, :requests)
+    # asked for, nil when it is not waiting for one, and +reason+ what #ask_le
+    # answered.
+    Entry = Struct.new(:connectable, :nonconnectable, :seen_at, :asked, :asked_at, :reason, :failed_at, :walking,
+                       :fruitless, :skip_noted, :forgotten, :requests)
 
     @mutex = Mutex.new
     @clock = MONOTONIC
@@ -88,13 +98,14 @@ module BlueHydra
       attr_writer :clock
       attr_reader :nonconnectable_skipped
 
-      # The LE device was seen. Returns what to connect to it for, :version or
-      # :gatt, after noting that it waits for that connection, or nil when there
-      # is nothing to do.
+      # The LE device was seen. Returns why to connect to it, after noting that it
+      # waits for that connection, or nil when there is nothing to do: :version
+      # when it has none yet, :gatt when it was never walked, else :repeat.
       #
       # +gatt+ says whether walks are done at all. +hash_retry+ is the GATT
       # tracker's one early connection, which is due whatever the strikes.
       def ask_le(address, gatt: false, hash_retry: false)
+        @walks_on = gatt
         ask(address, :le) do |entry|
           next if entry.walking || !connectable_enough?(address, entry)
           version, walk = entry.requests.values_at(:version, :gatt)
@@ -116,16 +127,18 @@ module BlueHydra
         ask(address, :classic) do |entry|
           info = entry.requests[:info]
           :info unless out?(info) || fresh?(info)
-        end
+        end && :info
+      end
+
+      # Is a waiting device's turn a repeat that has to make way for a first read?
+      def held?(address, transport = :le)
+        !!peek(address, transport) { |entry| entry.reason == :repeat && first_read_wanted? }
       end
 
       # +request+ was answered. Starts its info_scan_rate wait.
       def succeeded(address, request)
         update(address, request) do |entry|
-          record = entry.requests[request]
-          record.strikes = 0
-          record.succeeded_at = now
-          @counters[request][:succeeded] += 1
+          record_success(entry, request)
           release(entry) if request == :info
         end
         nil
@@ -149,6 +162,7 @@ module BlueHydra
       def refused(address, transport = :le)
         update(address, transport) do |entry|
           entry.failed_at = now
+          entry.fruitless += 1
           release(entry)
         end
         nil
@@ -178,6 +192,7 @@ module BlueHydra
             entry.failed_at = now
           elsif request == :gatt && !entry.walking && (entry.requests[:gatt].succeeded_at || -1) < entry.asked_at
             entry.failed_at = now if (entry.failed_at || -1) < entry.asked_at
+            entry.fruitless += 1
           end
           release(entry)
         end
@@ -186,7 +201,10 @@ module BlueHydra
 
       # A GATT Walk of the address is running: its link is still in use.
       def walk_started(address)
-        update(address, :le) { |entry| entry.walking = true }
+        update(address, :le) do |entry|
+          entry.walking   = true
+          entry.fruitless = 0
+        end
         nil
       end
 
@@ -195,11 +213,8 @@ module BlueHydra
       def walk_ended(address, result)
         update(address, :le) do |entry|
           entry.walking = nil
-          record = entry.requests[:gatt]
           if result == :succeeded
-            record.strikes = 0
-            record.succeeded_at = now
-            @counters[:gatt][:succeeded] += 1
+            record_success(entry, :gatt)
           else
             strike(entry, :gatt) if result == :failed
             entry.failed_at = now
@@ -280,7 +295,8 @@ module BlueHydra
         end
       end
 
-      # request => { asked:, succeeded:, failed:, given_up: } since the start.
+      # request => { asked:, succeeded:, repeats:, failed:, given_up: } since the
+      # start. repeats are those of succeeded that were not the device's first.
       # given_up counts the devices each time they reach STRIKE_LIMIT.
       def counters
         @mutex.synchronize { @counters.transform_values(&:dup) }
@@ -315,8 +331,10 @@ module BlueHydra
         @mutex.synchronize do
           @clock     = MONOTONIC
           @devices   = {} # [transport, address] => Entry
-          @counters  = REQUESTS.to_h { |request| [request, { asked: 0, succeeded: 0, failed: 0, given_up: 0 }] }
+          @counters  = REQUESTS.to_h { |request| [request, { asked: 0, succeeded: 0, repeats: 0, failed: 0, given_up: 0 }] }
           @pruned_at = nil
+          @walks_on  = false
+          @wanted    = nil # key of the device #first_read_wanted? found last
           @nonconnectable_skipped = 0
         end
       end
@@ -345,7 +363,7 @@ module BlueHydra
 
       def new_entry(transport)
         requests = transport == :le ? %i[version gatt] : %i[info]
-        Entry.new(requests: requests.to_h { |request| [request, Request.new(0)] })
+        Entry.new(fruitless: 0, requests: requests.to_h { |request| [request, Request.new(0)] })
       end
 
       def update(address, request)
@@ -364,14 +382,47 @@ module BlueHydra
           entry.forgotten = nil
           next if entry.asked || (entry.failed_at && now - entry.failed_at < FAILED_RETRY_INTERVAL)
           request = yield(entry) or next
-          entry.asked, entry.asked_at = request, now
+          reason  = reason_for(entry)
+          next if reason == :repeat && first_read_wanted?
+          entry.asked, entry.asked_at, entry.reason = request, now, reason
           @counters[request][:asked] += 1
-          request
+          reason
         end
       end
 
       def release(entry)
-        entry.asked = entry.asked_at = nil
+        entry.asked = entry.asked_at = entry.reason = nil
+      end
+
+      def reason_for(entry)
+        version, walk, info = entry.requests.values_at(:version, :gatt, :info)
+        return info.succeeded_at ? :repeat : :info if info
+        return :version if version.succeeded_at.nil?
+        @walks_on && walk.succeeded_at.nil? && !out?(walk) ? :gatt : :repeat
+      end
+
+      # Called for every sighting of a device whose repeat is due, so the device
+      # found last is looked at before all the others.
+      def first_read_wanted?
+        return true if wanted?(@devices[@wanted])
+        @wanted = @devices.each_key.find { |key| wanted?(@devices[key]) }
+        !@wanted.nil?
+      end
+
+      # Is the device in range, able to answer, and still without its first read?
+      def wanted?(entry)
+        return false if entry.nil? || entry.forgotten || entry.seen_at.nil? || now - entry.seen_at >= GONE_AFTER
+        return false if entry.fruitless >= FRUITLESS_LIMIT || out?(entry.requests[:version] || entry.requests[:info])
+        may_connect?(entry) && reason_for(entry) != :repeat
+      end
+
+      def record_success(entry, request)
+        record = entry.requests[request]
+        @counters[request][:succeeded] += 1
+        @counters[request][:repeats]   += 1 if record.succeeded_at
+        record.strikes      = 0
+        record.succeeded_at = now
+        entry.fruitless     = 0
       end
 
       def fresh?(record)
@@ -391,13 +442,18 @@ module BlueHydra
         record = entry.requests[request]
         record.strikes  += 1
         record.struck_at = now
+        entry.fruitless  = 0
         @counters[request][:failed]   += 1
         @counters[request][:given_up] += 1 if record.strikes == STRIKE_LIMIT
         record
       end
 
+      def may_connect?(entry)
+        BlueHydra.config["connect_to_nonconnectable"] || entry.connectable || !entry.nonconnectable
+      end
+
       def connectable_enough?(address, entry)
-        return true if BlueHydra.config["connect_to_nonconnectable"] || entry.connectable || !entry.nonconnectable
+        return true if may_connect?(entry)
         unless entry.skip_noted
           entry.skip_noted = true
           @nonconnectable_skipped += 1

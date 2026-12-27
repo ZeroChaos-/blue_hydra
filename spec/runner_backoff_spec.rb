@@ -126,6 +126,50 @@ describe "BlueHydra::Runner backoff" do
     expect(runner.next_le_direct_batch.keys).to eq([private_number(2), private_number(3), private_address])
   end
 
+  describe "with devices that were read before" do
+    let(:rate) { BlueHydra.config["info_scan_rate"] }
+
+    def read_before(*addresses)
+      addresses.each { |address| tracker.succeeded(address, :version) }
+      now[0] += rate
+    end
+
+    it "connects to them last, and drops those still waiting once a first read is wanted" do
+      read_before(private_address, private_number(2))
+      see_le(private_address)
+      see_le(private_number(3))
+      see_le(private_number(2))
+      expect(runner.le_direct_pending.keys).to eq([private_address, private_number(3)])
+      expect(runner.next_le_direct_batch.keys).to eq([private_number(3)])
+      expect(tracker.waiting?(private_address)).to be(false)
+
+      tracker.succeeded(private_number(3), :version)
+      tracker.link_ended(private_number(3))
+      see_le(private_address)
+      expect(runner.next_le_direct_batch.keys).to eq([private_address])
+    end
+
+    it "counts only devices without a version as the backlog that takes the auto-connect list's turns" do
+      devices = Array.new(BlueHydra::Runner::LE_DIRECT_CONNECT_PARALLEL) { |n| private_number(n) }
+      read_before(*devices)
+      devices.each { |address| see_le(address) }
+      expect(runner.le_direct_pending.size).to eq(devices.size)
+      expect(runner.direct_backlog?).to be(false)
+      Array.new(devices.size) { |n| private_number(n + 100) }.each { |address| see_le(address) }
+      expect(runner.direct_backlog?).to be(true)
+    end
+
+    it "leaves a waiting classic repeat for later when a first read is wanted" do
+      tracker.succeeded(classic, :info)
+      now[0] += rate
+      runner.push_to_queue(:classic, classic)
+      see_le(private_address)
+      expect(BlueHydra::Command).not_to receive(:execute3)
+      runner.run_classic_info_scan(runner.info_scan_queue.pop(true))
+      expect(tracker.waiting?(classic, :classic)).to be(false)
+    end
+  end
+
   it "waits after an Add Device the kernel refused or did not answer" do
     [-> { BlueHydra::Mgmt::STATUS_SUCCESS + 3 }, -> { raise Timeout::Error }].each do |answer|
       allow(mgmt).to receive(:add_device) { answer.call }

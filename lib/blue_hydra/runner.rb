@@ -84,7 +84,7 @@ module BlueHydra
       # Owned by the discovery thread: devices in le_pending and
       # le_direct_pending that are wanted for a GATT walk only, and classic
       # addresses waiting for their one retry, with the time it is due.
-      @gatt_only       = Set.new
+      @connect_reasons = {}
       @classic_retries = {}
     end
 
@@ -702,12 +702,12 @@ module BlueHydra
       self.auto_connect_list.size >= CONNECT_PENDING_LIMIT || direct_backlog? || !info_scan_queue.empty?
     end
 
-    # More private addresses waiting than one batch holds? The auto-connect list
-    # then gets only every other cycle. Item finders, which fill it in a crowd,
+    # More private addresses waiting for their version than one batch holds? The
+    # auto-connect list then gets only every other cycle. Item finders, which fill it in a crowd,
     # advertise every 2 s, so one connect to them takes as long as several to
     # phones, whose addresses are also the ones about to change.
     def direct_backlog?
-      self.le_direct_pending.size >= LE_DIRECT_CONNECT_PARALLEL
+      self.le_direct_pending.each_key.count { |address| @connect_reasons[address] == :version } >= LE_DIRECT_CONNECT_PARALLEL
     end
 
     # Has discovery gone FULL_PASS_INTERVAL without one whole pass? Every LE
@@ -989,10 +989,10 @@ module BlueHydra
     # deduped by address) until a slot frees up. Devices already in the
     # auto-connect list are ignored (already being handled).
     #
-    # +reason+ is what the connection is for (ConnectTracker.ask_le). One wanted
-    # only for a GATT walk lets every device without a version go first.
+    # +reason+ is why it is wanted (ConnectTracker.ask_le), which decides who goes
+    # first (CONNECT_ORDER).
     def request_leinfo(address, le_address_type, reason = :version)
-      reason == :gatt ? @gatt_only.add(address) : @gatt_only.delete(address)
+      @connect_reasons[address] = reason
 
       unless BlueHydra::Mgmt.identity_address?(address, mgmt_le_address_type(le_address_type))
         request_le_direct_connect(address, le_address_type)
@@ -1013,25 +1013,29 @@ module BlueHydra
       if self.le_direct_pending.size >= LE_DIRECT_PENDING_LIMIT && !self.le_direct_pending.key?(address)
         out = BlueHydra::ConnectTracker.least_recently_seen(self.le_direct_pending.keys)
         self.le_direct_pending.delete(out)
-        @gatt_only.delete(out)
+        @connect_reasons.delete(out)
         BlueHydra::ConnectTracker.dropped(out)
         BlueHydra::CliUserInterfaceTracker.increment_le_direct_dropped_count
       end
       self.le_direct_pending[address] = mgmt_le_address_type(le_address_type)
     end
 
+    CONNECT_ORDER = { version: 0, gatt: 1, repeat: 2 }.freeze
+
     # The next [address, address type] to connect to from le_pending or
-    # le_direct_pending, or nil: the one that has waited longest, those that
-    # still lack a version first. A device not seen for a while has left, and is
-    # dropped here; it is asked for again if it is seen.
+    # le_direct_pending, or nil: first those without a version, then those never
+    # walked, then repeats, and among equals the one that has waited longest. A
+    # device not seen for a while has left, and is dropped here, as is a repeat
+    # once a first read is wanted; both are asked for again if they are seen.
     def take_waiting(pending)
       until pending.empty?
-        address = pending.each_key.find { |waiting| !@gatt_only.include?(waiting) } || pending.each_key.first
+        address = pending.each_key.min_by { |waiting| CONNECT_ORDER.fetch(@connect_reasons[waiting], 0) }
         type    = pending.delete(address)
-        @gatt_only.delete(address)
-        return [address, type] unless BlueHydra::ConnectTracker.gone?(address)
+        @connect_reasons.delete(address)
+        gone    = BlueHydra::ConnectTracker.gone?(address)
+        return [address, type] unless gone || BlueHydra::ConnectTracker.held?(address)
         BlueHydra::ConnectTracker.dropped(address)
-        BlueHydra::CliUserInterfaceTracker.increment_le_gone_count
+        BlueHydra::CliUserInterfaceTracker.increment_le_gone_count if gone
       end
     end
 
@@ -1487,6 +1491,8 @@ module BlueHydra
       address  = command[:address]
       reported = false
       answered = nil
+      return if BlueHydra::ConnectTracker.held?(address, :classic)
+
       # stop scanning before the classic connection (stage C will revisit
       # whether classic connects actually need this).
       disable_scan_before_connect

@@ -558,6 +558,8 @@ Open items
   shows how many. Missed turns are no strikes, so a device that never answers in
   a crowd is asked every round. The emulated crowd has none like that, so what
   it costs has to be measured on device.
+- LANDED: no repeat while a device in range lacks its first read. Repeats had
+  taken 96% of the version reads after 45 minutes among 720 emulated devices.
 - Still open: the config floor of info_scan_rate is 45 s. Nothing depends on it
   any more, so it can be lowered.
 
