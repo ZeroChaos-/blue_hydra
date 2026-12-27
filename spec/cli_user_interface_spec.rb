@@ -104,6 +104,7 @@ describe BlueHydra::CliUserInterface do
       "error: #{tracker.le_direct_error_count}, " \
       "abandoned: #{tracker.le_direct_abandoned_count}, " \
       "conn-limit: #{tracker.le_direct_conn_limit_count}, " \
+      "passed-over: #{tracker.le_direct_passed_over_count}, " \
       "dropped: #{tracker.le_direct_dropped_count}, " \
       "queued: #{queued}"
     end
@@ -185,7 +186,7 @@ describe BlueHydra::CliUserInterface do
         lines = with_log_level("debug") { render_lines(runner) }
 
         expect(direct_le_line(lines)).to eq([expected_direct_le_line(2)])
-        expect(direct_le_line(lines).first).to include("abandoned: #{tracker.le_direct_abandoned_count}, conn-limit: #{before + 2}, dropped: ")
+        expect(direct_le_line(lines).first).to include("abandoned: #{tracker.le_direct_abandoned_count}, conn-limit: #{before + 2}, passed-over: ")
       end
 
       it "renders queued: 0 when the direct backlog does not exist yet" do

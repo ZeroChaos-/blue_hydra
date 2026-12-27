@@ -59,6 +59,15 @@ describe BlueHydra::LeConnect do
         .with(sock, a_value <= BlueHydra::LeConnect::POLL_SLICE).at_least(2).times
     end
 
+    it "reports :passed_over when another link came up during the wait" do
+      allow(sock).to receive(:connect_nonblock).and_raise(wait_writable_error)
+      allow(connector).to receive(:wait_writable) do
+        connector.instance_variable_set(:@last_link_up, Process.clock_gettime(Process::CLOCK_MONOTONIC))
+        false
+      end
+      expect(connector.connect("7A:BB:CC:DD:EE:FF", BlueHydra::Mgmt::LE_RANDOM)).to eq(:passed_over)
+    end
+
     # Bound to the adapter, a channel that comes up is suspended (LE flow control
     # with no credits) and select never reports it writable, so the link-up is
     # read from L2CAP_CONNINFO between slices. Against emulated peers the bound
@@ -603,6 +612,24 @@ describe BlueHydra::LeConnect do
       connector.connect_batch(entries, Time.now + 0.2)
 
       expect(Thread.list.size).to eq(before)
+    end
+
+    it "takes another device from the block as each connect ends" do
+      allow(connector).to receive(:connect) { |address, _type| sleep 0.2 if address.end_with?("1"); :connected }
+      more    = (2..5).map { |n| ["7A:00:00:00:00:0#{n}", BlueHydra::Mgmt::LE_RANDOM] }
+      started = Time.now
+      results = connector.connect_batch({ "7A:00:00:00:00:01" => BlueHydra::Mgmt::LE_RANDOM,
+                                          "7A:00:00:00:00:06" => BlueHydra::Mgmt::LE_RANDOM }, Time.now + 5) { more.shift }
+      expect(results.size).to eq(6)
+      expect(results.values.uniq).to eq([:connected])
+      expect(Time.now - started).to be < 1
+    end
+
+    it "takes no more once less than REFILL_MIN_TIME is left" do
+      allow(connector).to receive(:connect).and_return(:connected)
+      results = connector.connect_batch({ "7A:00:00:00:00:01" => BlueHydra::Mgmt::LE_RANDOM },
+                                        Time.now + described_class::REFILL_MIN_TIME / 2.0) { raise "asked for more" }
+      expect(results.size).to eq(1)
     end
 
     it "waits for everything when given no deadline" do

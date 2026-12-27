@@ -611,7 +611,10 @@ module BlueHydra
       # we queued anything, a CONNECT phase to let those devices connect.
       scan_phase(discovery_time)
       refresh_le_identity_if_restored
-      connect_phase unless auto_connect_list.empty?
+      unless auto_connect_list.empty?
+        connect_phase
+        sleep RESUME_DISCOVERY_WINDOW if direct_backlog?
+      end
 
       # Then the devices the kernel list could not take. Deliberately after the
       # auto-connect phase: those adds are already in the kernel and cost us
@@ -646,14 +649,25 @@ module BlueHydra
     # freshly-requested advertisers up to CONNECT_PENDING_LIMIT; overflow waits
     # (never dropped) in le_pending for the next round.
     #
-    # A full list ends the phase early, but not before MIN_SCAN_TIME: with a
+    # While a whole discovery pass is owed no device is added, since the first to
+    # advertise would end the pass.
+    #
+    # A backlog ends the phase early, but not before MIN_SCAN_TIME: with a
     # backlog the list is full on the first pass, and every cycle would
     # otherwise go straight to its CONNECT phase without scanning.
     def scan_phase(seconds)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @hold_connects = full_pass_owed?
+      turn_taken = false
       loop do
         seen = @discovery_wake.count
         refresh_le_identity_if_restored
+        scanned = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        @hold_connects &&= full_pass_owed? && scanned < FULL_PASS_LIMIT
+        unless @hold_connects || turn_taken
+          @auto_connect_waits = !@auto_connect_waits && direct_backlog?
+          turn_taken = true
+        end
         service_le_info_scans
 
         # Prune devices that have finished their connect/interrogate/disconnect
@@ -667,12 +681,39 @@ module BlueHydra
 
         fill_auto_connect
 
-        full      = self.auto_connect_list.size >= CONNECT_PENDING_LIMIT
-        scanned   = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-        remaining = (full ? [MIN_SCAN_TIME, seconds].min : seconds) - scanned
-        break if remaining <= 0
-        @discovery_wake.wait(seen, remaining)
+        limit = if @hold_connects
+                  FULL_PASS_LIMIT
+                elsif connect_backlog?
+                  [MIN_SCAN_TIME, seconds].min
+                else
+                  seconds
+                end
+        scanned = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        break if limit - scanned <= 0
+        @discovery_wake.wait(seen, limit - scanned)
       end
+    ensure
+      @hold_connects = false
+    end
+
+    def connect_backlog?
+      self.auto_connect_list.size >= CONNECT_PENDING_LIMIT || direct_backlog? || !info_scan_queue.empty?
+    end
+
+    # More private addresses waiting than one batch holds? The auto-connect list
+    # then gets only every other cycle. Item finders, which fill it in a crowd,
+    # advertise every 2 s, so one connect to them takes as long as several to
+    # phones, whose addresses are also the ones about to change.
+    def direct_backlog?
+      self.le_direct_pending.size >= LE_DIRECT_CONNECT_PARALLEL
+    end
+
+    # Has discovery gone FULL_PASS_INTERVAL without one whole pass? Every LE
+    # connect stops discovery, and among enough devices there is always another
+    # to connect to: with 540 emulated ones no inquiry was ever sent, so no
+    # classic device was found, and discovery was on for a tenth of the time.
+    def full_pass_owed?
+      Time.now - mgmt.full_pass_at >= FULL_PASS_INTERVAL
     end
 
     # CONNECT phase: suppress discovery so the kernel's auto-connect scan gets
@@ -881,11 +922,18 @@ module BlueHydra
     CONNECT_PENDING_LIMIT = AUTO_CONNECT_LIMIT
     # Least time (seconds) a SCAN phase lasts; see scan_phase.
     MIN_SCAN_TIME = 1
+    # Seconds after a whole discovery pass (Mgmt::FULL_PASS) until the next is
+    # owed, which bounds how long connects may keep interrupting discovery.
+    FULL_PASS_INTERVAL = 15
+    # Longest (seconds) a SCAN phase holds connects back for a pass, in case
+    # something else keeps interrupting it.
+    FULL_PASS_LIMIT = Mgmt::FULL_PASS + 3
     # Pause (seconds) in the discovery loop so that cycles which end at once
     # cannot spin.
     HOT_LOOP_PAUSE = 0.1
     # Small scanning window inserted into a long classic drain when the
-    # discovery-off budget is exceeded, so scanning actually happens.
+    # discovery-off budget is exceeded, and between two full connect phases, so
+    # scanning actually happens.
     RESUME_DISCOVERY_WINDOW = 2
     # Total Start Discovery attempts on a cycle after the first, before giving up.
     #
@@ -977,6 +1025,7 @@ module BlueHydra
     # request so pending devices flow in as slots free. No TTL sweep - entries
     # are removed event-driven during the CONNECT phase, not by aging here.
     def fill_auto_connect
+      return if @hold_connects || @auto_connect_waits
       while self.auto_connect_list.size < CONNECT_PENDING_LIMIT && !self.le_pending.empty?
         address         = self.le_pending.keys.first
         le_address_type = self.le_pending.delete(address)
@@ -1154,6 +1203,7 @@ module BlueHydra
             break # queue empty
           end
         address = event[:address]
+        @last_connect_result = Process.clock_gettime(Process::CLOCK_MONOTONIC) if %i[connected failed].include?(event[:type])
         entry   = self.auto_connect_list[address]
         next unless entry # not a device this cycle is tracking
         next unless applies_to_entry?(event, entry)
@@ -1214,13 +1264,34 @@ module BlueHydra
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_lost_count
         else
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_timeout_count
-          BlueHydra::ConnectTracker.strike(address)
+          if connects_went_quiet?
+            BlueHydra::ConnectTracker.strike(address)
+          else
+            BlueHydra::ConnectTracker.missed_turn(address)
+          end
         end
       end
       self.auto_connect_list.keys.each { |address| remove_from_auto_connect(address) }
       # Each removal above already took its mirror entry with it; this makes
       # "list empty => mirror empty" hold unconditionally at the phase boundary.
       @auto_connect_mirror_mutex.synchronize { @auto_connect_mirror.clear }
+    end
+
+    # Did the kernel have time to hear a silent device? It makes one LE
+    # connection at a time, so while others keep coming up the rest of the list
+    # is waiting for a turn, not failing to answer.
+    def connects_went_quiet?
+      @last_connect_result.nil? ||
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - @last_connect_result >= L2CAP_CONNECT_TIMEOUT
+    end
+
+    # The classic drain ends when its queues are empty, or once it has had
+    # DISCOVERY_OFF_BUDGET and a whole discovery pass is owed. The rest waits for
+    # the next cycle, so that twenty classic devices found by one inquiry do not
+    # hold up scanning and every LE connect for half a minute.
+    def classic_drain_over?(started)
+      return true if info_scan_queue.empty? && l2ping_queue.empty?
+      Time.now - started >= DISCOVERY_OFF_BUDGET && full_pass_owed?
     end
 
     # DIRECT-CONNECT phase: reach the LE devices mgmt Add Device cannot accept
@@ -1244,7 +1315,8 @@ module BlueHydra
       devices   = 0
       off_since = Time.now
 
-      until self.le_direct_pending.empty?
+      # The rest of the backlog waits for the next cycle once a pass is owed.
+      until self.le_direct_pending.empty? || (batches > 0 && full_pass_owed?)
         off_since = resume_discovery_if_over_budget(off_since)
         disable_scan_before_connect
 
@@ -1255,9 +1327,10 @@ module BlueHydra
         deadline = Time.now + [DISCOVERY_OFF_BUDGET - off_for, 0.5].max
 
         batch    = next_le_direct_batch
-        devices += batch.size
         batches += 1
-        record_le_direct_results(le_connect.connect_batch(batch, deadline))
+        results  = le_connect.connect_batch(batch, deadline) { self.le_direct_pending.shift }
+        devices += results.size
+        record_le_direct_results(results)
       end
 
       # Instrumentation: the on-device capture showed windows far longer than this
@@ -1509,7 +1582,12 @@ module BlueHydra
           # deliberately NOT a strike: we ran out of budget and stopped waiting,
           # which is no evidence about the device. Striking here would write off
           # devices for being unlucky about batch ordering.
+          BlueHydra::ConnectTracker.missed_turn(address)
           BlueHydra.logger.debug("le_connect: #{address} -> abandoned at deadline")
+        when :passed_over
+          BlueHydra::CliUserInterfaceTracker.increment_le_direct_passed_over_count
+          BlueHydra::ConnectTracker.missed_turn(address)
+          BlueHydra.logger.debug("le_connect: #{address} -> passed over for other devices")
         when :conn_limit
           BlueHydra::CliUserInterfaceTracker.increment_le_direct_conn_limit_count
           # deliberately NOT a strike: EMLINK is the kernel's translation of HCI
@@ -1722,10 +1800,10 @@ module BlueHydra
               # clear the queues. Track when discovery went off so we can yield
               # back to scanning between operations if the drain runs long
               # (bounds contiguous discovery-off time to DISCOVERY_OFF_BUDGET).
-              off_since = Time.now
-              until info_scan_queue.empty? && l2ping_queue.empty?
+              off_since = drain_started = Time.now
+              until classic_drain_over?(drain_started)
                 # clear out entire info scan queue first
-                until info_scan_queue.empty?
+                until info_scan_queue.empty? || classic_drain_over?(drain_started)
                   # yield to discovery between ops if we have been off too long
                   off_since = resume_discovery_if_over_budget(off_since)
                   BlueHydra.logger.debug("Popping off info scan queue. Depth: #{ info_scan_queue.length}")

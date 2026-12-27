@@ -91,6 +91,28 @@ describe BlueHydra::ConnectTracker do
 
   # A failed connect must not cost the device the full info_scan_rate before the
   # next attempt - see FAILED_RETRY_INTERVAL and Runner#push_to_queue.
+  describe ".missed_turn" do
+    it "asks for an early retry without a strike" do
+      described_class.missed_turn(mac)
+      expect(described_class.strikes(mac)).to eq(0)
+      expect(described_class.retry_soon?(mac)).to eq(true)
+    end
+
+    it "strikes a device out in the end, so one that never answers is not tried for ever" do
+      turns = described_class::MISSED_TURNS_PER_STRIKE * described_class::STRIKE_LIMIT
+      (turns - 1).times { described_class.missed_turn(mac) }
+      expect(described_class.attempt?(mac)).to eq(true)
+      described_class.missed_turn(mac)
+      expect(described_class.attempt?(mac)).to eq(false)
+    end
+
+    it "is forgotten when the device connects" do
+      described_class.missed_turn(mac)
+      described_class.success(mac)
+      expect(described_class.retry_soon?(mac)).to eq(false)
+    end
+  end
+
   describe "#retry_soon?" do
     it "is false for a device we have never failed on" do
       expect(described_class.retry_soon?(mac)).to eq(false)

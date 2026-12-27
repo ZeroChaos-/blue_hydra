@@ -978,6 +978,9 @@ describe "BlueHydra::Runner GATT integration" do
 
       it "runs at every scan-phase pass" do
         runner.auto_connect_list = {}
+        runner.le_direct_pending = {}
+        runner.info_scan_queue   = Queue.new
+        allow(mgmt).to receive(:full_pass_at).and_return(Time.now)
         allow(runner).to receive(:service_le_info_scans)
         allow(runner).to receive(:process_connection_events)
         allow(runner).to receive(:fill_auto_connect)

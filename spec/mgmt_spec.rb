@@ -890,6 +890,22 @@ describe BlueHydra::Mgmt do
       expect(mgmt.scanning_percentage).to be_within(1.0).of(75.0)
     end
 
+    # A connect stopped discovery after 0.5 s in the crowd's landing; a whole
+    # discovery took 10.24 s.
+    it "reports the end of a discovery that ran its whole length, and no other" do
+      rings  = 0
+      mgmt.on_connection_event = -> { rings += 1 }
+      before = mgmt.full_pass_at
+      [0.5, BlueHydra::Mgmt::FULL_PASS + 0.24].each do |seconds|
+        mgmt.instance_variable_set(:@discovering, true)
+        mgmt.instance_variable_set(:@discovering_since, Time.now - seconds)
+        mgmt.send(:record_discovering_transition, false)
+        next expect([rings, mgmt.full_pass_at]).to eq([0, before]) if seconds < 1
+        expect(rings).to eq(1)
+        expect(mgmt.full_pass_at).to be_within(1).of(Time.now)
+      end
+    end
+
     it "returns 0 before any time has accumulated" do
       mgmt.instance_variable_set(:@discovering_since, Time.now)
       expect(mgmt.scanning_percentage).to eq(0.0)

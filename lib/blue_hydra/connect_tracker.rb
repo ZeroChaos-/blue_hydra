@@ -56,6 +56,11 @@ module BlueHydra
     # being hammered forever.
     FAILED_RETRY_INTERVAL = 15
 
+    # Missed turns that add up to one strike. A device that is present and never
+    # answers uses up radio time each round, so it must be written off in a
+    # crowd too, only later.
+    MISSED_TURNS_PER_STRIKE = 3
+
     @mutex = Mutex.new
     # address => { connectable: bool_seen, nonconnectable: bool_seen, strikes: n }
     @devices = {}
@@ -113,7 +118,23 @@ module BlueHydra
         return 0 if address.nil?
         @mutex.synchronize do
           entry = (@devices[address] ||= new_entry)
+          entry[:missed]   = 0
           entry[:strikes] += 1
+        end
+      end
+
+      # The round ended without this device getting its turn: the controller
+      # makes one LE connection at a time and was busy with others. Asked for
+      # again on FAILED_RETRY_INTERVAL.
+      def missed_turn(address)
+        return if address.nil?
+        @mutex.synchronize do
+          entry = (@devices[address] ||= new_entry)
+          entry[:missed] += 1
+          if entry[:missed] >= MISSED_TURNS_PER_STRIKE
+            entry[:missed]   = 0
+            entry[:strikes] += 1
+          end
         end
       end
 
@@ -124,7 +145,7 @@ module BlueHydra
         return if address.nil?
         @mutex.synchronize do
           entry = @devices[address]
-          entry[:strikes] = 0 if entry
+          entry[:strikes] = entry[:missed] = 0 if entry
         end
       end
 
@@ -139,8 +160,8 @@ module BlueHydra
         end
       end
 
-      # true when this address is mid-streak: its last connect failed and it has
-      # attempts left. Such a device is re-queued on FAILED_RETRY_INTERVAL instead
+      # true when this address is mid-streak: its last connect failed or missed
+      # its turn, and it has attempts left. Such a device is re-queued on FAILED_RETRY_INTERVAL instead
       # of the full info_scan_rate (see Runner#push_to_queue).
       #
       # False once struck out, so a written-off device does not spin on the short
@@ -151,7 +172,7 @@ module BlueHydra
       def retry_soon?(address)
         @mutex.synchronize do
           entry = @devices[address]
-          !!(entry && entry[:strikes] > 0 && entry[:strikes] < STRIKE_LIMIT)
+          !!(entry && (entry[:strikes] > 0 || entry[:missed] > 0) && entry[:strikes] < STRIKE_LIMIT)
         end
       end
 
@@ -201,7 +222,7 @@ module BlueHydra
       private
 
       def new_entry
-        { connectable: false, nonconnectable: false, strikes: 0 }
+        { connectable: false, nonconnectable: false, strikes: 0, missed: 0 }
       end
     end
   end

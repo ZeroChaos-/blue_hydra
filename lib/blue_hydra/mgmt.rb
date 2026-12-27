@@ -294,6 +294,12 @@ module BlueHydra
     WATCHDOG_MIN_WAIT    = 0.1
     WATCHDOG_BUSY_WAIT   = 0.5
 
+    # Seconds one discovery takes when nothing interrupts it: 5.12 s of LE
+    # scanning and then 5.12 s of inquiry (hci_start_discovery_sync,
+    # DISCOV_INTERLEAVED_*), or 10.24 s on a single transport. Stopping it for an
+    # LE connect any earlier cuts off the inquiry, which finds classic devices.
+    FULL_PASS = 10
+
     # Minimum gap between reader-thread discovery re-arms, so that a discovery
     # the kernel stops at once cannot make a hot loop. A connect needs no
     # protection from a re-arm: Start Discovery waits in the kernel's cmd_sync
@@ -388,6 +394,7 @@ module BlueHydra
       # thread and read by the CUI. Starts "not discovering" at process start.
       @discovering       = false
       @discovering_since = Time.now
+      @full_pass_at      = Time.now
       @scan_on_time      = 0.0
       @scan_off_time     = 0.0
       # Re-arm bookkeeping (see REARM_MIN_INTERVAL). Counters are diagnostic.
@@ -538,6 +545,10 @@ module BlueHydra
     # the first). Each event carries its own as :seq, so the discovery thread
     # can tell an event queued before a point it recorded from one after.
     attr_reader :connection_event_seq
+
+    # When discovery last ran a whole pass (FULL_PASS), or when this Mgmt was
+    # created. on_connection_event also reports the end of one.
+    attr_reader :full_pass_at
 
     # Power ons answered with SUCCESS that left the radio off (see power_on).
     attr_reader :power_on_ignored_count
@@ -2008,11 +2019,15 @@ module BlueHydra
       elapsed = now - @discovering_since
       if @discovering
         @scan_on_time  += elapsed
+        full_pass = !now_on && elapsed >= FULL_PASS
       else
         @scan_off_time += elapsed
       end
       @discovering       = now_on
       @discovering_since = now
+      return unless full_pass
+      @full_pass_at = now
+      notify_connection_event
     end
 
     # Should the reader thread put discovery back when it finds it off?

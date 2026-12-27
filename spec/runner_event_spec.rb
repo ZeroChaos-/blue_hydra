@@ -10,7 +10,7 @@ describe "BlueHydra::Runner event-driven waits" do
   let(:mgmt) do
     double("mgmt", connection_events: events, connection_event_seq: 0, controller_generation: 0,
                    add_device: success, remove_device: success, start_discovery: success,
-                   stop_discovery: success, discovery_off_for: 0.0)
+                   stop_discovery: success, discovery_off_for: 0.0, full_pass_at: Time.now)
   end
   let(:wake) { runner.instance_variable_get(:@discovery_wake) }
 
@@ -109,6 +109,80 @@ describe "BlueHydra::Runner event-driven waits" do
     started = mono
     runner.scan_phase(30)
     expect(mono - started).to be_between(0.3, 2)
+  end
+
+  describe "a whole discovery pass" do
+    let(:pass) { [Time.now - 100] }
+
+    before do
+      allow(mgmt).to receive(:full_pass_at) { pass.first }
+      runner.le_pending[address] = "Public"
+    end
+
+    it "is waited for once owed, with connects held until it ends" do
+      phase = background { runner.scan_phase(30) }
+      3.times { wake.ring }
+      sleep 0.1
+      expect(runner.auto_connect_list).to be_empty
+
+      pass[0] = Time.now
+      wake.ring
+      within(0.5) { runner.auto_connect_list.key?(address) }
+      expect(phase).to be_alive
+    end
+
+    it "is not waited for beyond FULL_PASS_LIMIT" do
+      stub_const("BlueHydra::Runner::FULL_PASS_LIMIT", 0.3)
+      background { runner.scan_phase(30) }
+      within(2) { runner.auto_connect_list.key?(address) }
+    end
+
+    it "ends the direct connects after the batch under way, keeping the rest" do
+      3.times { |n| runner.le_direct_pending["7A:00:00:00:00:%02X" % n] = BlueHydra::Mgmt::LE_RANDOM }
+      stub_const("BlueHydra::Runner::LE_DIRECT_CONNECT_PARALLEL", 1)
+      runner.le_connect = double("le_connect", connect_batch: { "7A:00:00:00:00:00" => :connected })
+      runner.le_direct_connect_phase
+      expect(runner.le_direct_pending.size).to eq(2)
+    end
+
+    it "ends a classic drain that has had its budget, and not one that has just begun" do
+      runner.info_scan_queue << { command: :info, address: address }
+      expect(runner.classic_drain_over?(Time.now)).to be(false)
+      expect(runner.classic_drain_over?(Time.now - BlueHydra::Runner::DISCOVERY_OFF_BUDGET)).to be(true)
+      pass[0] = Time.now
+      expect(runner.classic_drain_over?(Time.now - BlueHydra::Runner::DISCOVERY_OFF_BUDGET)).to be(false)
+      runner.info_scan_queue.clear
+      expect(runner.classic_drain_over?(Time.now)).to be(true)
+    end
+  end
+
+  it "scan_phase gives the auto-connect list every other cycle while private addresses are waiting" do
+    stub_const("BlueHydra::Runner::MIN_SCAN_TIME", 0)
+    BlueHydra::Runner::LE_DIRECT_CONNECT_PARALLEL.times do |n|
+      runner.le_direct_pending["7A:00:00:00:00:%02X" % n] = BlueHydra::Mgmt::LE_RANDOM
+    end
+    runner.le_pending[address] = "Public"
+    runner.scan_phase(30)
+    expect(runner.auto_connect_list).to be_empty
+    runner.scan_phase(30)
+    expect(runner.auto_connect_list).to have_key(address)
+  end
+
+  describe "an auto-connect entry that never connected" do
+    before { runner.auto_connect_list = { address => { address_type: BlueHydra::Mgmt::LE_PUBLIC, connected: false } } }
+
+    it "is a strike when the kernel had time to hear it" do
+      runner.clear_auto_connect
+      expect(BlueHydra::ConnectTracker.strikes(address)).to eq(1)
+    end
+
+    it "is a missed turn, tried again soon, while other devices kept connecting" do
+      events << { type: :connected, address: "02:00:00:00:00:02", address_type: BlueHydra::Mgmt::LE_PUBLIC, seq: 1 }
+      runner.process_connection_events
+      runner.clear_auto_connect
+      expect(BlueHydra::ConnectTracker.strikes(address)).to eq(0)
+      expect(BlueHydra::ConnectTracker.retry_soon?(address)).to be(true)
+    end
   end
 
   it "connect_phase ends on the last device's disconnect" do

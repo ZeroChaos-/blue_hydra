@@ -115,6 +115,9 @@ module BlueHydra
     # GC rather than holding the radio hostage - it only has a socket to close.
     ABANDON_JOIN_TIMEOUT = 0.1
 
+    # A batch takes no more devices with less than this many seconds left.
+    REFILL_MIN_TIME = 1
+
     # Connect outcomes that mean the link came up (the device is present and we
     # got what we came for). A refused PSM still means the ACL was established.
     CONNECTED_ERRORS = [Errno::ECONNREFUSED, Errno::EISCONN].freeze
@@ -212,7 +215,12 @@ module BlueHydra
 
     # Connect to every device in +entries+ (an address => mgmt address_type map),
     # one thread per device, and return {address => outcome} where outcome is
-    # :connected, :unreachable, :conn_limit, :error or :abandoned.
+    # :connected, :unreachable, :passed_over, :conn_limit, :error or :abandoned.
+    #
+    # A block is asked for another [address, address_type] each time a connect
+    # ends, so that the kernel always has a full choice of devices to connect to
+    # and one that never answers holds up nothing but its own place. nil means
+    # there are no more.
     #
     # +deadline+ is positional rather than a keyword on purpose: the first
     # parameter is a Hash, and adding any keyword to such a method silently
@@ -240,9 +248,14 @@ module BlueHydra
 
       # Keyed by address so an outcome can always be attributed, even when the
       # thread dies without returning one.
-      threads = {}
-      entries.each do |address, address_type|
-        thread = Thread.new { connect(address, address_type) }
+      threads  = {}
+      finished = Queue.new
+      start    = lambda do |address, address_type|
+        thread = Thread.new do
+          connect(address, address_type)
+        ensure
+          finished << address
+        end
         # We collect every thread's outcome below and log anything unexpected, so
         # Ruby's default dump-the-backtrace-to-stderr would be duplicate noise -
         # and on a sensor stderr is not where errors are meant to go.
@@ -252,20 +265,23 @@ module BlueHydra
 
       results = {}
       begin
-        threads.each do |address, thread|
-          # join(nil) waits indefinitely, which is what we want with no deadline
+        entries.each { |address, address_type| start.call(address, address_type) }
+        until results.size == threads.size
+          # pop(timeout: nil) waits indefinitely, which is what we want with no deadline
           remaining = deadline ? deadline - Time.now : nil
           break if remaining && remaining <= 0
+          address = finished.pop(timeout: remaining) or next
 
           begin
-            # NB: join re-raises the thread's exception just as value does, so it
-            # has to be inside this rescue too
-            next unless thread.join(remaining)
-            results[address] = thread.value
+            results[address] = threads[address].value
           rescue => e
             BlueHydra.logger.error("le_connect: #{address} raised: #{e.message}")
             results[address] = :error
           end
+
+          next if deadline && deadline - Time.now < REFILL_MIN_TIME
+          another = yield if block_given?
+          start.call(*another) if another && !threads.key?(another.first)
         end
       ensure
         # Timed because this is a prime suspect for dead time: it kills and joins
@@ -320,6 +336,7 @@ module BlueHydra
       sock.bind(sockaddr(*identity)) if identity
       outcome = attempt_connect(sock, sockaddr(address, address_type))
       if outcome == :connected
+        @last_link_up = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         handoff_to_gatt(address, address_type)
         hold_link(address)
       end
@@ -406,11 +423,15 @@ module BlueHydra
     # an unsuspended link-up, makes the socket writable and is read from
     # SO_ERROR; a suspended link-up (see the class comment) shows only through
     # L2CAP_CONNINFO, so select runs in slices with a look at it in between.
+    #
+    # The controller makes one LE connection at a time, so a wait during which
+    # another device's link came up says nothing about this device.
     def wait_for_connect(sock)
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @connect_timeout
+      started  = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      deadline = started + @connect_timeout
       loop do
         remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        return :unreachable if remaining <= 0
+        return (@last_link_up || 0) > started ? :passed_over : :unreachable if remaining <= 0
         return finish_connect(sock) if wait_writable(sock, [remaining, POLL_SLICE].min)
         return :connected if channel_connected?(sock)
       end

@@ -197,6 +197,17 @@ detail.
   restore starts discovery itself. `rearm_watchdog` is the backstop: 2 s after a
   refused re-arm, 30 s after one that got no outcome, never while
   `@discovery_suppressed`.
+- `Mgmt::FULL_PASS`: an interleaved discovery is 5.12 s of LE scanning and then
+  5.12 s of inquiry (`hci_start_discovery_sync`, `le_scan_disable`), and an LE
+  connect stops it, so nothing finds classic devices while connects keep coming.
+  Among 540 emulated devices no inquiry was ever sent. `Runner#full_pass_owed?`
+  is the answer: `FULL_PASS_INTERVAL` after the last whole pass, `scan_phase`
+  holds connects back until the next one ends (`Mgmt#full_pass_at`, rung through
+  `on_connection_event`), and the direct phase and the classic drain stop for it.
+- `ConnectTracker.missed_turn`: the controller makes one LE connection at a
+  time, and one to a device that advertises every 2 s keeps it for 2 s or more.
+  A device that got no answer while others kept connecting was not asked, so it
+  is `passed-over`, not a strike. Three missed turns make one strike.
 - `Mgmt#stop_late_discovery`: Stop Discovery is REJECTED while a Start Discovery
   waits, which then turns discovery on inside the connect window (90 of 1,900
   windows in one capture). Discovering=1 during a window is answered with
@@ -345,7 +356,8 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   one ahead means the controller is absent and commands are held.
   `power-on-ignored` counts the power ons that left the radio off and were sent
   again.
-- direct LE: `unreachable` (asked, no answer), `error` (never got to ask),
+- direct LE: `unreachable` (asked, no answer), `passed-over` (timed out while
+  other links kept coming up), `error` (never got to ask),
   `abandoned` (our budget ran out) and `conn-limit` (controller out of LE slots,
   EMLINK) are kept apart on purpose. Collapsing them hid a socket bug for a whole
   device run. Give a new outcome its own bucket.

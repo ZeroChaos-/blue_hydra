@@ -580,6 +580,7 @@ HELP
                    "error: #{BlueHydra::CliUserInterfaceTracker.le_direct_error_count}, " \
                    "abandoned: #{BlueHydra::CliUserInterfaceTracker.le_direct_abandoned_count}, " \
                    "conn-limit: #{BlueHydra::CliUserInterfaceTracker.le_direct_conn_limit_count}, " \
+                   "passed-over: #{BlueHydra::CliUserInterfaceTracker.le_direct_passed_over_count}, " \
                    "dropped: #{BlueHydra::CliUserInterfaceTracker.le_direct_dropped_count}, " \
                    "queued: #{runner.le_direct_pending ? runner.le_direct_pending.size : 0}\n"
           lines += 1

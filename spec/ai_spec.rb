@@ -1166,6 +1166,7 @@ describe "BlueHydra::Runner helpers" do
       # the phase reads the real off-time for its deadline and puts discovery back
       # on when it exits
       allow(m).to receive(:discovery_off_for).and_return(0.0)
+      allow(m).to receive(:full_pass_at).and_return(Time.now)
       allow(m).to receive(:start_discovery).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
       m
     end
@@ -1523,6 +1524,7 @@ describe "BlueHydra::Runner helpers" do
     # off-time rather than timing itself
     allow(m).to receive(:start_discovery).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
     allow(m).to receive(:discovery_off_for).and_return(0.0)
+    allow(m).to receive(:full_pass_at).and_return(Time.now)
     [m, events]
   end
 
@@ -1652,6 +1654,8 @@ describe "BlueHydra::Runner helpers" do
     allow(runner).to receive(:refresh_le_identity_if_restored)
     runner.auto_connect_list = {}
     runner.le_info_scan_queue = Queue.new
+    runner.info_scan_queue = Queue.new
+    runner.le_direct_pending = {}
     runner.le_pending = {
       "AA:BB:CC:DD:EE:80" => "Public",
       "AA:BB:CC:DD:EE:81" => "Random",
@@ -1700,6 +1704,8 @@ describe "BlueHydra::Runner helpers" do
       runner.auto_connect_list  = {}
       runner.le_pending         = {}
       runner.le_info_scan_queue = Queue.new
+      runner.info_scan_queue = Queue.new
+      runner.le_direct_pending = {}
       runner
     end
 
