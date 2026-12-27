@@ -496,6 +496,20 @@ describe BlueHydra::Chunker do
   # spec/fixtures/btmon.stdout), and in BlueZ 5.88 for a link that predates
   # btmon. Connect Complete and LE (Enhanced) Connection Complete print the
   # handle bare and the address on its own line in every release.
+  it "stamps each message with its own second" do
+    incoming, outgoing = Queue.new, Queue.new
+    times = ["11:31:08.667931", "11:31:08.900000", "11:31:09.000001", "11:31:08.999999"]
+    times.each_with_index do |time, n|
+      incoming.push(["> HCI Event: Role Change (0x12) plen 8               2015-12-10 #{time}\r\n",
+                     "        Address: 02:00:09:00:00:0#{n} (OUI 02-00-09)\r\n"])
+    end
+    incoming.push(["> HCI Event: Role Change (0x12) plen 8  2015-12-10 11:31:10.0\r\n"])
+    incoming.close
+    BlueHydra::Chunker.new(incoming, outgoing).chunk_it_up
+    base = Time.new(2015, 12, 10, 11, 31, 8).to_i
+    expect(Array.new(outgoing.size) { outgoing.pop[0].last }).to eq([0, 0, 1, 0].map { |s| "last_seen: #{base + s}" })
+  end
+
   describe "handle -> address map" do
     let(:chunk_log) { double("chunk_logger", info: nil) }
     let(:tracker)   { BlueHydra::CliUserInterfaceTracker }

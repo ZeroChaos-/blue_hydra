@@ -210,12 +210,18 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
   # == Parameters :
   #   result ::
   #     Hash of results from parser, or a Walk result from GattScanner#walk_result
-  def self.update_or_create_from_result(result)
+  #   recent ::
+  #     DeviceCache of the records written last, for a caller that is the only
+  #     writer of the table. Others leave it out and every record is read.
+  def self.update_or_create_from_result(result, recent = nil)
     # A Walk result travels on the same result_queue as parser output but is
     # a different shape (its address is a String, the parser's an Array) and
     # may only update a record that already exists, so it takes its own path
     # before anything below reads the hash.
-    return apply_gatt_result(result) if result[:gatt_walk]
+    if result[:gatt_walk]
+      recent&.take(result[:address])
+      return apply_gatt_result(result)
+    end
 
     result = result.dup
 
@@ -228,7 +234,8 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
     c = result[:company].first              if result[:company]
     d = result[:le_company_data].first      if result[:le_company_data]
 
-    record = first(address: address) ||
+    record = recent&.take(address) ||
+             first(address: address) ||
              find_by_uap_lap(address) ||
              (lpu && lmn && lmn2 && first(
                le_proximity_uuid: lpu,
@@ -239,6 +246,10 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
                le_company_data: d
              )) ||
              new
+
+    # A match other than by address gives the record a new address.
+    moved = record.address != address
+    recent&.take(record.address) if moved
 
     # if we are processing things here we have, implicitly seen them so
     # mark as online?
@@ -330,8 +341,9 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
     end
 
     if record.valid?
-      record.save
-      if where(uap_lap: record.uap_lap).count > 1
+      saved = record.save
+      recent&.keep(record) if saved
+      if moved && where(uap_lap: record.uap_lap).count > 1
         BlueHydra.logger.warn("Duplicate UAP/LAP detected: #{record.uap_lap}.")
       end
     else
@@ -716,10 +728,7 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
   # attributes lose their 'dirty' status after save and the sync method is an
   # after save so we need to keep a record of what changed to only sync relevant
   def prepare_the_filth
-    @filthy_attributes ||= []
-    syncable_attributes.each do |attr|
-      @filthy_attributes << attr if self.attribute_dirty?(attr)
-    end
+    @filthy_attributes = syncable_attributes.select { |attr| attribute_dirty?(attr) }
   end
 
   # sync record to pulse

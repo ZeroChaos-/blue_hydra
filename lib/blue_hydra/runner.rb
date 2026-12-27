@@ -2341,6 +2341,7 @@ module BlueHydra
 
           last_device_sweep = Time.now
           ending            = false
+          recent            = BlueHydra::DeviceCache.new
 
           until ending
             result = result_queue.pop(timeout: result_wait(last_device_sweep))
@@ -2396,10 +2397,10 @@ module BlueHydra
               # pushes regardless of the flag (11.1) and this loop pops every
               # entry, so a Walk result is never shed here.
               if result[:gatt_walk]
-                apply_gatt_walk_result(result)
+                apply_gatt_walk_result(result, recent)
 
               elsif result[:address]
-                device = BlueHydra::Device.update_or_create_from_result(result)
+                device = BlueHydra::Device.update_or_create_from_result(result, recent)
 
                 # Record what this advertisement said about connectability for the
                 # discovery thread's connect gate (BlueHydra::ConnectTracker).
@@ -2448,6 +2449,7 @@ module BlueHydra
             if !ending && Time.now.to_i - DEVICE_SWEEP_INTERVAL >= last_device_sweep.to_i
               queue_l2pings unless BlueHydra.config["file"]
               BlueHydra::Device.mark_old_devices_offline
+              recent.clear # the sweep saved and deleted records of its own
               last_device_sweep = Time.now
             end
 
@@ -2551,8 +2553,8 @@ module BlueHydra
     # requirements say nothing about this case; the steering rule that
     # best-effort paths degrade rather than raise decides it, the same way
     # Device.stored_gatt_list treats an unreadable stored column.
-    def apply_gatt_walk_result(result)
-      BlueHydra::Device.update_or_create_from_result(result)
+    def apply_gatt_walk_result(result, recent = nil)
+      BlueHydra::Device.update_or_create_from_result(result, recent)
     rescue => e
       BlueHydra.logger.error("gatt: #{result[:address]} Walk result not applied, #{e.class}: #{e.message}")
       e.backtrace.each { |line| BlueHydra.logger.error(line) }

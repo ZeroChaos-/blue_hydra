@@ -450,6 +450,13 @@ read their columns from the open database when they load.
 - A remote device can put a NUL in a name. SQLite ends a statement there, so
   `Database::CutAtNul` cuts every text literal at it.
 - `Device#save` on an unchanged record does nothing: no hooks, no sync.
+- The result thread keeps the records it wrote last (`DeviceCache`) and hands
+  them to `Device.update_or_create_from_result` instead of having each one read
+  again. That is only right while nothing else writes the table: a change made
+  outside that call has to `clear` the cache, as the sweep in
+  `Runner#start_result_thread` does.
+- `result_queue` holds the parser's Hash, not a copy. The parser must not change
+  one after pushing it.
 
 ## Benchmark
 

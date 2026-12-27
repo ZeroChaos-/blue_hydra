@@ -151,6 +151,15 @@ describe "BlueHydra::Runner event-driven waits" do
       expect(results.map { |r| r[:le_flags] }).to eq([["LE General Discoverable Mode"], ["BR/EDR Not Supported"]])
     end
 
+    it "drops the kept records after a sweep, which changes the table itself" do
+      cleared = Queue.new
+      allow_any_instance_of(BlueHydra::DeviceCache).to receive(:clear) { cleared << true }
+      allow(BlueHydra::Device).to receive(:mark_old_devices_offline)
+      stub_const("BlueHydra::Runner::DEVICE_SWEEP_INTERVAL", 0)
+      runner.start_result_thread
+      expect(cleared.pop(timeout: 3)).to be(true)
+    end
+
     it "waits until the next job is due, and never less than HOT_LOOP_PAUSE" do
       now = Time.now.to_i
       runner.instance_variable_set(:@processing_timer, now)

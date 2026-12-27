@@ -959,13 +959,19 @@ Open items
 28. Optional: run part of the pipeline in a second process
 --------------------------------------------------------------------------------
 - The pipeline's threads share one core, because Ruby runs Ruby code on one
-  thread at a time. Moving btmon and the chunker to a forked child that sends
-  chunks over a pipe (Marshal, 20 at a time) took 1.5 million lines of a
-  capture from 17.9 s to 11.4 s, without the database. Sending parsed
-  attributes instead gained nothing: the child then did all the work.
-- Measured before line_depth, Chunker.addresses and the colour stripping were
-  made cheaper, which gained more than this did. Measure again first.
+  thread at a time. Measured by forking stages of the real Runner and sending
+  their output over a pipe (Marshal, 20 at a time), on 6 million lines of a
+  capture, before and after the per-line and per-write work was made cheaper:
+    one process                         35.0 s   17.5 s
+    btmon in a child                    30.8 s   16.7 s
+    btmon and chunker in a child        28.8 s   16.1 s
+    result thread (database) in a child 24.8 s   14.0 s
+    both of the last two                19.2 s   12.8 s
+  Three processes use 40 to 57 % more CPU in all, and the database's needs
+  about 70 MB. If one stage is split off, take the database: it gains most and
+  a slow disk then no longer holds up the parser.
 - A 14.7 hour capture replays in minutes, so only a much slower machine or a
-  much busier site would need it. It would have to carry the chunker counters,
-  log lines, events, the btmon restart after a controller move and
-  drain_pipeline across processes, and fork before the database opens.
+  much busier site would need it. It would have to carry the info scan queues,
+  ConnectTracker, GATT results, chunker counters, log lines, events, the btmon
+  restart after a controller move and drain_pipeline across processes. SQLite
+  connections do not survive a fork: the child has to open its own.

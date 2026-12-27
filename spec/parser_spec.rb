@@ -220,6 +220,32 @@ end
 # A failed Read Remote Version Complete still carries a full payload, filled with
 # Reserved (0xff) / Manufacturer 65535. Recording it overwrites a device's real
 # version with junk, which is what happened on-device to 26 of 65 version reads.
+describe "BlueHydra::Parser#parse_single_line" do
+  def attributes(line)
+    parser = BlueHydra::Parser.new
+    parser.parse_single_line(line, "le", "last_seen: 1449765068")
+    parser.attributes
+  end
+
+  it "takes a field by its whole label only" do
+    address = "02:00:00:00:00:01"
+    ["Address", "Peer address", "LE Address", "BR/EDR Address"].each do |label|
+      expect(attributes("        #{label}: #{address} (Static)\r\n")[:address]).to eq([address]), label
+    end
+    ["Direct address", "Peer resolvable private address"].each do |label|
+      expect(attributes("        #{label}: #{address} (Static)\r\n")).to eq({}), label
+    end
+  end
+
+  it "takes the UUID out of a service data label" do
+    expect(attributes("        Service Data (UUID 0xfe9f): 0000\r\n")).to eq(le_service_uuids: ["0xfe9f"])
+  end
+
+  it "ignores lines without a label" do
+    ["", "\r\n", "        Connectable\r\n", ":\r\n"].each { |line| expect(attributes(line)).to eq({}), line.inspect }
+  end
+end
+
 describe "BlueHydra::Parser failed remote-version reads" do
   def version_chunk(status)
     [[

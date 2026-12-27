@@ -1462,9 +1462,9 @@ describe "BlueHydra::Runner GATT integration" do
       # recorded call means that result has been processed to the end
       allow(runner).to receive(:push_to_queue) { |*args| pushed << args }
       allow(BlueHydra::ConnectTracker).to receive(:record_connectable).and_call_original
-      allow(BlueHydra::Device).to receive(:update_or_create_from_result).and_wrap_original do |m, result|
+      allow(BlueHydra::Device).to receive(:update_or_create_from_result).and_wrap_original do |m, result, *recent|
         applied << result
-        m.call(result)
+        m.call(result, *recent)
       end
     end
 

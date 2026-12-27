@@ -151,10 +151,10 @@ module BlueHydra
       totals = { seconds: 0.0, writes: 0 }
       clock  = method(:now)
       BlueHydra::Device.singleton_class.prepend(Module.new do
-        define_method(:update_or_create_from_result) do |result|
+        define_method(:update_or_create_from_result) do |*args|
           started = clock.call
           begin
-            super(result)
+            super(*args)
           ensure
             totals[:seconds] += clock.call - started
             totals[:writes]  += 1

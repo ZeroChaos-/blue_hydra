@@ -472,6 +472,8 @@ module BlueHydra
     # == Returns
     #   Integer value for number of whitespace chars
     def legacy_features(chunk)
+      return chunk unless chunk.any? { |line| line.include?("Features[") }
+
       out = []
       i = 0
       while i < chunk.length
@@ -492,15 +494,15 @@ module BlueHydra
     end
 
     def line_depth(line)
-      line[/\A\s+/]&.length || 0
+      line.index(/\S/) || line.length
     end
 
     def parse_single_line(line, bt_mode, timestamp)
       line = line.strip
-      case
+      case line[0, line.index(":") || 0]
 
       # TODO make use of handle
-      when line =~ /^Handle:/
+      when "Handle"
         # The current btmon format can combine handle + address on ONE line:
         #   "Handle: 256 Address: AA:BB:CC:DD:EE:FF (Vendor)"
         # This case is matched before the Address case, so it MUST also pull the
@@ -515,7 +517,7 @@ module BlueHydra
           set_attr("address".to_sym, $1)
         end
 
-      when line =~ /^Address:/ || line =~ /^Peer address:/ || line =~ /^(?:LE|BR\/EDR) Address:/
+      when "Address", "Peer address", "LE Address", "BR/EDR Address"
         addr, *addr_type = line.split(': ')[1].split(" ")
         set_attr("address".to_sym, addr)
 
@@ -523,19 +525,19 @@ module BlueHydra
           set_attr("le_random_address_type".to_sym, addr_type.join(' '))
         end
 
-      when line =~ /^LMP version:/
+      when "LMP version"
         # only trust the version if the event carrying it succeeded (see
         # @failed_status) - a failed read reports Reserved (0xff)
         set_attr("lmp_version".to_sym, line.split(': ')[1]) unless @failed_status
 
-      when line =~ /^Manufacturer:/
+      when "Manufacturer"
         # same event, same problem: a failed read reports 65535 here
         set_attr("manufacturer".to_sym, line.split(': ')[1]) unless @failed_status
 
-      when line =~ /^UUID:/
+      when "UUID"
         set_attr("#{bt_mode}_service_uuids".to_sym, line.split(': ')[1])
 
-      when line =~ /^Address type:/
+      when "Address type"
         set_attr("#{bt_mode}_address_type".to_sym, line.split(': ')[1])
 
       # A LEGACY advertising report names the PDU type on one line instead of
@@ -552,41 +554,27 @@ module BlueHydra
       # says nothing either way, so it records nothing rather than recording
       # false. A bare "0x...." value is the extended form's bitmask arriving here
       # ungrouped; the flags are not on this line, so it is skipped too.
-      when line =~ /^Event type:/
+      when "Event type"
         value = line.split(': ', 2)[1].to_s
         unless value =~ /\A0x/ || value =~ /Scan response/i
           set_attr("#{bt_mode}_connectable".to_sym, !!(value =~ /\AConnectable/))
         end
 
-      when line =~ /^TX power:/
+      when "TX power"
         value = advertised_tx_power(line.split(': ')[1])
         set_attr("#{bt_mode}_tx_power".to_sym, value) if value
 
-      when line =~ /^Name \(short\):/
+      when "Name (short)"
         set_attr("short_name".to_sym, line.split(': ')[1])
 
-      when line =~ /^Name:/ || line =~ /^Name \(complete\):/
+      when "Name", "Name (complete)"
         set_attr("name".to_sym, line.split(': ')[1])
 
-      when line =~ /^Firmware:/
+      when "Firmware"
         set_attr(:firmware, line.split(': ')[1])
 
-      when line =~ /^Service Data \(/
-        #this has a lot of data, data that can change, data we don't really care about
-        #(UUID 0xfe9f): 0000000000000000000000000000000000000000
-        full_service_data = line.split('Service Data ')[1]
-        extracted_service_uuid = full_service_data.scan(/\(([^)]+)\)/).flatten[0]
-        #"UUID 0xfe9f"
-        just_uuid = extracted_service_uuid.split('UUID ')[1]
-        #0xfe9f
-        # We are throwing multiple very different values into this field.  To normalize the output we *should*
-        # do a lookup on this uuid and reformat to be "Information (0xefef)" to match the other sources
-        # This gets wrapped as "Unknown (0xfe9f)" by device model, but we should do a lookup, probably in device
-        # model, to read who registered this if possible.
-        set_attr("#{bt_mode}_service_uuids".to_sym, just_uuid)
-
       #  "Appearance: Watch (0x00c0)"
-      when line =~ /^Appearance:/
+      when "Appearance"
         set_attr(:appearance, line.split(': ')[1])
 
       # The iBeacon range used to be derived here, from a tx_power threaded in by
@@ -594,7 +582,7 @@ module BlueHydra
       # manufacturer data that carries the measured power, in both report forms,
       # so the value was always still nil at this point. See set_ibeacon_range,
       # which runs once the whole chunk has been read.
-      when line =~ /^RSSI:/
+      when "RSSI"
         rssi = line.split(': ')[1].to_s.split(' ')[0,2].join(' ')
         if rssi =~ RSSI_RE
           set_attr("#{bt_mode}_rssi".to_sym, {
@@ -603,11 +591,23 @@ module BlueHydra
           })
         end
 
-
       else
+        if line.start_with?("Service Data (")
+          #this has a lot of data, data that can change, data we don't really care about
+          #(UUID 0xfe9f): 0000000000000000000000000000000000000000
+          full_service_data = line.split('Service Data ')[1]
+          extracted_service_uuid = full_service_data.scan(/\(([^)]+)\)/).flatten[0]
+          #"UUID 0xfe9f"
+          just_uuid = extracted_service_uuid.split('UUID ')[1]
+          #0xfe9f
+          # We are throwing multiple very different values into this field.  To normalize the output we *should*
+          # do a lookup on this uuid and reformat to be "Information (0xefef)" to match the other sources
+          # This gets wrapped as "Unknown (0xfe9f)" by device model, but we should do a lookup, probably in device
+          # model, to read who registered this if possible.
+          set_attr("#{bt_mode}_service_uuids".to_sym, just_uuid)
         # we only might need to see this in debug mode, no need to take up the
         # memory
-        if BlueHydra.config["log_level"] == 'debug'
+        elsif BlueHydra.config["log_level"] == 'debug'
           set_attr("#{bt_mode}_unknown".to_sym, line)
         end
         #BlueHydra.logger.warn("Unhandled line: #{line}")
@@ -625,13 +625,15 @@ module BlueHydra
       output = []
 
       nested = false
+      last_depth = nil
       arr.each do |x|
+        depth = line_depth(x)
 
         if output.last
 
           last_line = output.last[-1]
 
-          if line_depth(last_line) == line_depth(x)
+          if last_depth == depth
 
             if x =~ /Features:/ && last_line =~ /Page: \d/
               nested = true
@@ -643,12 +645,12 @@ module BlueHydra
               output << [x]
             end
 
-          elsif line_depth(last_line) > line_depth(x)
+          elsif last_depth > depth
             # we are outdenting
             nested = false
             output << [x]
 
-          elsif line_depth(last_line) < line_depth(x)
+          elsif last_depth < depth
             # we are indenting further
             nested = true
             output.last << x
@@ -656,6 +658,8 @@ module BlueHydra
         else
           output << [x]
         end
+
+        last_depth = depth
       end
 
       output

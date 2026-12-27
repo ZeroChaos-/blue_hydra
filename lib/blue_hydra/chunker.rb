@@ -101,6 +101,9 @@ module BlueHydra
     STATUS_RE           = /^\s*Status: /.freeze
     STATUS_SUCCESS_RE   = /^\s*Status: Success \(0x00\)/.freeze
 
+    # The time in a header line, without its fraction
+    SECOND_RE = /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?=.\d*\s*$)/.freeze
+
     # initialize with incoming (from btmon) and outgoing (to parser) queues
     def initialize(incoming_q, outgoing_q)
       @incoming_q = incoming_q
@@ -114,7 +117,11 @@ module BlueHydra
     # non-placeholder, non-Direct addresses in a list of lines, one entry per
     # address line
     def self.addresses(lines)
-      lines.select { |x| x.include?("ddress: ") && !x.include?("Direct address") }.join("").scan(ADDRESS_RE).flatten.reject { |a| a == NULL_ADDRESS }
+      lines.filter_map do |line|
+        next unless line.include?("ddress: ") && !line.include?("Direct address")
+        address = line[ADDRESS_RE, 1]
+        address unless address == NULL_ADDRESS
+      end
     end
 
     # Worker method which takes in  batches of data from the incoming queue,
@@ -125,6 +132,7 @@ module BlueHydra
 
       # start with an empty working set before any messages have been received
       working_set = []
+      ts = last_second = nil
 
       # pop a chunk (array of lines of filtered btmon output) off the
       # incoming queue
@@ -209,10 +217,12 @@ module BlueHydra
         # Time.strptime parses the known format directly. It keeps the same
         # local-time interpretation as Time.parse (no zone in the string), and
         # the fractional seconds are discarded by to_i just as before.
-        ts = Time.strptime(
-          current_msg.first.strip.scan(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}.\d*$/)[0],
-          "%Y-%m-%d %H:%M:%S.%N"
-        ).to_i
+        # Many messages share a second, so the last one is kept.
+        second = current_msg.first[SECOND_RE]
+        unless second && second == last_second
+          ts          = Time.strptime(second, "%Y-%m-%d %H:%M:%S").to_i
+          last_second = second
+        end
         current_msg << "last_seen: #{ts}"
 
         # add the current message to the working set
@@ -242,6 +252,7 @@ module BlueHydra
       end
 
       msg.each do |line|
+        next unless line.include?("Handle: ")
         inline = INLINE_HANDLE_RE.match(line)
         @handles[inline[1].to_i] = inline[2] if inline && inline[2] != NULL_ADDRESS
       end

@@ -227,17 +227,14 @@ module BlueHydra
         # lines of output will be stacked up here until a message is complete
         # and pushed into @parse_queue
         buffer = []
+        rawlog = BlueHydra.config["btmon_rawlog"] && !BlueHydra.config["file"]
 
         begin
           # handle the streaming output line by line
           stdout.each do |line|
 
-            # periodically flush the gzip log(s) so an ungraceful stop leaves a
-            # recoverable file rather than a trailer-less, truncated one
-            flush_logs_if_due
-
             # log used btmon output for review if we are in debug mode
-            if BlueHydra.config["btmon_rawlog"] && !BlueHydra.config["file"]
+            if rawlog
               @rawlog_writer.puts(line.chomp)
             end
 
@@ -257,7 +254,7 @@ module BlueHydra
 
             # A new message starts on a non-whitespace line. Compute once and
             # reuse it for both the truncation check and the buffer flush below.
-            new_message = line =~ /^\S/
+            new_message = line.match?(/\A\S/)
 
             # Count btmon lines that look truncated/wrapped from too small a
             # column width (which silently breaks parsing). Only message header
@@ -284,6 +281,9 @@ module BlueHydra
             # When we get a line that starts with non-whitespace we are dealing
             # with a new message starting
             if new_message
+              # periodically flush the gzip log(s) so an ungraceful stop leaves a
+              # recoverable file rather than a trailer-less, truncated one
+              flush_logs_if_due
 
               # if we have nothing in the buffer its our first message of the
               # run so we dont need to do anything but if we have a non-zero

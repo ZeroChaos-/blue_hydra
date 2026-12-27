@@ -575,6 +575,7 @@ end
 
 # The models read their columns from the open database.
 require 'blue_hydra/device'
+require 'blue_hydra/device_cache'
 require 'blue_hydra/sync_version'
 
 BlueHydra::SYNC_VERSION = BlueHydra::SyncVersion.first.version
