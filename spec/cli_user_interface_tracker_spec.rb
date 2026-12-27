@@ -233,4 +233,31 @@ describe BlueHydra::CliUserInterfaceTracker do
       expect(row[:name]).to eq("Complete Name")
     end
   end
+
+  describe "the row a message belongs to" do
+    let(:beacon)  { { le_proximity_uuid: "u", le_major_num: "1", le_minor_num: "2" } }
+    let(:company) { { company: "Example ", le_company_data: "0102" } }
+    let(:rows) do
+      { "other" => { address: "02:00:00:00:00:01" }, "same" => { address: "02:00:00:00:00:02" },
+        "beacon" => { address: "02:00:00:00:00:03" }.merge(beacon),
+        "company" => { address: "02:00:00:00:00:04" }.merge(company) }
+    end
+    let(:runner) { instance_double(BlueHydra::Runner, cui_status: rows) }
+
+    def id_for(address, attrs = {})
+      described_class.new(runner, [[]], attrs.transform_values { |value| [value] }, address).uuid
+    end
+
+    it "is found by address, then by iBeacon values, then by company data" do
+      expect(id_for("02:00:00:00:00:02", beacon)).to eq("same")
+      expect(id_for("02:00:00:00:00:09", beacon.merge(company))).to eq("beacon")
+      expect(id_for("02:00:00:00:00:09", company.merge(company: "Example (0x0001)"))).to eq("company")
+    end
+
+    it "is a new one when values are missing or differ, rather than matching rows that lack them too" do
+      [{}, beacon.merge(le_minor_num: "3"), { le_major_num: "1" }, { company: "Example " }].each do |attrs|
+        expect(rows).not_to have_key(id_for("02:00:00:00:00:09", attrs))
+      end
+    end
+  end
 end

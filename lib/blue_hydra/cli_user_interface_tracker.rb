@@ -244,18 +244,7 @@ module BlueHydra
       @attrs = attrs
       @address = addr
 
-      cui_k = cui_status.keys
-      cui_v = cui_status.values
-
-      match1 = cui_v.select{|x|
-        x[:address] == @address
-      }.first
-
-      # if there is already a key with this address get the uuid from the
-      # keys
-      if match1
-        @uuid = cui_k[cui_v.index(match1)]
-      end
+      @uuid = row_id { |row| row[:address] == @address }
 
       # if we don't have uuid attempt a second match using le meta info
       unless @uuid
@@ -263,14 +252,10 @@ module BlueHydra
         @lmn  = attrs[:le_major_num].first      if attrs[:le_major_num]
         @lmn2 = attrs[:le_minor_num].first      if attrs[:le_minor_num]
 
-        match2 = cui_v.select{|x|
-          x[:le_proximity_uuid] && x[:le_proximity_uuid] == @lpu &&
-          x[:le_major_num]      && x[:le_major_num]      == @lmn &&
-          x[:le_minor_num]      && x[:le_minor_num]      == @lmn2
-        }.first
-
-        if match2
-          @uuid = cui_k[cui_v.index(match2)]
+        if @lpu && @lmn && @lmn2
+          @uuid = row_id do |row|
+            row[:le_proximity_uuid] == @lpu && row[:le_major_num] == @lmn && row[:le_minor_num] == @lmn2
+          end
         end
       end
 
@@ -279,20 +264,20 @@ module BlueHydra
         @c = attrs[:company].first.split('(').first if attrs[:company]
         @d = attrs[:le_company_data].first          if attrs[:le_company_data]
 
-        match3 = cui_v.select{|x|
-          x[:company]          && x[:company] == @c &&
-          x[:le_company_data]  && x[:le_company_data] == @d
-        }.first
-
-        if match3
-          @uuid = cui_k[cui_v.index(match3)]
-        end
+        @uuid = row_id { |row| row[:le_company_data] == @d && row[:company] == @c } if @c && @d
       end
 
       # if still no uuid, generate a random one
       unless @uuid
         @uuid = SecureRandom.uuid
       end
+    end
+
+    # Id of the first row the block accepts. Runs for every parsed message, over
+    # as many rows as there are devices around.
+    def row_id
+      cui_status.each_pair { |id, row| return id if yield row }
+      nil
     end
 
     # alias for cui status blob from the runner object
