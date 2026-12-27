@@ -198,6 +198,7 @@ describe "BlueHydra::HciCommand reopening its raw socket" do
     sock = instance_double(Socket, setsockopt: nil)
     allow(sock).to receive(:bind) { |addr| binds << addr.unpack("S!S!S!")[1] }
     allow(Socket).to receive(:new).and_return(sock)
+    allow(BlueHydra::SocketQueue).to receive(:watch)
 
     moving.send(:open_socket)
     current = 0

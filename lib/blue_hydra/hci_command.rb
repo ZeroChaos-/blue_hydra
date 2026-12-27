@@ -48,6 +48,21 @@ module BlueHydra
     EVT_LE_META                    = 0x3e
     SUB_LE_CONNECTION_COMPLETE     = 0x01
     SUB_LE_ENH_CONNECTION_COMPLETE = 0x0a
+    SUB_LE_ADVERTISING_REPORT      = 0x02
+    SUB_LE_EXT_ADVERTISING_REPORT  = 0x0d
+
+    # Refuses advertising reports, which HCI_FILTER cannot tell from other LE
+    # events: in a crowd they filled the queue, and connection events, one per
+    # link and never repeated, were dropped with them.
+    ADVERTISING_FILTER = [
+      [SocketQueue::LOAD_HALF, 0, 0, 0], # packet type, event code
+      [SocketQueue::JUMP_EQ,   0, 4, HCI_EVENT_PKT << 8 | EVT_LE_META],
+      [SocketQueue::LOAD_BYTE, 0, 0, 3], # subevent
+      [SocketQueue::JUMP_EQ,   1, 0, SUB_LE_ADVERTISING_REPORT],
+      [SocketQueue::JUMP_EQ,   0, 1, SUB_LE_EXT_ADVERTISING_REPORT],
+      SocketQueue::REFUSE,
+      SocketQueue::ACCEPT
+    ].freeze
 
     # Read Remote Version Information: OGF 0x01 (Link Control), OCF 0x001D.
     # Wire opcode is (OGF << 10) | OCF = 0x041D. Its one parameter is the 2-byte
@@ -311,7 +326,10 @@ module BlueHydra
 
     def close_socket
       @io_mutex.synchronize do
-        @sock.close if @sock && !@sock.closed?
+        if @sock && !@sock.closed?
+          BlueHydra::SocketQueue.unwatch(:hci, @sock)
+          @sock.close
+        end
         @sock = nil
       end
       @links_mutex.synchronize do
@@ -340,6 +358,8 @@ module BlueHydra
         sock.close rescue nil
         raise "setsockopt(HCI_FILTER) on #{device} failed: #{e.class}: #{e.message}"
       end
+      BlueHydra::SocketQueue.filter(sock, ADVERTISING_FILTER)
+      BlueHydra::SocketQueue.watch(:hci, sock)
       sock
     end
 

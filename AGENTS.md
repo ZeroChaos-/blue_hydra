@@ -153,6 +153,15 @@ detail.
   and `Mgmt` drops any event whose header index is not its own. Command
   Complete and Status are queued to the issuing socket only (`mgmt_cmd_status`,
   `mgmt_cmd_complete` -> `sock_queue_rcv_skb`), so replies need no index check.
+- `SocketQueue`: a message that finds its socket's receive queue full (212,992
+  bytes by default, about 270 messages) is dropped with no error on either side.
+  The kernel queues every advertisement heard on each mgmt control socket
+  (`mgmt_device_found`) and on the raw HCI socket, so among 540 emulated devices
+  coming on at once it dropped command replies, which then cost
+  `Mgmt::DEFAULT_TIMEOUT` ("Stop Discovery timed out"), and connection events.
+  `Mgmt::DEVICE_FOUND_FILTER` and `HciCommand::ADVERTISING_FILTER` refuse those
+  messages before they are queued. A new event read from either socket must get
+  past them, and one the kernel sends per advertisement belongs in them.
 - Device Connected, Disconnected and Connect Failed carry an address type, and
   a dual-mode device reports its BR/EDR and LE links under one address (a
   power cycle after a classic info scan sends Connect Failed for the BR/EDR
@@ -383,6 +392,9 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   one ahead means the controller is absent and commands are held.
   `power-on-ignored` counts the power ons that left the radio off and were sent
   again.
+- messages dropped: what the kernel dropped because a socket's receive queue was
+  full, per socket. `mgmt` and `hci` should read 0; each one may have been a
+  command's reply or a link coming up. `unknown` means it cannot be read.
 - direct LE: `unreachable` (asked, no answer), `passed-over` (timed out while
   other links kept coming up), `error` (never got to ask),
   `abandoned` (our budget ran out) and `conn-limit` (controller out of LE slots,

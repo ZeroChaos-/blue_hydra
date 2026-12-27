@@ -87,6 +87,17 @@ module BlueHydra
     EV_USER_CONFIRM_REQUEST = 0x000F
     EV_USER_PASSKEY_REQUEST = 0x0010
 
+    # Refuses Device Found, which the kernel sends for every advertisement heard
+    # and btmon already gives us. In a crowd it filled the queue, and a command's
+    # reply dropped with it left the caller waiting out DEFAULT_TIMEOUT.
+    EV_DEVICE_FOUND     = 0x0012
+    DEVICE_FOUND_FILTER = [
+      [SocketQueue::LOAD_HALF, 0, 0, 0], # event code, little-endian
+      [SocketQueue::JUMP_EQ,   0, 1, [EV_DEVICE_FOUND].pack("v").unpack1("n")],
+      SocketQueue::REFUSE,
+      SocketQueue::ACCEPT
+    ].freeze
+
     # mgmt Add/Remove Device address types (NB: these differ from the LE
     # advertising report codes - here 0x00 is BR/EDR, not LE public).
     ADDR_TYPE_BREDR = 0x00
@@ -893,9 +904,7 @@ module BlueHydra
       end
       @reader_thread   = nil
       @presence_thread = nil
-      @io_mutex.synchronize do
-        @sock.close if @sock && !@sock.closed?
-      end
+      @io_mutex.synchronize { close_socket }
     end
 
     # ------------------------------------------------------------------
@@ -2123,7 +2132,7 @@ module BlueHydra
 
     def reopen
       @io_mutex.synchronize do
-        @sock.close if @sock && !@sock.closed?
+        close_socket
         @sock = open_socket
       end
     end
@@ -2132,7 +2141,16 @@ module BlueHydra
       sock = Socket.new(AF_BLUETOOTH, Socket::SOCK_RAW, BTPROTO_HCI)
       # struct sockaddr_hci { __u16 family; __u16 dev; __u16 channel; }
       sock.bind([AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL].pack("S!S!S!"))
+      BlueHydra::SocketQueue.filter(sock, DEVICE_FOUND_FILTER)
+      BlueHydra::SocketQueue.watch(:mgmt, sock)
       sock
+    end
+
+    # The caller holds @io_mutex.
+    def close_socket
+      return if @sock.nil? || @sock.closed?
+      BlueHydra::SocketQueue.unwatch(:mgmt, @sock)
+      @sock.close
     end
 
     def send_command(opcode, params, index = @index)

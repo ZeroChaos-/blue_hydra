@@ -187,6 +187,12 @@ describe BlueHydra::CliUserInterface do
       BlueHydra::ConnectTracker.reset!
     end
 
+    it "renders how many messages each socket dropped, and which it cannot tell" do
+      allow(BlueHydra::SocketQueue).to receive(:drops) { |name| { mgmt: 3, hci: 0 }[name] }
+      lines = with_log_level("debug") { render_lines(CuiCountersFakeRunner.new) }
+      expect(lines).to include("Messages dropped: btmon: unknown, mgmt: 3, hci: 0")
+    end
+
     describe "conn-limit (Requirement 13.12)" do
       it "renders on the Direct LE line between abandoned and dropped" do
         before = tracker.le_direct_conn_limit_count

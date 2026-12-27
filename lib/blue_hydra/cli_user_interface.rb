@@ -571,6 +571,9 @@ HELP
                      "power-on-ignored: #{runner.mgmt.power_on_ignored_count}\n"
             lines += 1
           end
+          pbuff << "Messages dropped: " +
+                   %i[btmon mgmt hci].map { |name| "#{name}: #{BlueHydra::SocketQueue.drops(name) || 'unknown'}" }.join(", ") + "\n"
+          lines += 1
           # conn-limit sits here and not on the GATT line: EMLINK is the local
           # controller refusing a direct connect for want of a link slot, a
           # Direct_Connect_Path outcome, even though held GATT Walks are the

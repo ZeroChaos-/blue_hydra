@@ -127,6 +127,7 @@ class Landing
     end
     lines << "  logged #{r[:errors].size} different errors, first: #{r[:errors].first}" unless r[:errors].empty?
     lines << format("  results shed: %d, memory %d MB", r[:shed], r[:rss_mb])
+    lines << "  messages dropped: " + r[:dropped].map { |name, n| "#{name} #{n || 'unknown'}" }.join(", ") if r[:dropped]
     { delay: "first heard", found: "coming on" }.each do |key, from|
       lines << "  seconds from #{from} to stored: " + r[key].map { |name, s| "#{name} #{s}" }.join(", ")
     end
@@ -230,7 +231,7 @@ class Landing
       cruise: phase(samples, reports, @cruise_at, @landed_at), landed: phase(samples, reports, @landed_at, @stopped_at),
       errors: log_errors, completion: completion(devices),
       shed: samples.map { |s| s[:shed] }.max.to_i, rss_mb: samples.map { |s| s[:rss_kb] }.max.to_i / 1024,
-      delay: spread.(delays), found: spread.(found), counters: samples.last&.fetch(:counters), inquiries: proxy.inquiries,
+      dropped: samples.last&.fetch(:dropped, nil), delay: spread.(delays), found: spread.(found), counters: samples.last&.fetch(:counters), inquiries: proxy.inquiries,
       inquiries_finished: proxy.inquiries_finished, given_up: samples.last&.dig(:given_up)&.transform_values(&:size),
       given_up_addresses: samples.last&.fetch(:given_up, nil), requests: samples.last&.fetch(:requests, nil), gaps: gaps,
       kinds: kinds(devices, by_address), left: devices.count(&:left_at), late_tries: devices.sum(&:late_tries),
