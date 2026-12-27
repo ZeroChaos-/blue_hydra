@@ -19,9 +19,11 @@ module BlueHydra
   #     FAILED_RETRY_INTERVAL. Nothing is queued for it: the device has to be seen
   #     again, since one that has left is not worth radio time. The Runner makes
   #     one exception, for classic devices.
-  #   * One that never got its turn is due at once.
-  #   * STRIKE_LIMIT failures in a row and the request is given up until the
-  #     device goes offline.
+  #   * One that never got its turn is due at once. It says nothing about the
+  #     device, so it is no strike.
+  #   * STRIKE_LIMIT failures in a row and the request is given up: it is due
+  #     again GIVEN_UP_RETRY after its last failure, or once the device has been
+  #     offline.
   #   * A device already waiting for its connection is not asked for twice.
   #
   # Whoever takes a device off a queue must report how that ended, with one of
@@ -53,10 +55,9 @@ module BlueHydra
     # Only keeps a device that fails at once from being tried in a hot loop.
     FAILED_RETRY_INTERVAL = 5
 
-    # Missed turns that add up to one strike. A device that is present and never
-    # answers uses up radio time each round, so it must be written off in a
-    # crowd too, only later.
-    MISSED_TURNS_PER_STRIKE = 3
+    # Seconds a request that was given up waits, from its last failure, for one
+    # more try. Long enough that devices that never answer cost little radio time.
+    GIVEN_UP_RETRY = 600
 
     # Seconds without a sighting after which a waiting LE device is taken to have
     # left. Longer than the time between two whole discovery passes
@@ -72,11 +73,7 @@ module BlueHydra
     MONOTONIC = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 
     # What is known of one request to one device.
-    Request = Struct.new(:strikes, :missed, :succeeded_at) do
-      def given_up?
-        strikes >= STRIKE_LIMIT
-      end
-    end
+    Request = Struct.new(:strikes, :struck_at, :succeeded_at)
 
     # One device on one transport. +asked+ is the request its connection was
     # asked for, nil when it is not waiting for one.
@@ -101,11 +98,11 @@ module BlueHydra
         ask(address, :le) do |entry|
           next if entry.walking || !connectable_enough?(address, entry)
           version, walk = entry.requests.values_at(:version, :gatt)
-          next if version.given_up?
+          next if out?(version)
           next :version if version.succeeded_at.nil?
           walk_fresh = fresh?(walk)
           if fresh?(version)
-            :gatt if gatt && !walk_fresh && (hash_retry || !walk.given_up?)
+            :gatt if gatt && !walk_fresh && (hash_retry || !out?(walk))
           elsif !(gatt && walk_fresh)
             # A walk ends seconds after the version read on its connection.
             # Waiting for both to be due keeps them on one.
@@ -118,7 +115,7 @@ module BlueHydra
       def ask_info(address)
         ask(address, :classic) do |entry|
           info = entry.requests[:info]
-          :info unless info.given_up? || fresh?(info)
+          :info unless out?(info) || fresh?(info)
         end
       end
 
@@ -126,7 +123,7 @@ module BlueHydra
       def succeeded(address, request)
         update(address, request) do |entry|
           record = entry.requests[request]
-          record.strikes = record.missed = 0
+          record.strikes = 0
           record.succeeded_at = now
           @counters[request][:succeeded] += 1
           release(entry) if request == :info
@@ -160,13 +157,7 @@ module BlueHydra
       # The round ended without this device getting its turn: the controller
       # makes one LE connection at a time and was busy with others.
       def missed_turn(address, transport = :le)
-        update(address, transport) do |entry|
-          record = entry.requests[entry.asked || :version]
-          record.missed += 1
-          strike(entry, entry.asked || :version) if record.missed >= MISSED_TURNS_PER_STRIKE
-          release(entry)
-        end
-        nil
+        dropped(address, transport)
       end
 
       # Taken off its queue untried.
@@ -206,7 +197,7 @@ module BlueHydra
           entry.walking = nil
           record = entry.requests[:gatt]
           if result == :succeeded
-            record.strikes = record.missed = 0
+            record.strikes = 0
             record.succeeded_at = now
             @counters[:gatt][:succeeded] += 1
           else
@@ -273,7 +264,7 @@ module BlueHydra
       end
 
       def given_up?(address, request = :version)
-        !!peek(address, request) { |entry| entry.requests[request].given_up? }
+        !!peek(address, request) { |entry| out?(entry.requests[request]) }
       end
 
       def waiting?(address, transport = :le)
@@ -284,13 +275,13 @@ module BlueHydra
       def given_up
         @mutex.synchronize do
           REQUESTS.to_h do |request|
-            [request, @devices.select { |_, entry| entry.requests[request]&.given_up? }.map { |(_, address), _| address }]
+            [request, @devices.select { |_, entry| (record = entry.requests[request]) && out?(record) }.map { |(_, address), _| address }]
           end
         end
       end
 
       # request => { asked:, succeeded:, failed:, given_up: } since the start.
-      # failed counts strikes, so three missed turns are one.
+      # given_up counts the devices each time they reach STRIKE_LIMIT.
       def counters
         @mutex.synchronize { @counters.transform_values(&:dup) }
       end
@@ -354,7 +345,7 @@ module BlueHydra
 
       def new_entry(transport)
         requests = transport == :le ? %i[version gatt] : %i[info]
-        Entry.new(requests: requests.to_h { |request| [request, Request.new(0, 0)] })
+        Entry.new(requests: requests.to_h { |request| [request, Request.new(0)] })
       end
 
       def update(address, request)
@@ -387,14 +378,19 @@ module BlueHydra
         !record.succeeded_at.nil? && now - record.succeeded_at < rate
       end
 
+      # Given up, and not due for another try yet?
+      def out?(record)
+        record.strikes >= STRIKE_LIMIT && now - record.struck_at < GIVEN_UP_RETRY
+      end
+
       def rate
         BlueHydra.config["info_scan_rate"].to_i
       end
 
       def strike(entry, request)
         record = entry.requests[request]
-        record.missed   = 0
-        record.strikes += 1
+        record.strikes  += 1
+        record.struck_at = now
         @counters[request][:failed]   += 1
         @counters[request][:given_up] += 1 if record.strikes == STRIKE_LIMIT
         record

@@ -176,10 +176,13 @@ describe "BlueHydra::Runner backoff" do
 
       runner.push_to_queue(:classic, classic)
       scan_next
-      now[0] += 10_000
+      now[0] += tracker::GIVEN_UP_RETRY - 1
       runner.push_to_queue(:classic, classic)
       expect(runner.info_scan_queue).to be_empty
       expect(tracker.given_up[:info].size).to eq(1)
+      now[0] += 1
+      runner.push_to_queue(:classic, classic)
+      expect(runner.info_scan_queue.size).to eq(1)
     end
 
     it "waits info_scan_rate from its success" do

@@ -128,19 +128,36 @@ describe BlueHydra::ConnectTracker do
       expect(described_class.strikes(mac)).to eq(0)
     end
 
-    it "gives up after STRIKE_LIMIT failures in a row, or that many times MISSED_TURNS_PER_STRIKE missed turns" do
+    it "gives up after STRIKE_LIMIT failures in a row, for GIVEN_UP_RETRY from each failure on" do
       fail_version(2)
+      2.times do
+        expect(described_class.ask_le(mac)).to eq(:version)
+        described_class.failed(mac)
+        expect(described_class.given_up).to eq(version: [mac], gatt: [], info: [])
+        now[0] += described_class::GIVEN_UP_RETRY - 0.1
+        expect(described_class.ask_le(mac)).to be_nil
+        now[0] += 0.1
+      end
       expect(described_class.ask_le(mac)).to eq(:version)
-      described_class.failed(mac)
-      now[0] += 10_000
-      expect(described_class.ask_le(mac)).to be_nil
+      described_class.succeeded(mac, :version)
+      expect(described_class.strikes(mac)).to eq(0)
+    end
 
-      (described_class::MISSED_TURNS_PER_STRIKE * described_class::STRIKE_LIMIT).times do
+    # When three missed turns were a strike, 103 of the 111 devices without a
+    # version after 45 minutes among 720 emulated ones had been given up.
+    it "never gives up on a device for missed turns, not even one in its retry" do
+      30.times do
         expect(described_class.ask_le(other)).to eq(:version)
         described_class.missed_turn(other)
       end
-      expect(described_class.ask_le(other)).to be_nil
-      expect(described_class.given_up).to eq(version: [mac, other], gatt: [], info: [])
+      expect(described_class.strikes(other)).to eq(0)
+
+      fail_version(3)
+      now[0] += described_class::GIVEN_UP_RETRY
+      3.times do
+        expect(described_class.ask_le(mac)).to eq(:version)
+        described_class.missed_turn(mac)
+      end
     end
 
     it "counts failures in a row only" do
@@ -316,7 +333,8 @@ describe BlueHydra::ConnectTracker do
 
   # Property: whatever happens to a device, one that is seen is asked for exactly
   # when it is not waiting, not within FAILED_RETRY_INTERVAL of a failure or a
-  # refusal, not within info_scan_rate of a success and not given up; so it is
+  # refusal, not within info_scan_rate of a success nor within GIVEN_UP_RETRY of the third
+  # failure in a row or a later one; so it is
   # never left waiting, never tried in a hot loop and never tried past the limit.
   it "keeps to its rules over any sequence of sightings and outcomes" do
     srand(1)
@@ -325,7 +343,7 @@ describe BlueHydra::ConnectTracker do
     300.times do
       described_class.reset!
       described_class.clock = -> { now[0] }
-      waiting, blocked_until, fresh_until, strikes, missed, trace = false, -1, -1, 0, 0, []
+      waiting, blocked_until, fresh_until, retry_at, strikes, trace = false, -1, -1, -1, 0, []
       60.times do
         step = steps.sample
         next if %i[failed refused missed_turn dropped came_up read].include?(step) && !waiting
@@ -333,30 +351,28 @@ describe BlueHydra::ConnectTracker do
         case step
         when Array then now[0] += step.last
         when :see
-          due = !waiting && now[0] >= blocked_until && now[0] >= fresh_until && strikes < 3
+          due = !waiting && now[0] >= blocked_until && now[0] >= fresh_until && (strikes < 3 || now[0] >= retry_at)
           asked = described_class.ask_le(mac)
           expect(asked).to eq(due ? :version : nil), "wrong after #{trace.inspect}"
           waiting ||= due
           next
         when :offline
           described_class.forget(mac)
-          waiting, blocked_until, strikes, missed = false, -1, 0, 0
+          waiting, blocked_until, strikes = false, -1, 0
           next
         when :read
           described_class.succeeded(mac, :version)
           described_class.link_ended(mac)
-          fresh_until, strikes, missed = now[0] + rate, 0, 0
+          fresh_until, strikes = now[0] + rate, 0
         when :came_up, :failed
           described_class.public_send(step == :failed ? :failed : :link_ended, mac)
-          blocked_until, missed = now[0] + 5, 0
+          blocked_until, retry_at = now[0] + 5, now[0] + described_class::GIVEN_UP_RETRY
           strikes += 1
         when :refused
           described_class.refused(mac)
           blocked_until = now[0] + 5
         when :missed_turn
           described_class.missed_turn(mac)
-          missed += 1
-          strikes, missed = strikes + 1, 0 if missed == 3
         when :dropped then described_class.dropped(mac)
         end
         waiting = false unless step.is_a?(Array)

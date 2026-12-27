@@ -226,7 +226,8 @@ detail.
 - `ConnectTracker.missed_turn`: the controller makes one LE connection at a
   time, and one to a device that advertises every 2 s keeps it for 2 s or more.
   A device that got no answer while others kept connecting was not asked, so it
-  is `passed-over`, not a strike. Three missed turns make one strike.
+  is `passed-over`, and never a strike: a crowd would give up most of the
+  devices that advertise slowest without having failed to reach any.
 - `ConnectTracker.ask_le`: an LE link always gets a version read and is always
   offered to the GATT scanner, so there is one kind of LE connect, asked for
   while either is missing.
@@ -392,6 +393,7 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
 - requests: `asked` = `ok` + `failed` + missed turns, refusals and drops, per
   request type. `failed` counts strikes, so `version ok` can exceed what was
   asked for it: every link reads a version, whatever it was raised for.
+  A request given up is tried again `GIVEN_UP_RETRY` after its last failure.
   `given-up` climbing while devices stay online means the limit or
   `FAILED_RETRY_INTERVAL` is too tight. `gone` devices left the queue untried.
 - discovery re-arm: read `issued`, `rate-limited`, `owed-sent`, `watchdog`,

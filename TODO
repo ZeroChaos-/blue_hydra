@@ -554,9 +554,10 @@ Open items
   queued: over a 47 hour run the gap between two failures of one address was min
   571 s, median 617 s, by when most private addresses had changed.
 - To check on device: STRIKE_LIMIT with the short cooldown. Three quick failures
-  give a device up until it goes offline, so one that stays online and is only
-  briefly out of reach is lost. `given-up` on the debug line shows it. If it is
-  too tight, let strikes decay with time, or let the cooldown grow with them.
+  give a device up for GIVEN_UP_RETRY (10 minutes); `given-up` on the debug line
+  shows how many. Missed turns are no strikes, so a device that never answers in
+  a crowd is asked every round. The emulated crowd has none like that, so what
+  it costs has to be measured on device.
 - Still open: the config floor of info_scan_rate is 45 s. Nothing depends on it
   any more, so it can be lowered.
 

@@ -102,7 +102,7 @@ The following options can be set:
 * `info_scan_rate`: seconds until a device that was read successfully is read again, defaults to 600.  Values too small will be set to 45.  Value of 0 disables info scanning.
   The wait starts with a success, separately for the version of an LE device, its GATT data and the info scan of a classic
   device. After a failure the device is tried again when it is next seen, 5 seconds later at the earliest; a classic
-  device is also retried once without being seen. After three failures in a row it is left alone until it has been offline.
+  device is also retried once without being seen. After three failures in a row it is left alone for 10 minutes, or until it has been offline.
 * `btmon_log`: `true|false`, if set to true will log filtered btmon output
 * `btmon_rawlog`: `true|false`, if set to true will log unfiltered btmon output
 * `file`: if set to a filepath that file will be read in rather than doing live device interactions
