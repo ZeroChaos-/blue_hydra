@@ -71,6 +71,10 @@ module BlueHydra
     TRUNCATION_RE = /\.\.\s+\(0x[0-9a-f]/i.freeze
 
     STATUS_RE         = /^\s+Status: /.freeze
+    # LE Connection Complete and LE Enhanced Connection Complete, second line
+    LE_CONNECT_COMPLETE_RE = /^\s+LE (?:Enhanced )?Connection Complete \(0x(?:01|0a)\)/.freeze
+    STATUS_CANCELLED_RE    = /^\s+Status: Unknown Connection Identifier \(0x02\)/.freeze
+
     STATUS_SUCCESS_RE = /^\s+Status: Success \(0x00\)/.freeze
 
     # Flush the gzip log(s) to disk once at least this many seconds have elapsed
@@ -425,6 +429,14 @@ module BlueHydra
       !status.nil? && status.match?(STATUS_SUCCESS_RE)
     end
 
+    # The end of an LE connect the kernel cancelled. The controller reports it
+    # with an all-zero address, so it is about no device.
+    def cancelled_le_connect?(buffer)
+      buffer[1].to_s.match?(LE_CONNECT_COMPLETE_RE) &&
+        buffer.any? { |line| line.match?(STATUS_CANCELLED_RE) } &&
+        BlueHydra::Chunker.addresses(buffer).empty?
+    end
+
     def enqueue(buffer)
       first_line = buffer.first
 
@@ -460,6 +472,8 @@ module BlueHydra
             # Command Disallowed, LMP/LL Response Timeout, Connection Timeout...)
             # Current btmon puts a "Request: #N" line before the Status.
             return if (code == "03" || code == "07") && !status_success?(buffer)
+
+            return if code == "3e" && cancelled_le_connect?(buffer)
 
           # elsif, so a surviving HCI event does not pay for this regex - ACL data
           # lines never start with "> HCI Event:". See ACL_DATA_RE.

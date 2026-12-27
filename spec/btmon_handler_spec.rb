@@ -53,6 +53,33 @@ describe BlueHydra::BtmonHandler do
       expect(enqueued?(["hcitool[123]: < HCI Command: LE Set Scan Enable (0x08|0x000c)\r\n"])).to eq(false)
     end
 
+    describe "an LE Connection Complete" do
+      def connect_complete(kind, status, address)
+        ["> HCI Event: LE Meta Event (0x3e) plen 31       #7198 2026-12-27 15:11:10.957884\r\n",
+         "      LE #{kind}\r\n",
+         "        Request: #7155 (226.363 msec)\r\n",
+         "        Status: #{status}\r\n",
+         "        Handle: 0\r\n",
+         "        Peer address: #{address} (OUI 00-00-00)\r\n",
+         "        Peer resolvable private address: 00:00:00:00:00:00 (Non-Resolvable)\r\n"]
+      end
+
+      ["Connection Complete (0x01)", "Enhanced Connection Complete (0x0a)"].each do |kind|
+        it "is dropped if the connect was cancelled and names no device (#{kind})" do
+          cancelled = "Unknown Connection Identifier (0x02)"
+          expect(enqueued?(connect_complete(kind, cancelled, "00:00:00:00:00:00"))).to eq(false)
+          expect(enqueued?(connect_complete(kind, cancelled, "02:00:00:00:00:01"))).to eq(true)
+          expect(enqueued?(connect_complete(kind, "Success (0x00)", "00:00:00:00:00:00"))).to eq(true)
+          expect(enqueued?(connect_complete(kind, "Connection Failed to be Established (0x3e)", "00:00:00:00:00:00"))).to eq(true)
+        end
+      end
+
+      it "is the only LE event dropped for that status" do
+        other = connect_complete("Read Remote Used Features (0x04)", "Unknown Connection Identifier (0x02)", "00:00:00:00:00:00")
+        expect(enqueued?(other)).to eq(true)
+      end
+    end
+
     it "keeps MGMT Device Found but drops other @ events, bare and prefixed" do
       expect(enqueued?(["@ MGMT Event: Device Found (0x0012) plen 14\r\n", "        LE Address: AA:BB:CC:DD:EE:FF\r\n"])).to eq(true)
       expect(enqueued?(["@ MGMT Event: Discovering (0x0013) plen 2\r\n"])).to eq(false)
