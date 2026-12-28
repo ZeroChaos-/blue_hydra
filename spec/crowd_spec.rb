@@ -77,6 +77,15 @@ describe Crowd do
     expect(share.(-45)).to be > share.(-85) + 0.3
   end
 
+  it "loses fewer when each takes less time on the air" do
+    received = [Crowd::Radio::AIRTIME, 0.0001].map do |airtime|
+      radio = Crowd::Radio.new(airtime)
+      500.times { |n| radio.add(device(n % 200, interval: 0.3)) }
+      Array.new(2000) { radio.receive(device(1, rssi: -85), Random.new(_1)) }.compact.size
+    end
+    expect(received[1]).to be > 1.5 * received[0]
+  end
+
   it "reports advertisements only while the host scans" do
     proxy.add([device(1)])
     expect(reported(0.2)).to be_empty

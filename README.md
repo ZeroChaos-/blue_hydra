@@ -413,6 +413,18 @@ device was found, has its version read and its GATT database walked, or after
 `--log-level debug` logs every connect, and `--tree DIR` runs another
 checkout's blue_hydra. With `-t`, the checkout's own ignored `Gemfile.lock` hides
 the image's: if gems are reported missing, use a copy of the tree without it.
+
+By default the VM has CPU to spare and the crowd is about as loud as the air
+allows, since more devices mostly collide. For load, `-c 12` gives the VM 12
+CPUs, and:
+
+- `--busy 12` keeps them all busy with programs that never sleep;
+- `--phones 540 --beacons 540 --laptops 540 --headphones 432 --le-headphones 108
+  --airtime 0.0001` has three times the devices send messages short enough to get
+  through, up to 2,000 a second. No real site does that.
+
+Read "milliseconds from btmon", "results shed" and "messages dropped" first, and
+trust none of it if the host took CPU from the VM or the emulator was late.
 `--profile DIRS` (stackprof's `lib` and extension directories, joined with `:`)
 profiles from the landing on, into `landing.stackprof`.
 

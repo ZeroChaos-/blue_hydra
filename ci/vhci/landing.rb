@@ -10,7 +10,11 @@
 #   ruby ci/vhci/landing.rb [--phones N] [--beacons N] [--laptops N] [--headphones N]
 #                           [--le-headphones N] [--leave PERCENT] [--walk S] [--cruise S] [--landed S] [--seed N]
 #                           [--complete] [--daemon] [--record] [--log-level LEVEL] [--profile DIRS] [--tree DIR]
+#                           [--busy N] [--airtime S]
+# --busy runs N programs that never sleep beside it, and --airtime shortens the
+# advertisements, so that a larger crowd gets through instead of colliding.
 # Results go to $BLUE_HYDRA_VHCI_OUT, or a temporary directory.
+require "etc"
 require "fileutils"
 require "io/console"
 require "json"
@@ -30,7 +34,7 @@ class Landing
   BOOT    = 8 # seconds blue_hydra gets before the measured cruise
 
   DEFAULTS = { phones: 180, beacons: 180, laptops: 180, headphones: 144, le_headphones: 36, leave: 0, walk: 0, complete: false, cruise: 15, landed: 60, seed: 1, daemon: false, record: false,
-               tree: ROOT, log_level: "info", profile: nil }.freeze
+               tree: ROOT, log_level: "info", profile: nil, busy: 0, airtime: Crowd::Radio::AIRTIME }.freeze
 
   attr_reader :result
 
@@ -46,6 +50,8 @@ class Landing
       proxy.add(crowd[:cruise], within: 2) unless @options[:walk].positive?
       with_blue_hydra(proxy.index) do |pid|
         sleep BOOT
+        started = cpu_ticks
+        busy    = Array.new(@options[:busy]) { spawn(RbConfig.ruby, "--disable-gems", "-e", "loop {}") }
         @cruise_at = Time.now.to_f
         sleep @options[:cruise]
         @landed_at = Time.now.to_f
@@ -63,11 +69,31 @@ class Landing
           sleep @options[:landed] / 2.0
         end
         @stopped_at = Time.now.to_f
+        *times, stolen = ticks = cpu_ticks.zip(started).map { |now, before| now - before }
+        @vm = { busy: 100 * (times.sum - times[3] - times[4]) / ticks.sum, steal: (100.0 * stolen / ticks.sum).round(1) }
+      ensure
+        busy&.each { |program| Process.kill("KILL", program) && Process.wait(program) }
       end
       @result = measure(crowd.values.flatten, proxy)
     end
     File.write(File.join(@out, "landing.json"), JSON.pretty_generate(@result))
     @result
+  end
+
+  # Of the whole VM: user nice system idle iowait irq softirq steal
+  def cpu_ticks
+    File.foreach("/proc/stat").first.split[1, 8].map(&:to_i)
+  end
+
+  # Milliseconds from btmon's timestamp on a message to our reading it.
+  def lag
+    counts = Hash.new(0)
+    Dir["#{@probe}.lag.*[0-9]"].each { |file| JSON.parse(File.read(file)).each { |ms, n| counts[ms.to_f] += n } }
+    return if counts.empty?
+    { median: 0.5, p95: 0.95, max: 1.0 }.transform_values do |share|
+      seen = 0
+      counts.sort.find { |_, n| (seen += n) >= share * counts.values.sum }.first
+    end
   end
 
   # --leave PERCENT of the devices, the same ones for the same seed.
@@ -119,14 +145,16 @@ class Landing
     lines = ["Landing: #{r[:devices]} devices, #{r[:heard]} heard, #{r[:stored]} of those stored, exit #{r[:exit]}"]
     %i[cruise landed].each do |phase|
       p = r[phase]
-      lines << format("  %-7s scanning %.0f%%, %.0f reports/s (peak %d), parsed %.0f chunks/s, blue_hydra CPU %.0f%% of a core (peak %.0f%%)",
-                      phase, p[:scanning], p[:reports], p[:peak_reports], p[:chunks], p[:cpu], p[:peak_cpu])
+      lines << format("  %-7s scanning %.0f%%, %.0f reports/s (peak %d), parsed %.0f chunks/s, blue_hydra CPU %.0f%% of a core (peak %.0f%%), its main process %.0f%%",
+                      phase, p[:scanning], p[:reports], p[:peak_reports], p[:chunks], p[:cpu], p[:peak_cpu], p[:main_cpu])
       lines << "          threads: " + p[:threads].map { |name, share| format("%s %.1f%%", name, share) }.join(", ")
       lines << "          discovery thread: " + p[:phases].map { |name, share| "#{name} #{share}%" }.join(", ")
       lines << "          deepest queues: " + p[:queues].map { |name, depth| "#{name} #{depth}" }.join(", ")
     end
     lines << "  logged #{r[:errors].size} different errors, first: #{r[:errors].first}" unless r[:errors].empty?
-    lines << format("  results shed: %d, memory %d MB", r[:shed], r[:rss_mb])
+    lines << format("  results shed: %d, memory %d MB", r[:shed], r[:memory_mb])
+    lines << "  VM: #{r[:cores]} CPUs, #{r[:vm][:busy]}% busy, #{r[:vm][:steal]}% taken by the host; emulator at most #{r[:lateness]} ms late"
+    lines << "  milliseconds from btmon to blue_hydra: " + r[:lag].map { |name, ms| "#{name} #{ms}" }.join(", ") if r[:lag]
     lines << "  messages dropped: " + r[:dropped].map { |name, n| "#{name} #{n || 'unknown'}" }.join(", ") if r[:dropped]
     { delay: "first heard", found: "coming on" }.each do |key, from|
       lines << "  seconds from #{from} to stored: " + r[key].map { |name, s| "#{name} #{s}" }.join(", ")
@@ -158,7 +186,7 @@ class Landing
       sleep 0.2
     end
     raise "btvirt brought up no controller" unless backend
-    proxy = Crowd::CrowdProxy.new(backend, address: ADDRESS, seed: @options[:seed]).start
+    proxy = Crowd::CrowdProxy.new(backend, address: ADDRESS, seed: @options[:seed], airtime: @options[:airtime]).start
     yield proxy
   ensure
     proxy&.stop
@@ -227,10 +255,10 @@ class Landing
     spread      = lambda do |times|
       { median: 0.5, p95: 0.95, max: 1.0 }.transform_values { |share| times.sort[((times.size - 1) * share).round]&.round(2) }
     end
-    { options: @options, exit: @exit, devices: devices.size, heard: heard.size, stored: stored.size, rows: rows.size,
+    { options: @options, exit: @exit, cores: Etc.nprocessors, vm: @vm, lateness: (1000 * proxy.lateness).round, lag: lag, devices: devices.size, heard: heard.size, stored: stored.size, rows: rows.size,
       cruise: phase(samples, reports, @cruise_at, @landed_at), landed: phase(samples, reports, @landed_at, @stopped_at),
       errors: log_errors, completion: completion(devices),
-      shed: samples.map { |s| s[:shed] }.max.to_i, rss_mb: samples.map { |s| s[:rss_kb] }.max.to_i / 1024,
+      shed: samples.map { |s| s[:shed] }.max.to_i, memory_mb: samples.map { |s| s[:memory_kb] }.max.to_i / 1024,
       dropped: samples.last&.fetch(:dropped, nil), delay: spread.(delays), found: spread.(found), counters: samples.last&.fetch(:counters), inquiries: proxy.inquiries,
       inquiries_finished: proxy.inquiries_finished, given_up: samples.last&.dig(:given_up)&.transform_values(&:size),
       given_up_addresses: samples.last&.fetch(:given_up, nil), requests: samples.last&.fetch(:requests, nil), gaps: gaps,
@@ -265,7 +293,7 @@ class Landing
 
   def phase(samples, reports, from, to)
     inside = samples.select { |s| s[:at].between?(from, to) }
-    return { phases: {}, scanning: 0, reports: 0, peak_reports: 0, chunks: 0, cpu: 0, peak_cpu: 0, threads: {}, queues: {} } if inside.size < 2
+    return { phases: {}, scanning: 0, reports: 0, peak_reports: 0, chunks: 0, cpu: 0, peak_cpu: 0, main_cpu: 0, threads: {}, queues: {} } if inside.size < 2
     first, last = inside.first, inside.last
     span    = last[:at] - first[:at]
     scanned = [first, last].map { |s| s[:scanned] }
@@ -275,6 +303,7 @@ class Landing
     { phases: phases, scanning: scanned.all? ? 100 * (scanned[1] - scanned[0]) / span : 0,
       reports: seconds.sum / seconds.size.to_f, peak_reports: seconds.max,
       chunks: (last[:chunks] - first[:chunks]) / span, cpu: 100 * (last[:cpu] - first[:cpu]) / span,
+      main_cpu: 100 * (last[:main_cpu] - first[:main_cpu]) / span,
       peak_cpu: inside.each_cons(4).map { |s| 100 * (s.last[:cpu] - s.first[:cpu]) / (s.last[:at] - s.first[:at]) }.max.to_f,
       threads: threads.reject { |_, share| share.zero? }.sort_by { |_, share| -share }.to_h,
       queues: first[:queues].keys.to_h { |q| [q, inside.map { |s| s[:queues][q] }.max] } }
@@ -291,9 +320,10 @@ end
 if $PROGRAM_NAME == __FILE__
   options = {}
   OptionParser.new do |opts|
-    %i[phones beacons laptops headphones le_headphones leave walk cruise landed seed].each do |name|
+    %i[phones beacons laptops headphones le_headphones leave walk cruise landed seed busy].each do |name|
       opts.on("--#{name.to_s.tr('_', '-')} N", Integer) { |n| options[name] = n }
     end
+    opts.on("--airtime S", Float) { |seconds| options[:airtime] = seconds }
     opts.on("--complete", "end once every device was found and read") { options[:complete] = true }
     opts.on("--daemon", "run blue_hydra without its CUI") { options[:daemon] = true }
     opts.on("--record", "keep btmon's output as landing_btmon.log.gz") { options[:record] = true }

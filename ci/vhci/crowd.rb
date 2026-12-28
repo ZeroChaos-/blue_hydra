@@ -76,8 +76,9 @@ module Crowd
     AIRTIME     = 0.00035 # seconds an advertisement occupies one channel
     SENSITIVITY = -95
 
-    def initialize
-      @load = 0.0
+    def initialize(airtime = AIRTIME)
+      @airtime = airtime
+      @load    = 0.0
     end
 
     attr_reader :load # advertising events per second on the air
@@ -96,7 +97,7 @@ module Crowd
     def receive(device, rng = device.rng)
       rssi  = device.rssi + gauss(rng) * 4
       weak  = ((-40 - rssi) / 45.0).clamp(0.1, 1.0)
-      clear = Math.exp(-2 * @load * AIRTIME * weak)
+      clear = Math.exp(-2 * @load * @airtime * weak)
       rssi.round.clamp(-127, 20) if rssi > SENSITIVITY && rng.rand < clear
     end
 
@@ -291,9 +292,10 @@ module Crowd
     # +duplicates+ is how many advertisements the controller's duplicate filter
     # remembers. Real ones hold few: with filtering on, an MT7925 reported the
     # same device four times in the median scan.
-    def initialize(backend, duplicates: 64, seed: 1, **options)
+    def initialize(backend, duplicates: 64, seed: 1, airtime: Radio::AIRTIME, **options)
       super(backend, **options)
-      @radio      = Radio.new
+      @radio      = Radio.new(airtime)
+      @late       = 0
       @rng        = Random.new(seed)
       @duplicates = duplicates
       @devices    = []
@@ -304,6 +306,12 @@ module Crowd
       @tick       = tick_at(monotonic)
       @added      = Queue.new
       forget_host
+    end
+
+    # Most seconds the emulator has been behind its own clock. A crowd it cannot
+    # keep up with is thinner than it was asked to be.
+    def lateness
+      @late * TICK
     end
 
     # Bring +devices+ on the air, each after a random share of +within+ seconds,
@@ -364,7 +372,8 @@ module Crowd
     end
 
     def run_due
-      now = (monotonic / TICK).floor
+      now   = (monotonic / TICK).floor
+      @late = [@late, now - @tick - 1].max
       while @tick < now
         @tick += 1
         @ticks.delete(@tick)&.each(&:call)
