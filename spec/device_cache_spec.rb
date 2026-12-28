@@ -89,6 +89,42 @@ describe BlueHydra::DeviceCache do
     expect(stored("02:00:00:0C:00:02").size).to eq(1)
   end
 
+  it "does not have the row of a new device returned or read" do
+    write(seen(address))
+    expect(lookups(/RETURNING|SELECT/) { write(seen("02:00:00:0C:00:02")) }).to eq(0)
+  end
+
+  # Property: the record kept of a new device has the values its row has, with
+  # the same classes.
+  it "keeps a new device as reading it back would" do
+    shape = ->(values) { values.sort.map { |column, value| [column, value, value.class] } }
+    text  = ["one", "nul\0cut", "\0", "it's", "caf\u00e9", ""]
+    property_of {
+      extra = {}
+      %i[name firmware company le_tx_power gatt_device_name].each { |column| extra[column] = [choose(*text)] if boolean }
+      extra[:classic_mode]     = [boolean] if boolean
+      extra[:le_mode]          = [boolean] if boolean
+      extra[:le_connectable]   = [boolean] if boolean
+      extra[:le_major_num]     = [range(0, 65_535)] if boolean
+      extra[:le_address_type]  = [choose("Public", "Random")] if boolean
+      extra[:le_flags]         = [choose("LE General Discoverable Mode", "BR/EDR Not Supported")] if boolean
+      extra[:le_service_uuids] = [choose("Battery Service (0x180f)", "Unknown (0xfd6f)")] if boolean
+      extra[:le_rssi]          = [{ t: 1_700_000_000, rssi: "-#{range(30, 99)} dBm" }] if boolean
+      { address: ["02:00:00:0C:%02X:%02X" % [range(0, 255), range(0, 255)]], last_seen: [1_700_000_000] }.merge(extra)
+    }.check(200) do |result|
+      BlueHydra::Device.dataset.delete
+      kept = write(result, described_class.new)
+      expect(shape.(kept.values)).to eq(shape.(BlueHydra::Device.first(id: kept.id).values)), result.inspect
+      expect(kept.new? || kept.modified?).to be(false), result.inspect
+    end
+  end
+
+  it "ships the defaults of a new device, and not again with its next change" do
+    record = write(seen(address).except(:le_mode))
+    expect(record.filthy_attributes).to include(:le_mode, :classic_mode)
+    expect(write(seen(address, name: ["two"]).except(:le_mode)).filthy_attributes).to eq([:name])
+  end
+
   it "finds a device stored before it was made, by address and by UAP/LAP" do
     kept = BlueHydra::Device.new(address: address, name: "kept", status: "online").tap(&:save)
     expect(write(seen(address)).id).to eq(kept.id)

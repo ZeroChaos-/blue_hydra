@@ -638,6 +638,31 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
     end
   end
 
+  # A column without a value holds its default once the row is written.
+  UNSET_VALUES = columns.to_h { |column| [column, default_values[column]] }.freeze
+
+  # SQLite returning the row it was just given takes longer than writing it, so
+  # an INSERT only reports the id. These two are private methods of Sequel's
+  # that it calls to save a new record.
+  private def _use_insert_select?(_dataset)
+    false
+  end
+
+  # Leave the record as reading the row would, which DeviceCache relies on: text
+  # ends at a NUL (Database::CutAtNul) and dates have microseconds.
+  private def _save_refresh
+    @values.each do |column, value|
+      case value
+      when String
+        @values[column] = value[0, value.index("\0")] if value.include?("\0")
+      when Time
+        @values[column] = value.floor(6)
+      end
+    end
+    @values = UNSET_VALUES.merge(@values)
+    _clear_changed_columns(:create)
+  end
+
   # Every value of a new record counts, its defaults included, so that the first
   # sync of a device says which modes it has not been seen in.
   def attribute_dirty?(attr)

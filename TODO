@@ -899,8 +899,9 @@ Open items
   storing is about 0.1 s behind, and then everything is thrown away until the
   queue is empty. A limit of 500 did not help: 95 and 90 % stored without and
   with the btmon process, and p95 rose to 0.5 s. Storing a new device takes
-  340 us (556 before it was no longer looked up), half of it the INSERT, which
-  has SQLite return the whole row. A known device takes 107 us.
+  230 us (556 before it was no longer looked up, 347 while SQLite returned the
+  row it was given). A known device takes 105 us. A prepared INSERT would save
+  another 30 us, but every value would have to be converted here.
 - Tried and without gain: a process that only relays btmon's output or a bigger
   pipe, several writes in one transaction, a lower priority for other threads,
   a separate process for the raw HCI socket. Ractors were not tried.

@@ -566,6 +566,9 @@ read their columns from the open database when they load.
   stored without looking for it first. It may know too many, which costs a query,
   but never too few, which would store a device twice: only
   `update_or_create_from_result` may add devices.
+- A new `Device` is not read back after the INSERT. `Device#_save_refresh` gives
+  the record the values its row has, which `DeviceCache` relies on: anything else
+  that changes a value on its way into the table has to be done there too.
 - `result_queue` holds the parser's Hash, not a copy. The parser must not change
   one after pushing it.
 
