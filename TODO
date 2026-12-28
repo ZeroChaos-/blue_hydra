@@ -872,22 +872,35 @@ Open items
   probes_spec.rb and rearm_spec.rb disconnect such leftovers first
   (Vhci.drop_peer_links); a real peer drops them at its supervision timeout.
 --------------------------------------------------------------------------------
-28. Optional: run part of the pipeline in a second process
+28. btmon and the database have processes of their own
 --------------------------------------------------------------------------------
-- The pipeline's threads share one core, because Ruby runs Ruby code on one
-  thread at a time. Measured by forking stages of the real Runner and sending
-  their output over a pipe (Marshal, 20 at a time), on 6 million lines of a
-  capture, before and after the per-line and per-write work was made cheaper:
-    one process                         35.0 s   17.5 s
-    btmon in a child                    30.8 s   16.7 s
-    btmon and chunker in a child        28.8 s   16.1 s
-    result thread (database) in a child 24.8 s   14.0 s
-    both of the last two                19.2 s   12.8 s
-  Three processes use 40 to 57 % more CPU in all, and the database's needs
-  about 70 MB. If one stage is split off, take the database: it gains most and
-  a slow disk then no longer holds up the parser.
-- A 14.7 hour capture replays in minutes, so only a much slower machine or a
-  much busier site would need it. It would have to carry the info scan queues,
-  ConnectTracker, GATT results, chunker counters, log lines, events, the btmon
-  restart after a controller move and drain_pipeline across processes. SQLite
-  connections do not survive a fork: the child has to open its own.
+- Done: HelperProcess, BtmonWorker, DatabaseWorker (AGENTS.md, "Threads and
+  ownership"). Ruby runs one thread of a process at a time, so reading btmon,
+  parsing and storing took turns, and on a busy computer results were thrown
+  away because of it.
+- Landings (ci/vhci/landing.rb, 12 cores, 5 seeds each, medians). "busy" is
+  --busy 12, "high rate" about 2,000 devices with --airtime. "stored" is the
+  share of the devices heard, "p95" how long a result took to be stored,
+  "behind" the p95 from btmon's timestamp to our reading the message:
+                                 busy                    high rate
+                                 stored  p95     behind  stored  p95     behind
+    before                       78 %    1.45 s  16 ms   82 %    0.53 s  403 ms
+    one discard rule             82 %    1.47 s  17 ms   84 %    0.55 s  428 ms
+    + database process           97 %    0.57 s  17 ms   95 %    0.14 s  71 ms
+    + btmon process              100 %   0.48 s  6 ms    88 %    0.17 s  2 ms
+    + new devices not looked up  100 %   0.30 s  6 ms    93 %    0.12 s  2 ms
+  Without load every version stores 99.9 %. The last row without the btmon
+  process: 94 %, 0.59 s and 93 %, 0.13 s. How much is thrown away at the high
+  rate varies a lot from run to run (0 to 480 results in the last row), so
+  differences of a few percent there mean nothing.
+- Cost: 151 MB instead of 73, and 28 % of a core instead of 20 in a landing
+  without load, of which the main process uses 13.
+- Open: at the high rate a burst can still fill result_queue (200) although
+  storing is about 0.1 s behind, and then everything is thrown away until the
+  queue is empty. A limit of 500 did not help: 95 and 90 % stored without and
+  with the btmon process, and p95 rose to 0.5 s. Storing a new device takes
+  340 us (556 before it was no longer looked up), half of it the INSERT, which
+  has SQLite return the whole row. A known device takes 107 us.
+- Tried and without gain: a process that only relays btmon's output or a bigger
+  pipe, several writes in one transaction, a lower priority for other threads,
+  a separate process for the raw HCI socket. Ractors were not tried.

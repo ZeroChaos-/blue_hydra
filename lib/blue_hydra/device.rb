@@ -235,8 +235,7 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
     d = result[:le_company_data].first      if result[:le_company_data]
 
     record = recent&.take(address) ||
-             first(address: address) ||
-             find_by_uap_lap(address) ||
+             (!recent&.new?(address) && (first(address: address) || find_by_uap_lap(address))) ||
              (lpu && lmn && lmn2 && first(
                le_proximity_uuid: lpu,
                le_major_num: lmn,
@@ -249,7 +248,10 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
 
     # A match other than by address gives the record a new address.
     moved = record.address != address
-    recent&.take(record.address) if moved
+    if moved
+      recent&.take(record.address)
+      recent&.expect(address)
+    end
 
     # if we are processing things here we have, implicitly seen them so
     # mark as online?
@@ -341,9 +343,10 @@ class BlueHydra::Device < Sequel::Model(BlueHydra::DB[BlueHydra::Database::DEVIC
     end
 
     if record.valid?
+      added = record.new? # nothing has its UAP/LAP, or it would have been found
       saved = record.save
       recent&.keep(record) if saved
-      if moved && where(uap_lap: record.uap_lap).count > 1
+      if moved && !added && where(uap_lap: record.uap_lap).count > 1
         BlueHydra.logger.warn("Duplicate UAP/LAP detected: #{record.uap_lap}.")
       end
     else

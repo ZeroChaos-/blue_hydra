@@ -562,6 +562,10 @@ read their columns from the open database when they load.
   them to `Device.update_or_create_from_result` instead of having each one read
   again. That is only right while nothing else writes the table: a change made
   outside that call has to `clear` the cache, as `DatabaseWorker#sweep` does.
+- `DeviceCache` also knows the UAP/LAP of every stored device, so a new one is
+  stored without looking for it first. It may know too many, which costs a query,
+  but never too few, which would store a device twice: only
+  `update_or_create_from_result` may add devices.
 - `result_queue` holds the parser's Hash, not a copy. The parser must not change
   one after pushing it.
 

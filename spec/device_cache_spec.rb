@@ -23,11 +23,11 @@ describe BlueHydra::DeviceCache do
     BlueHydra::Device.where(address: address).all
   end
 
-  # SELECTs that look a device up by its address
-  def lookups
+  # SELECTs that look a device up by its address, or those +pattern+ matches
+  def lookups(pattern = /SELECT .*`address` = /)
     queries = []
     logger = Object.new
-    logger.define_singleton_method(:info) { |sql| queries << sql if sql =~ /SELECT .*`address` = / }
+    logger.define_singleton_method(:info) { |sql| queries << sql if sql =~ pattern }
     %i[debug warn error].each { |level| logger.define_singleton_method(level) { |_| nil } }
     BlueHydra::DB.loggers << logger
     yield
@@ -82,10 +82,50 @@ describe BlueHydra::DeviceCache do
     expect([a, c].map { |addr| small.take(addr).address }).to eq([a, c])
   end
 
+  it "stores a new device without looking for it" do
+    write(seen(address)) # reads the addresses in the table
+    reads = lookups(/SELECT/) { write(seen("02:00:00:0C:00:02")) }
+    expect(reads).to eq(0)
+    expect(stored("02:00:00:0C:00:02").size).to eq(1)
+  end
+
+  it "finds a device stored before it was made, by address and by UAP/LAP" do
+    kept = BlueHydra::Device.new(address: address, name: "kept", status: "online").tap(&:save)
+    expect(write(seen(address)).id).to eq(kept.id)
+    other = described_class.new
+    expect(write(seen("02:FF:00:0C:00:01"), other).id).to eq(kept.id)
+  end
+
+  it "finds a device whose save raised after its row was written" do
+    write(seen("02:00:00:0C:00:09"))
+    allow_any_instance_of(BlueHydra::Device).to receive(:after_save).and_raise("sync failed")
+    expect { write(seen(address)) }.to raise_error("sync failed")
+    allow_any_instance_of(BlueHydra::Device).to receive(:after_save).and_call_original
+    write(seen(address))
+    expect(stored(address).size).to eq(1)
+  end
+
+  it "stores a device again that a sweep deleted" do
+    write(seen(address))
+    BlueHydra::Device.dataset.delete
+    recent.clear
+    write(seen(address))
+    expect(stored(address).size).to eq(1)
+  end
+
+  it "reads the addresses again only after many were added" do
+    small = described_class.new(described_class::MAX, 2)
+    read  = lambda do |n|
+      small.clear
+      lookups(/SELECT `address` FROM/) { write(seen("02:00:00:0E:00:%02X" % n), small) }
+    end
+    expect((1..5).map(&read)).to eq([1, 0, 0, 1, 0])
+  end
+
   # Property: any sequence of results stores the same rows with the cache as
   # without it.
   it "stores what a read of every record would" do
-    addresses = ["02:00:00:0C:00:01", "02:00:01:0C:00:01", "02:00:00:0C:00:02"]
+    addresses = ["02:00:00:0C:00:01", "02:01:00:0C:00:01", "02:00:00:0C:00:02"]
     beacon    = { le_proximity_uuid: ["b1e4d7a0-5c3f-4e21-9a6b-0aa010000001"], le_major_num: [1], le_minor_num: [2] }
     rows      = lambda do |results, cache|
       BlueHydra::Device.dataset.delete
