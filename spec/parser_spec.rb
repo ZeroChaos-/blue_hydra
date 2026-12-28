@@ -364,6 +364,14 @@ describe "BlueHydra::Parser advertising connectability" do
         .to eq([false])
     end
 
+    it "gives a device that is not connectable the flag the kernel has for it" do
+      expect(parse(legacy("Non connectable undirected - ADV_NONCONN_IND (0x03)"))[:le_flags]).to eq(["Not Connectable"])
+      expect(parse(extended("0x0010", "Use legacy advertising PDUs"))[:le_flags]).to eq(["Not Connectable"])
+      expect(parse(legacy("Connectable undirected - ADV_IND (0x00)"))[:le_flags]).to be_nil
+      expect(parse(legacy("Scan response - SCAN_RSP (0x04)"))[:le_flags]).to be_nil
+      expect(parse(extended("0x0013", "Connectable", "Scannable"))[:le_flags]).to be_nil
+    end
+
     it "reads ADV_SCAN_IND as not connectable" do
       expect(parse(legacy("Scannable undirected - ADV_SCAN_IND (0x02)"))[:le_connectable]).to eq([false])
     end

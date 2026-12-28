@@ -200,7 +200,16 @@ detail.
   `Mgmt::DEVICE_FOUND_FILTER` and `HciCommand::ADVERTISING_FILTER` refuse those
   messages before they are queued. A new event read from either socket must get
   past them, and one the kernel sends per advertisement belongs in them.
-  btmon has to see the advertisements. It empties its socket only as fast as we
+- `BtmonHandler.monitor_filter`: the kernel tells the monitor channel about each
+  LE advertisement as the controller's report and again as a mgmt Device Found
+  per open mgmt control socket (`hci_send_monitor_ctrl_event`), ours and
+  bluetoothd's. The report has all of it, so `#enqueue` drops an LE Device Found
+  and the filter keeps it from btmon, with other messages `#enqueue` drops. That
+  filter replaces btmon's own for `-i`, so it checks the index too. Before adding
+  a message to it, make sure that btmon does not need it to print another one
+  (`spec/vhci/btmon_filter_spec.rb`), and before using one, that it gets past.
+  There is no filter with `btmon_rawlog`.
+- btmon has to see the advertisements. It empties its socket only as fast as we
   read its terminal, so what waits for us waits there, and
   `BtmonHandler#adopt_sockets` gives it a longer queue. The socket is btmon's
   own: pidfd_getfd gives us a descriptor on it, which a container needs

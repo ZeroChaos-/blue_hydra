@@ -24,8 +24,11 @@ module BlueHydra
     HCI_DROP_CODES = ["0f", "13"].to_set.freeze
 
     # MGMT "Device Found" (0x0012) is the only "@" line we keep; it carries an
-    # address the chunker needs. Every other local/MGMT event is noise.
+    # address the chunker needs. Every other local/MGMT event is noise. So is one
+    # for an LE device: it repeats the advertising report btmon printed too, once
+    # for every program with a mgmt socket.
     MGMT_DEVICE_FOUND_RE = /^@ MGMT Event: .* \(0x0012\)/.freeze
+    LE_ADDRESS_RE        = /^\s+LE Address: /.freeze
 
     # bluez monitor "= ..." notes / index bookkeeping we drop
     NOTE_DROP_RE = /^= (bluetoothd: Unable to|New Index:|Delete Index:|Open Index:|Close Index:|Index Info:|Note:)/.freeze
@@ -88,6 +91,45 @@ module BlueHydra
     # on its terminal until we read it, so its backlog waits there, and the
     # default (212,992) held less than a second of a crowd's advertisements.
     SOCKET_QUEUE = 4 * 1024 * 1024
+
+    # Monitor message types (include/net/bluetooth/hci_mon.h)
+    MON_EVENT        = 3
+    MON_CTRL_COMMAND = 16
+    MON_CTRL_EVENT   = 17
+    # sent and received ACL, SCO and ISO data
+    MON_DATA         = [4, 5, 6, 7, 18, 19].freeze
+
+    # What the kernel is not to give btmon: messages #enqueue would drop, if they
+    # are frequent and btmon needs nothing from them to print the others (it takes
+    # the manufacturer from a Command Complete, and connections from their
+    # events). A socket has one filter, so this has to refuse other controllers
+    # too, as the one btmon attaches for -i does.
+    #
+    # A message is u16 type, u16 index and u16 length, little-endian, then an HCI
+    # event, or for MON_CTRL_EVENT a u32 cookie, the u16 mgmt event code and its
+    # parameters. Device Found has the address type after the 6-byte address.
+    def self.monitor_filter(index)
+      le16    = ->(value) { [value].pack("v").unpack1("n") }
+      refused = [*MON_DATA, MON_CTRL_COMMAND]
+      [
+        [SocketQueue::LOAD_HALF, 0, 0, 2],
+        [SocketQueue::JUMP_EQ,   1, 0, le16.(index)],
+        SocketQueue::REFUSE,
+        [SocketQueue::LOAD_HALF, 0, 0, 0],
+        [SocketQueue::JUMP_EQ,   refused.size + 2, 0, le16.(MON_EVENT)],
+        [SocketQueue::JUMP_EQ,   refused.size + 3, 0, le16.(MON_CTRL_EVENT)],
+        *refused.each_with_index.map { |type, n| [SocketQueue::JUMP_EQ, refused.size - n + 6, 0, le16.(type)] },
+        SocketQueue::ACCEPT,
+        [SocketQueue::LOAD_BYTE, 0, 0, 6],
+        [SocketQueue::JUMP_EQ,   4, 5, 0x13], # Number of Completed Packets
+        [SocketQueue::LOAD_HALF, 0, 0, 10],
+        [SocketQueue::JUMP_EQ,   0, 2, le16.(Mgmt::EV_DEVICE_FOUND)],
+        [SocketQueue::LOAD_BYTE, 0, 0, 18],
+        [SocketQueue::JUMP_EQ,   1, 0, Mgmt::ADDR_TYPE_BREDR],
+        SocketQueue::REFUSE,
+        SocketQueue::ACCEPT
+      ]
+    end
 
     # A terminal hands over at most a page at a time
     READ_SIZE = 4096
@@ -380,17 +422,20 @@ module BlueHydra
       false
     end
 
-    # Give btmon's socket a longer queue and have its drops counted, best effort.
-    # Returns our descriptors for it.
+    # Give btmon's socket a longer queue and a filter and have its drops counted,
+    # best effort. Returns our descriptors for it. A raw log gets every message.
     def adopt_sockets(pid)
       return [] unless @command.start_with?("btmon")
+      index  = @command[/ -i hci(\d+)/, 1]
+      filter = self.class.monitor_filter(index.to_i) if index && !BlueHydra.config["btmon_rawlog"]
       BlueHydra::SocketQueue.of_process(pid, BlueHydra::Mgmt::AF_BLUETOOTH).each do |sock|
         BlueHydra::SocketQueue.enlarge(sock, SOCKET_QUEUE)
+        BlueHydra::SocketQueue.filter(sock, filter) if filter
         BlueHydra::SocketQueue.watch(:btmon, sock)
       end
     rescue SystemCallError, NotImplementedError, NoMethodError => e # Kernel#syscall is deprecated
-      BlueHydra.logger.info("btmon's socket cannot be reached (#{e.message}), so it keeps the default queue and " \
-                            "what it drops is not counted")
+      BlueHydra.logger.info("btmon's socket cannot be reached (#{e.message}), so it keeps the default queue, " \
+                            "gets messages we do not need and what it drops is not counted")
       []
     end
 
@@ -422,7 +467,7 @@ module BlueHydra
     # We dispatch on that marker so a message only runs the handful of rules for
     # its group instead of the whole list. Stripping the prefix also unifies the
     # bare and "bluetoothd[pid]:"-prefixed variants: e.g. every "@" line except
-    # MGMT Device Found is dropped whether or not it carries a tool prefix.
+    # a classic MGMT Device Found is dropped whether or not it carries a tool prefix.
     #
     # numbers from bluez monitor/packet.c static const struct event_data event_table
     def status_success?(buffer)
@@ -487,8 +532,9 @@ module BlueHydra
           return
 
         when "@"
-          # local / MGMT events are noise except MGMT Device Found (0x0012)
+          # local / MGMT events are noise except a classic Device Found (0x0012)
           return unless marker =~ MGMT_DEVICE_FOUND_RE
+          return if buffer[1].to_s.match?(LE_ADDRESS_RE)
 
         when "="
           # bluez monitor notes / index bookkeeping

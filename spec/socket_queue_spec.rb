@@ -39,6 +39,32 @@ describe BlueHydra::SocketQueue do
     expect(received(BlueHydra::HciCommand::ADVERTISING_FILTER, adverts + others)).to eq(others)
   end
 
+  # u16 type, u16 index, u16 length and the payload, as the kernel gives btmon
+  def monitor(type, payload, index: 1)
+    [type, index, payload.bytesize].pack("v3") + payload
+  end
+
+  def mgmt_event(code, params)
+    [7, code].pack("Vv") + params
+  end
+
+  def device_found(address_type)
+    mgmt_event(0x0012, [*1..6, address_type, 0xc4, 0, 0, 0, 0, 0, 0].pack("C*"))
+  end
+
+  it "keeps from btmon what is about other controllers or frequent and not used" do
+    unused = [4, 5, 6, 7, 16, 18, 19].map { |type| monitor(type, "\x01\x20\x02\x00ab") } +
+             [monitor(3, "\x13\x05\x01\x01\x00\x01\x00")] +
+             [1, 2].map { |type| monitor(17, device_found(type)) } +
+             ((0x0001..0x0031).to_a - [0x0012] + [0x1200]).map { |code| monitor(17, mgmt_event(code, "\x00" * 14)) }
+    used   = ((0..0xff).to_a - [0x13]).map { |code| monitor(3, [code, 2, 0x13, 0x13].pack("C*")) } +
+             [0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21].map { |type| monitor(type, "") } +
+             [monitor(17, device_found(0))]
+    other  = [0, 2, 256, 257, 0xffff].map { |index| monitor(3, "\x3e\x02\x02\x00", index: index) }
+    expect(received(BlueHydra::BtmonHandler.monitor_filter(1), unused + used + other)).to eq(used)
+    expect(received(BlueHydra::BtmonHandler.monitor_filter(256), unused + used + other)).to eq([other[2]])
+  end
+
   it "reaches the sockets of one family in a child process, and gives them a longer queue" do
     ours, theirs = UNIXSocket.pair(:DGRAM)
     ready, go = IO.pipe

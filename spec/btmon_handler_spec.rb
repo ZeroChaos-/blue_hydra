@@ -80,8 +80,11 @@ describe BlueHydra::BtmonHandler do
       end
     end
 
-    it "keeps MGMT Device Found but drops other @ events, bare and prefixed" do
-      expect(enqueued?(["@ MGMT Event: Device Found (0x0012) plen 14\r\n", "        LE Address: AA:BB:CC:DD:EE:FF\r\n"])).to eq(true)
+    it "keeps a classic MGMT Device Found but drops other @ events, bare and prefixed" do
+      found = ["@ MGMT Event: Device Found (0x0012) plen 14\r\n", "        BR/EDR Address: AA:BB:CC:DD:EE:FF\r\n"]
+      expect(enqueued?(found)).to eq(true)
+      expect(enqueued?(["bluetoothd[123]: #{found[0]}", found[1]])).to eq(true)
+      expect(enqueued?([found[0], "        LE Address: AA:BB:CC:DD:EE:FF (Static)\r\n"])).to eq(false)
       expect(enqueued?(["@ MGMT Event: Discovering (0x0013) plen 2\r\n"])).to eq(false)
       expect(enqueued?(["bluetoothd[123]: @ MGMT Open: bluetoothd (privileged) version 1.23\r\n"])).to eq(false)
       expect(enqueued?(["bluetoothd[123]: @ MGMT Command: Start Discovery (0x0023) plen 1\r\n"])).to eq(false)
@@ -613,13 +616,13 @@ describe BlueHydra::BtmonHandler do
     let(:sock) { instance_double(Socket, close: nil) }
 
     # The shipped read loop over a program called btmon that prints +output+.
-    def run_btmon(output)
+    def run_btmon(output, options = "-T")
       Dir.mktmpdir("btmon_spec") do |dir|
         File.write("#{dir}/btmon", "#!/bin/sh\nprintf '#{output}'\n", perm: 0o755)
         path = ENV["PATH"]
         ENV["PATH"] = "#{dir}:#{path}"
         begin
-          BlueHydra::BtmonHandler.new("btmon -T", Queue.new)
+          BlueHydra::BtmonHandler.new("btmon #{options}", Queue.new)
         rescue BtmonExitedError
           nil
         ensure
@@ -628,7 +631,7 @@ describe BlueHydra::BtmonHandler do
       end
     end
 
-    before { allow(BlueHydra::SocketQueue).to receive_messages(enlarge: nil, watch: nil, unwatch: nil) }
+    before { allow(BlueHydra::SocketQueue).to receive_messages(enlarge: nil, filter: nil, watch: nil, unwatch: nil) }
 
     it "gets a longer queue and has its drops counted until btmon ends" do
       allow(BlueHydra::SocketQueue).to receive(:of_process).and_return([sock])
@@ -638,6 +641,23 @@ describe BlueHydra::BtmonHandler do
       expect(BlueHydra::SocketQueue).to have_received(:watch).with(:btmon, sock).once
       expect(BlueHydra::SocketQueue).to have_received(:unwatch).with(:btmon, sock).once
       expect(sock).to have_received(:close).once
+    end
+
+    it "gets a filter for the controller btmon is on, but not for a raw log or without -i" do
+      allow(BlueHydra::SocketQueue).to receive(:of_process).and_return([sock])
+      filters = []
+      allow(BlueHydra::SocketQueue).to receive(:filter) { |*args| filters << args }
+      output = "Bluetooth monitor ver 5.88\\n= Note: a\\n= Note: b\\n"
+      run_btmon(output, "--columns 170 -T -i hci12")
+      expect(filters).to eq([[sock, BlueHydra::BtmonHandler.monitor_filter(12)]])
+      run_btmon(output)
+      Dir.mktmpdir do |dir|
+        allow(BlueHydra).to receive(:config).and_return(BlueHydra.config.merge("btmon_rawlog" => true))
+        allow(Dir).to receive(:exist?).and_call_original
+        allow(Dir).to receive(:exist?).with("/var/log/blue_hydra").and_return(false)
+        Dir.chdir(dir) { run_btmon(output, "-T -i hci12") }
+      end
+      expect(filters.size).to eq(1)
     end
 
     it "is not looked for while only the version has been printed, or in a replay" do

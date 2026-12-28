@@ -11,7 +11,7 @@ require_relative 'support/btmon_replay_harness'
 # The fixture is described in spec/fixtures/btmon_gatt_walk.README.md: three
 # Walks interleaving on handles 2048 to 2050 while discovery reports other
 # devices, full-width (--columns 170) so nothing is truncated. The numbers the
-# sanity examples pin (65 messages on raw_queue, 63 results, 129 ACL messages
+# sanity examples pin (51 messages on raw_queue, 49 results, 129 ACL messages
 # in 708 lines) are the ones recorded there under "Replay result" and "Line
 # prefixes".
 module GattReplayHarness
@@ -115,23 +115,22 @@ describe "GATT walk capture replay (BtmonHandler -> Chunker -> Parser)" do
   # Pins the fixture to the capture the README describes. A reformat (a
   # different --columns, CRLF endings, a prefix change) or a handler filter
   # change shows up here by name rather than as an opaque diff below.
-  it "is the capture the README describes: 65 messages reach raw_queue, 63 results, every counter 0" do
-    expect(verbatim.raw_messages.size).to eq(65)
+  it "is the capture the README describes: 51 messages reach raw_queue, 49 results, every counter 0" do
+    expect(verbatim.raw_messages.size).to eq(51)
 
     tally = verbatim.raw_messages.map { |m| event_name(m) }.tally
     expect(tally).to eq(
       "LE Meta Event"                => 42,
-      "MGMT Event: Device Found"     => 14,
       "Read Remote Version Complete" => 4,
       "Disconnect Complete"          => 4,
       "Inquiry Complete"             => 1
     )
 
-    # 64 of the 65 are chunk starts (Inquiry Complete is not and carries no
+    # 50 of the 51 are chunk starts (Inquiry Complete is not and carries no
     # address, so it merges silently); the chunker flushes a working set only
-    # when the next start arrives, so the final one is never flushed and 63
+    # when the next start arrives, so the final one is never flushed and 49
     # chunks reach the parser, each resolving to one device
-    expect(verbatim.results.size).to eq(63)
+    expect(verbatim.results.size).to eq(49)
     expect(verbatim.results.map { |r| (r[:address] || []).uniq.size }).to all(eq(1))
 
     # full-width capture, no address-bearing event missing from the start

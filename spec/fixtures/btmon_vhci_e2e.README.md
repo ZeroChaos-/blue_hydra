@@ -28,6 +28,6 @@ nothing was rewritten. Do not reformat it.
 
 ## Expected replay
 
-211 messages survive the handler and make 208 chunks, one device each, with
+140 messages survive the handler and make 137 chunks, one device each, with
 every chunker counter at 0 (no handle-only events: current btmon resolves the
 handles itself).

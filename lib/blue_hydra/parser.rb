@@ -296,8 +296,7 @@ module BlueHydra
           # group's first line is "Entry 0", with Event type and Props nested
           # under it.
           when grp.any? { |l| l =~ /^\s+Props: 0x/ }
-            set_attr("#{bt_mode}_connectable".to_sym, grp.any? { |l| l.strip == "Connectable" })
-
+            set_connectable(bt_mode, grp.any? { |l| l.strip == "Connectable" })
 
           # Page: 1/1
           # Features: 0x07 0x00 0x00 0x00 0x00 0x00 0x00 0x00
@@ -557,7 +556,7 @@ module BlueHydra
       when "Event type"
         value = line.split(': ', 2)[1].to_s
         unless value =~ /\A0x/ || value =~ /Scan response/i
-          set_attr("#{bt_mode}_connectable".to_sym, !!(value =~ /\AConnectable/))
+          set_connectable(bt_mode, value.start_with?("Connectable"))
         end
 
       when "TX power"
@@ -678,6 +677,12 @@ module BlueHydra
     def set_attr(key, val)
       @attributes[key] ||= []
       @attributes[key] << val
+    end
+
+    # The flag has the name the kernel's Device Found gives it.
+    def set_connectable(bt_mode, connectable)
+      set_attr("#{bt_mode}_connectable".to_sym, connectable)
+      set_attr("#{bt_mode}_flags".to_sym, "Not Connectable") unless connectable
     end
   end
 end

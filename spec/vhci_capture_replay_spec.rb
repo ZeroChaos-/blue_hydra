@@ -48,11 +48,11 @@ describe "btmon_vhci_e2e.log replay (BtmonHandler -> Chunker -> Parser)" do
     Hash.new { |h, k| h[k] = rs.flat_map { |r| r[k] || [] }.uniq }
   end
 
-  it "chunks one device per chunk with nothing discarded: 211 messages, 208 chunks" do
+  it "chunks one device per chunk with nothing discarded: 140 messages, 137 chunks" do
     raw, chunks, results, delta = replay
 
-    expect(raw.size).to eq(211)
-    expect(chunks.size).to eq(208)
+    expect(raw.size).to eq(140)
+    expect(chunks.size).to eq(137)
     expect(results.map { |r| (r[:address] || []).uniq.size }).to all(eq(1))
     expect(delta.values).to all(eq(0))
   end

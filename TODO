@@ -915,6 +915,23 @@ Open items
   while SQLite returned the row it was given). A known device takes 105 us. A
   prepared INSERT would save another 30 us, but every value would have to be
   converted here.
+- Done: LE advertisements are read once. The kernel reports each to the monitor
+  as the controller's report and as a mgmt Device Found, and both were parsed.
+  Now a filter on btmon's socket refuses the second (AGENTS.md, "Kernel facts").
+  Landings, medians, same seeds, CPU in % of a core:
+                                high rate (5)  busy (5)  normal (3)
+    messages parsed per second  1280 -> 673    441 -> 196  443 -> 186
+    CPU                         54 -> 38       24 -> 15    23 -> 15
+  Devices stored did not change. Replaying a capture takes 30 % less time.
+- Open: a landing stalls when the kernel holds Add Device back behind a connect
+  while scan_phase is still filling the list: discovery is off and the phase
+  does not end. One of 54 landings scanned 5 % of the time for it. Add Device timed
+  out in about 1 of 40 earlier ones too. Going on to the connect phase after a
+  held back Add Device would shorten it.
+- Not done: reading btmon's socket instead of its text. It would spare the
+  0.1 s waits for the end of a message and the breakage when btmon's output
+  changes, but needs decoders for every event and field in use, BlueZ's tables
+  of company, service and feature names, and the text parser for captures anyway.
 - Tried and without gain: a process that only relays btmon's output or a bigger
   pipe, several writes in one transaction, a lower priority for other threads,
   a separate process for the raw HCI socket. Ractors were not tried.

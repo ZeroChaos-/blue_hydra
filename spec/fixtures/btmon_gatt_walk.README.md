@@ -122,19 +122,19 @@ as the spawn loop does, `check_for_truncation` on every header line, `enqueue`
 per message), then the real `Chunker` and `Parser`, with `chunk_logger` and
 `send_event` stubbed:
 
-- 65 messages reach `raw_queue`: 42 `LE Meta Event`, 14 `MGMT Event: Device
-  Found`, 4 `Read Remote Version Complete`, 4 `Disconnect Complete`,
-  1 `Inquiry Complete`. Every `ACL Data`, `Number of Completed Packets`,
-  `Command Complete`/`Command Status`, `<` command and non-Device-Found `@`
-  frame is dropped by the handler.
-- 63 parser results. `Inquiry Complete` (0x01) is not a chunk start and carries
+- 51 messages reach `raw_queue`: 42 `LE Meta Event`, 4 `Read Remote Version
+  Complete`, 4 `Disconnect Complete`, 1 `Inquiry Complete`. Every `ACL Data`,
+  `Number of Completed Packets`, `Command Complete`/`Command Status`, `<`
+  command and `@` frame (the 14 Device Found are for LE devices) is dropped by
+  the handler.
+- 49 parser results. `Inquiry Complete` (0x01) is not a chunk start and carries
   no address, so it merges silently into the open chunk; the chunker's final
   working set is never flushed without a following start block (a replay
   artifact, as the steering file notes).
 - Counters: `truncation-detected` 0, `multi-address-line` 0,
   `multiple-unique-address` 0, `zero-address` 0.
-- With every `ACL_DATA_RE` message removed (708 lines): the same 65 messages,
-  the same 63 results in the same order with equal attributes, the same
+- With every `ACL_DATA_RE` message removed (708 lines): the same 51 messages,
+  the same 49 results in the same order with equal attributes, the same
   counters.
 - Through the PTY path (`BtmonHandler.new("cat <fixture>", queue)`) the counters
   and result count are identical; the only difference is `\r\n` inside the raw
