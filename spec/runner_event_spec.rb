@@ -226,6 +226,36 @@ describe "BlueHydra::Runner event-driven waits" do
       expect(results.map { |r| r[:le_flags] }).to eq([["LE General Discoverable Mode"], ["BR/EDR Not Supported"]])
     end
 
+    it "reports a device again when its last result was thrown away" do
+      runner.chunk_queue    = Queue.new
+      runner.cui_name_queue = Queue.new
+      runner.cui_status     = {}
+      hear = lambda do |flag|
+        parsed = runner.chunks_parsed
+        runner.chunk_queue.push([["> HCI Event: LE Meta Event (0x3e) plen 1  2015-12-10 11:31:08.667931\r\n",
+                                  "      LE Advertising Report (0x02)\r\n",
+                                  "        Address: #{address} (Static)\r\n",
+                                  "        Flags: 0x02\r\n", "          #{flag}\r\n",
+                                  "last_seen: 1449765068"]])
+        within(2) { runner.chunks_parsed > parsed && runner.parser_thread.stop? }
+        Array.new(runner.result_queue.size) { runner.result_queue.pop[:le_flags] }
+      end
+      first, second = ["LE General Discoverable Mode"], ["BR/EDR Not Supported"]
+      runner.start_parser_thread
+
+      runner.stunned = true
+      expect(hear.(first.first)).to eq([])
+      runner.stunned = false
+      expect(hear.(first.first)).to eq([first])
+      expect(hear.(first.first)).to eq([])
+
+      runner.stunned = true
+      expect(hear.(second.first)).to eq([])
+      runner.stunned = false
+      expect(hear.(second.first)).to eq([second])
+      expect(hear.(second.first)).to eq([])
+    end
+
     it "has new results thrown away only while more than RESULT_QUEUE_LIMIT wait, until none do" do
       go = Queue.new
       allow(BlueHydra::Device).to receive(:update_or_create_from_result) { go.pop; BlueHydra::Device.new(address: address) }

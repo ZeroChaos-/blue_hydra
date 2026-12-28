@@ -94,6 +94,9 @@ time, and reading btmon and storing took turns with everything else.
   it may use `Device` or `BlueHydra::DB`.
 - Every result handed over gets one answer, so `Runner#results_waiting` counts
   what is in the pipe too. `RESULT_QUEUE_LIMIT` applies to that.
+- The parser hands results on through `Runner#push_result`, which forgets the
+  device when its result is thrown away. Left in `scan_results` it would count as
+  reported, and not be sent again until it changes or a minute has passed.
 - Under `BLUE_HYDRA=test` the result thread runs `DatabaseWorker` itself, on the
   suite's database, and the Runner has the btmon and chunker threads
   (`BtmonThreads`). `spec/helper_process_spec.rb` runs `bin/blue_hydra` with its

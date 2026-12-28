@@ -2208,11 +2208,11 @@ module BlueHydra
                 end
 
                 if needs_push
-                  result_queue.push(attrs) unless self.stunned
+                  push_result(attrs, address, scan_results)
                 end
               else
                 scan_results[address] = attrs.dup # result_queue still holds attrs
-                result_queue.push(attrs) unless self.stunned
+                push_result(attrs, address, scan_results)
               end
 
             end
@@ -2418,6 +2418,17 @@ module BlueHydra
     end
 
     # +request+ is a method of DatabaseWorker. Its answer goes to act_on_answer.
+    # Have a result stored, or throw it away while too many wait. +reported+ then
+    # forgets the device, or it would not be reported again until it changes or a
+    # minute has passed, by when it may have left.
+    def push_result(attrs, address, reported)
+      if self.stunned
+        reported.delete(address)
+      else
+        result_queue.push(attrs)
+      end
+    end
+
     def ask_database(request, *args)
       if @database_process
         @database_process.post(request, *args)

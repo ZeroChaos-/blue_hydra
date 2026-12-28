@@ -895,13 +895,26 @@ Open items
   differences of a few percent there mean nothing.
 - Cost: 151 MB instead of 73, and 28 % of a core instead of 20 in a landing
   without load, of which the main process uses 13.
-- Open: at the high rate a burst can still fill result_queue (200) although
-  storing is about 0.1 s behind, and then everything is thrown away until the
-  queue is empty. A limit of 500 did not help: 95 and 90 % stored without and
-  with the btmon process, and p95 rose to 0.5 s. Storing a new device takes
-  230 us (556 before it was no longer looked up, 347 while SQLite returned the
-  row it was given). A known device takes 105 us. A prepared INSERT would save
-  another 30 us, but every value would have to be converted here.
+- Done: a device whose result was thrown away counted as reported, so that it was
+  not sent again for a minute, and lost if it had left by then. Now its next
+  message is. Landings at the high rate, 10 seeds each, the same for all, with
+  about 19,500 devices heard; "max" is the median of the longest time a result
+  took to be stored:
+                                     missed  thrown away  p95     max
+    before                           1,164   1,917        0.18 s  3.5 s
+    + INSERT without the row back    725     1,248        0.12 s  0.13 s
+    + device sent again              5       1,750        0.13 s  1.9 s
+      with RESULT_QUEUE_LIMIT 500    7       0            0.09 s  0.13 s
+  With "busy", 5 seeds each: 1 missed with 200 (p95 0.16 s), none with 500
+  (0.44 s). Without the device being sent again, 500 threw away 407 and 631
+  results in two of ten runs, so it can still happen there.
+- Bursts of a few hundred results within half a second are what fills the queue;
+  the database could store them in that time. Throwing results away only while
+  more than the limit wait, instead of until none do, gained nothing.
+- Storing a new device takes 230 us (556 before it was no longer looked up, 347
+  while SQLite returned the row it was given). A known device takes 105 us. A
+  prepared INSERT would save another 30 us, but every value would have to be
+  converted here.
 - Tried and without gain: a process that only relays btmon's output or a bigger
   pipe, several writes in one transaction, a lower priority for other threads,
   a separate process for the raw HCI socket. Ractors were not tried.
