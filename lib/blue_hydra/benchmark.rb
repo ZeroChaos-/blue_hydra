@@ -142,35 +142,17 @@ module BlueHydra
 
     def replay(dir)
       load_library(dir)
-      database = time_database_writes
       runner   = BlueHydra::Runner.new
       started  = now
       runner.start
       runner.btmon_thread.join # the whole capture has been read
-      runner.stop              # returns once the last result is written
+      runner.stop              # returns once the last result is stored
       seconds = now - started
 
       check_log(BlueHydra::LOGFILE)
+      database = runner.database_totals
       { "seconds" => seconds, "chunks" => runner.chunks_parsed, "db_seconds" => database[:seconds],
         "writes" => database[:writes], "devices" => BlueHydra::Device.count }
-    end
-
-    # Only the result thread writes, so the totals need no lock.
-    def time_database_writes
-      totals = { seconds: 0.0, writes: 0 }
-      clock  = method(:now)
-      BlueHydra::Device.singleton_class.prepend(Module.new do
-        define_method(:update_or_create_from_result) do |*args|
-          started = clock.call
-          begin
-            super(*args)
-          ensure
-            totals[:seconds] += clock.call - started
-            totals[:writes]  += 1
-          end
-        end
-      end)
-      totals
     end
 
     # A pipeline thread that fails logs it and ends, which would otherwise look

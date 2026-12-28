@@ -12,6 +12,8 @@
 # With BH_HARNESS_MAC_READ_FAILS=1 the hci MAC read returns nothing, so lib sends
 # its FATAL event and exits 1 while it is being required. Runner.new is never
 # reached then, and the at_exit at the bottom writes the report instead.
+# With BH_HARNESS_RUN=1 it does start (spec/helper_process_spec.rb), and
+# BH_HARNESS_SLOW_STORE is how many seconds each write to the database takes.
 require 'json'
 
 BH_HARNESS_REPORT         = ENV.fetch("BH_HARNESS_REPORT")
@@ -33,6 +35,10 @@ File.singleton_class.prepend(Module.new do
   def write(path, *args, **kw)
     path = File.join(Dir.pwd, "blue_hydra.pid") if path.to_s == "/var/run/blue_hydra.pid"
     super(path, *args, **kw)
+  end
+
+  def unlink(*paths)
+    super(*paths.map { |path| path == "/var/run/blue_hydra.pid" ? File.join(Dir.pwd, "blue_hydra.pid") : path })
   end
 end)
 
@@ -116,6 +122,7 @@ TracePoint.new(:end) do |tp|
     end)
   when "BlueHydra::Runner"
     bh_harness_patched[name] = true
+    next if ENV["BH_HARNESS_RUN"]
     BlueHydra::Runner.singleton_class.prepend(Module.new do
       def new(*)
         report = {
@@ -154,6 +161,13 @@ TracePoint.new(:end) do |tp|
         exit!(0)
       end
     end)
+  when "BlueHydra::Device"
+    bh_harness_patched[name] = true
+    if (seconds = ENV["BH_HARNESS_SLOW_STORE"])
+      BlueHydra::Device.singleton_class.prepend(Module.new do
+        define_method(:update_or_create_from_result) { |*args| sleep(seconds.to_f); super(*args) }
+      end)
+    end
   end
 end.enable
 

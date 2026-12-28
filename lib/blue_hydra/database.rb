@@ -153,6 +153,13 @@ module BlueHydra
       upgrade(db)
     end
 
+    # The tables of a database in memory again, which are gone with the
+    # connection that made them.
+    def recreate(db, sync_version)
+      create(db)
+      db[SYNC_VERSIONS].update(version: sync_version)
+    end
+
     def upgrade(db)
       version = db.fetch("PRAGMA user_version").first[:user_version]
       UPGRADES.each do |to, step|

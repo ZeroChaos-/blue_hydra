@@ -206,6 +206,17 @@ terminal of 50 rows and 200 columns, and prints the CPU time it took to keep the
 chunk) and to draw it (per redraw). It then does both with 100, 1,000 and 5,000 made-up devices. The
 time per message should hardly grow with their number, since every message in range costs it.
 
+## Processes
+
+While it scans, blue_hydra is more than one process, so that storing devices does not hold up
+everything else on a busy site:
+
+* `BlueHydra` controls the radio, reads what btmon said and draws the CUI. The PID file has its
+  number, and it is the one to send signals to (INT or TERM to stop, HUP to open the logs again).
+* `BlueHydra database` is the only one that opens the database.
+
+They end together. If one is killed, blue_hydra logs it and exits with status 1.
+
 ## Logging
 
 All data is logged to an sqlite database (unless --no-db) is passed at the command line.  The database `blue_hydra.db` is placed in /etc/blue_hydra if that

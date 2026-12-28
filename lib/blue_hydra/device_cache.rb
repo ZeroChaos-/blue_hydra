@@ -1,5 +1,5 @@
 module BlueHydra
-  # The Device records the result thread wrote last, so that a device that is
+  # The Device records DatabaseWorker wrote last, so that a device that is
   # seen again is not read from the database again. Only right while its owner
   # is the only writer of the table.
   class DeviceCache

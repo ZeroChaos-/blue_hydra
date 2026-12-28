@@ -24,6 +24,7 @@ module BlueHydra
                   :scanner_status,
                   :l2ping_queue,
                   :result_thread,
+                  :database_thread,
                   :stunned,
                   :processing_speed,
                   :mgmt,
@@ -86,6 +87,10 @@ module BlueHydra
       # addresses waiting for their one retry, with the time it is due.
       @connect_reasons = {}
       @classic_retries = {}
+      # Results handed to the database and not answered yet, which the result
+      # thread counts up and the database thread down.
+      @unanswered       = 0
+      @unanswered_mutex = Mutex.new
       # Owned by the parser thread: address => id of its row in cui_status.
       @cui_row_ids = {}
     end
@@ -119,29 +124,6 @@ module BlueHydra
       @stopping = false
       begin
         BlueHydra.logger.debug("Runner starting with command: '#{command}' ...")
-
-        # Check if we have any devices
-        if !BlueHydra::Device.first.nil?
-          #If we have devices, make sure to clean up their states and sync it all
-
-          # Since it is unknown how long it has been since the system run last
-          # we should look at the DB and mark timed out devices as offline before
-          # starting anything else
-          BlueHydra.logger.info("Marking older devices as 'offline'...")
-          BlueHydra::Device.mark_old_devices_offline(true)
-
-          # Sync everything to pwnpulse if the system is connected to the Pwnie
-          # Express cloud
-          BlueHydra.logger.info("Syncing all hosts to Pulse...") if BlueHydra.pulse
-          BlueHydra::Device.sync_all_to_pulse
-
-          # Sync everything to Stream Builder if enabled (Anemoi platform)
-          BlueHydra.logger.info("Syncing all hosts to Stream Builder...") if BlueHydra.stream_builder
-          BlueHydra::Device.sync_all_to_stream_builder
-        else
-          BlueHydra.logger.info("No devices found in DB, starting clean.")
-        end
-        BlueHydra::Pulse.reset
 
         # Query History is used to track what addresses have been pinged
         self.query_history   = {}
@@ -178,11 +160,15 @@ module BlueHydra
         self.chunk_queue        = Queue.new # chunker thread -> parser thread
         self.cui_name_queue     = Queue.new # GATT walk threads -> parser thread (Device Names for the CUI table)
         self.result_queue       = Queue.new # parser thread, GATT walk threads -> result thread
-        self.info_scan_queue    = Queue.new # result thread  -> discovery thread (classic)
-        self.le_info_scan_queue = Queue.new # result thread  -> discovery thread (LE, serviced during discovery)
-        self.l2ping_queue       = Queue.new # result thread  -> discovery thread
+        self.info_scan_queue    = Queue.new # database thread -> discovery thread (classic)
+        self.le_info_scan_queue = Queue.new # database thread -> discovery thread (LE, serviced during discovery)
+        self.l2ping_queue       = Queue.new # database thread -> discovery thread
 
         register_gatt_metrics
+
+        # before any other thread or a Bluetooth socket exists, which the
+        # process it forks would get a copy of
+        start_database
 
         # start the result processing thread
         start_result_thread
@@ -316,6 +302,8 @@ module BlueHydra
           end
         end
 
+      rescue FailedThreadError
+        raise
       rescue => e
         BlueHydra.logger.error("Runner master thread: #{e.message}")
         e.backtrace.each do |x|
@@ -337,7 +325,7 @@ module BlueHydra
       x = {
         raw_queue:         self.raw_queue.length,
         chunk_queue:       self.chunk_queue.length,
-        result_queue:      self.result_queue.length,
+        result_queue:      results_waiting,
         info_scan_queue:   self.info_scan_queue.length,
         le_info_scan_queue: self.le_info_scan_queue.length,
         l2ping_queue:      self.l2ping_queue.length,
@@ -345,6 +333,7 @@ module BlueHydra
         chunker_thread:    self.chunker_thread.status,
         parser_thread:     self.parser_thread.status,
         result_thread:     self.result_thread.status,
+        database_thread:   self.database_thread&.status,
         stopping:          @stopping
       }
 
@@ -473,6 +462,7 @@ module BlueHydra
       self.chunker_thread.kill        if self.chunker_thread
       self.parser_thread.kill         if self.parser_thread
       self.result_thread.kill         if self.result_thread
+      self.database_thread.kill       if self.database_thread
       self.api_thread.kill            if self.api_thread
       self.cui_thread.kill            if self.cui_thread
       self.signal_spitter_thread.kill if self.signal_spitter_thread
@@ -484,6 +474,11 @@ module BlueHydra
       self.info_scan_queue    = nil
       self.le_info_scan_queue = nil
       self.l2ping_queue       = nil
+    end
+
+    # SIGHUP: have the other processes open their logs again too.
+    def reopen_logs
+      @database_process&.reopen_logs
     end
 
     # Put on result_queue at shutdown, behind the last result.
@@ -501,21 +496,22 @@ module BlueHydra
     # Closing a queue hands its reader the entries left and then nil.
     def drain_pipeline
       self.raw_queue.close if self.raw_queue
-      drain_stage("raw_queue", self.raw_queue, self.chunker_thread)
+      drain_stage("raw_queue", self.chunker_thread) { self.raw_queue.length }
       self.chunk_queue.close if self.chunk_queue
-      drain_stage("chunk_queue", self.chunk_queue, self.parser_thread)
+      drain_stage("chunk_queue", self.parser_thread) { self.chunk_queue.length }
       self.result_queue.push(RESULTS_END) if self.result_thread
-      drain_stage("result_queue", self.result_queue, self.result_thread)
+      drain_stage("result_queue", self.database_thread || self.result_thread) { results_waiting }
+      @database_process&.reap
     end
 
-    # Wait for +thread+ to work off +queue+ and end. One that has already died
-    # ends the wait at once.
-    def drain_stage(name, queue, thread)
+    # Wait for +thread+ to work off what the block counts and end. One that has
+    # already died ends the wait at once.
+    def drain_stage(name, thread)
       return unless thread
-      depth   = queue.length
+      depth   = yield
       stalled = 0
       until thread.join(DRAIN_REPORT)
-        remaining = queue.length
+        remaining = yield
         BlueHydra.logger.info("Remaining #{name} depth: #{remaining}") unless self.cui_thread
         stalled = remaining < depth ? 0 : stalled + DRAIN_REPORT
         depth   = remaining
@@ -2416,27 +2412,130 @@ module BlueHydra
       [due - now, HOT_LOOP_PAUSE].max
     end
 
-    # Queue an l2ping for online classic devices last seen more than 7 and
-    # less than 15 minutes ago. The window is in the query so that only those
-    # are loaded.
-    def queue_l2pings
-      now = Time.now.to_i
-      BlueHydra::Device.where(classic_mode: true, status: "online")
-                       .where(Sequel[:last_seen] < now - (60 * 7))
-                       .where(Sequel[:last_seen] > now - (60 * 15)).all.each do |device|
-        self.query_history[device.address] ||= {}
-        if (Time.now.to_i - (60 * 7)) >= self.query_history[device.address][:l2ping].to_i
-
-          l2ping_queue.push({
-            command: :l2ping,
-            address: device.address
-          })
-
-          self.query_history[device.address][:l2ping] = Time.now.to_i
-        end
+    # Queue an l2ping for each of +addresses+ that has not had one for 7 minutes.
+    # query_history is only used here, by the thread that gets the answers.
+    def queue_l2pings(addresses)
+      addresses.each do |address|
+        history = (self.query_history[address] ||= {})
+        next if Time.now.to_i - (60 * 7) < history[:l2ping].to_i
+        l2ping_queue.push({ command: :l2ping, address: address })
+        history[:l2ping] = Time.now.to_i
       end
     end
 
+    # Start the process that has the database and wait until it has cleaned up
+    # after the last run. Specs run its work on the result thread.
+    def start_database
+      if ENV["BLUE_HYDRA"] == "test"
+        ask_database(:startup)
+      else
+        BlueHydra::DB.disconnect # a connection must not be used across a fork
+        @database_process = BlueHydra::HelperProcess.start("BlueHydra database") do |parent|
+          BlueHydra::DatabaseWorker.run(parent)
+        end
+        @database_started = Queue.new
+        start_database_thread
+        ask_database(:startup)
+        @database_started.pop || raise(FailedThreadError, :database_thread)
+      end
+    end
+
+    # The database process' answers, acted on as they come.
+    def start_database_thread
+      self.database_thread = Thread.new do
+        begin
+          @database_totals = @database_process.each_message { |answer| act_on_answer(*answer) }
+        rescue BlueHydra::HelperProcess::Crashed => e
+          BlueHydra.logger.error(e.message)
+          BlueHydra.send_event('blue_hydra',
+          {key: 'blue_hydra_database_process_ended',
+          title: 'Blue Hydras Database Process Ended',
+          message: e.message,
+          severity: 'ERROR'
+          })
+        rescue => e
+          BlueHydra.logger.error("Database thread #{e.message}")
+          e.backtrace.each { |line| BlueHydra.logger.error(line) }
+          BlueHydra.send_event('blue_hydra',
+          {key: 'blue_hydra_database_thread_error',
+          title: 'Blue Hydras Database Thread Encountered An Error',
+          message: "Database thread #{e.message}",
+          severity: 'ERROR'
+          })
+        ensure
+          @database_started.close
+        end
+      end
+      watch_thread(:database_thread)
+    end
+
+    # { writes:, seconds: } of the database, once stop has returned.
+    def database_totals
+      @database_process ? @database_totals : @database&.totals
+    end
+
+    # +request+ is a method of DatabaseWorker. Its answer goes to act_on_answer.
+    def ask_database(request, *args)
+      if @database_process
+        @database_process.post(request, *args)
+      else
+        @database ||= BlueHydra::DatabaseWorker.new
+        act_on_answer(*@database.public_send(request, *args))
+      end
+    end
+
+    def act_on_answer(kind, detail = nil)
+      case kind
+      when :started then @database_started&.push(true)
+      when :swept   then queue_l2pings(detail) unless BlueHydra.config["file"]
+      when :stored
+        result_stored
+        ask_for_more(detail) if detail
+      end
+    end
+
+    # Results on their way to the database: on result_queue, or handed over and
+    # not answered yet.
+    def results_waiting
+      result_queue.length + @unanswered
+    end
+
+    # New results are thrown away from the time more than RESULT_QUEUE_LIMIT
+    # wait until none do. Only a result handed over can start that, so there is
+    # always an answer to come that can end it.
+    def result_handed_over
+      @unanswered_mutex.synchronize do
+        @unanswered += 1
+        self.stunned = true if !BlueHydra.config["file"] && results_waiting - 1 > RESULT_QUEUE_LIMIT
+      end
+    end
+
+    def result_stored
+      @unanswered_mutex.synchronize do
+        @unanswered -= 1
+        self.stunned = false if results_waiting.zero?
+      end
+    end
+
+    # A device was stored: note what it said about connecting to it, and queue it
+    # for a connection if it is one to ask.
+    def ask_for_more(device)
+      # Done for every result rather than only the ones we are about to scan, so
+      # the observation still accumulates while a device sits inside its
+      # info_scan_rate wait. These are the values as they came; the
+      # le_connectable column holds the OR-reduction of the batch.
+      device.connectable.each { |able| BlueHydra::ConnectTracker.record_connectable(device.address, able) }
+      return if BlueHydra.config["file"]
+
+      # beacon type devices do not respond while in advertising mode
+      if device.le_mode && device.company_type !~ /iBeacon/i && device.company !~ /Gimbal/i
+        push_to_queue(:le, device.address, device.le_address_type)
+      end
+      push_to_queue(:classic, device.address) if device.classic_mode && classic_scannable?(device)
+    end
+
+    # Hands results to the database and has it do its regular jobs. What comes
+    # back is acted on by the database thread.
     def start_result_thread
       BlueHydra.logger.info("Result thread starting")
       self.result_thread = Thread.new do
@@ -2448,11 +2547,9 @@ module BlueHydra
           @processing_tracker   = 0
           @processing_timer     = Time.now.to_i
 
-          last_sync = Time.now
-
+          last_sync         = Time.now
           last_device_sweep = Time.now
           ending            = false
-          recent            = BlueHydra::DeviceCache.new
 
           until ending
             result = result_queue.pop(timeout: result_wait(last_device_sweep))
@@ -2460,7 +2557,7 @@ module BlueHydra
             # 1 day in seconds == 24 * 60 * 60 == 86400
             # daily sync
             if Time.now.to_i - 86400 >=  last_sync.to_i
-              BlueHydra::Device.sync_all_to_pulse(last_sync)
+              ask_database(:sync_since, last_sync)
               last_sync = Time.now
             end
 
@@ -2471,10 +2568,10 @@ module BlueHydra
               end
 
               if BlueHydra.daemon_mode
-                queue_depth = result_queue.length
+                queue_depth = results_waiting
                 if queue_depth > 250
                   if (maxdepth < queue_depth)
-                    maxdepth = result_queue.length
+                    maxdepth = queue_depth
                     BlueHydra.logger.warn("Popping off result queue. Max Depth: #{maxdepth} and rising")
                   else
                     BlueHydra.logger.warn("Popping off result queue. Max Depth: #{maxdepth} Currently: #{queue_depth}")
@@ -2487,79 +2584,16 @@ module BlueHydra
               update_processing_speed
               @processing_tracker += 1
 
-              if !BlueHydra.config["file"] && result_queue.length > RESULT_QUEUE_LIMIT
-                self.stunned = true
-              end
-
-              # Two shapes travel on this queue. A GATT Walk result (the hash
-              # GattScanner#walk_result pushes, tagged gatt_walk: true) is
-              # checked for first because it also carries :address and would
-              # otherwise fall into the advertisement branch: its address is a
-              # String not an Array, Device may return nil for it (no record to
-              # update, Requirement 11.14), and nothing below applies to it -
-              # it says nothing about connectability and a Walk ran over a Link
-              # this device already had, so queueing it for another info scan
-              # would be circular. Stunning does not apply either: the scanner
-              # pushes regardless of the flag (11.1) and this loop pops every
-              # entry, so a Walk result is never shed here.
-              if result[:gatt_walk]
-                apply_gatt_walk_result(result, recent)
-
-              elsif result[:address]
-                device = BlueHydra::Device.update_or_create_from_result(result, recent)
-
-                # Record what this advertisement said about connectability for the
-                # discovery thread's connect gate (BlueHydra::ConnectTracker).
-                #
-                # Done for every result rather than only the ones we are about to
-                # scan, so the observation still accumulates while a device sits
-                # inside its info_scan_rate wait.
-                #
-                # This reads the raw per-chunk values, which is why it is not
-                # replaced by device.le_connectable: the column holds the
-                # OR-reduction of the batch, while ConnectTracker wants each
-                # observation as it came.
-                #
-                # Safe to read after the update because update_or_create_from_result
-                # dups the hash before consuming keys out of it.
-                if result[:le_connectable]
-                  result[:le_connectable].uniq.each do |connectable|
-                    BlueHydra::ConnectTracker.record_connectable(device.address, connectable)
-                  end
-                end
-
-                unless BlueHydra.config["file"]
-                  if device.le_mode
-                    #do not info scan beacon type devices, they do not respond while in advertising mode
-                    if device.company_type !~ /iBeacon/i && device.company !~ /Gimbal/i
-                      # pass the parsed LE peer address type through so the
-                      # discovery thread's auto-connect uses it (no DB read; the
-                      # device object is already in memory here in the result
-                      # thread)
-                      push_to_queue(:le, device.address, device.le_address_type)
-                    end
-                  end
-
-                  if device.classic_mode && classic_scannable?(device)
-                    push_to_queue(:classic, device.address)
-                  end
-                end
-
-              else
-                BlueHydra.logger.warn("Device without address #{JSON.generate(result)}")
-              end
+              result_handed_over
+              ask_database(:store, result)
 
               result = result_queue.pop(timeout: 0)
             end
 
             if !ending && Time.now.to_i - DEVICE_SWEEP_INTERVAL >= last_device_sweep.to_i
-              queue_l2pings unless BlueHydra.config["file"]
-              BlueHydra::Device.mark_old_devices_offline
-              recent.clear # the sweep saved and deleted records of its own
+              ask_database(:sweep)
               last_device_sweep = Time.now
             end
-
-            self.stunned = false
 
             # also refresh during fully idle stretches (the inner loop is
             # skipped when the queue is empty) so the speed falls to 0 instead
@@ -2567,6 +2601,8 @@ module BlueHydra
             update_processing_speed
           end
 
+        rescue Errno::EPIPE
+          nil # the database process has ended, which the database thread reports
         rescue => e
           BlueHydra.logger.error("Result thread #{e.message}")
           e.backtrace.each do |x|
@@ -2578,6 +2614,8 @@ module BlueHydra
           message: "Result thread #{e.message}",
           severity: 'ERROR'
           })
+        ensure
+          @database_process&.finish
         end
       end
       watch_thread(:result_thread)
@@ -2642,30 +2680,6 @@ module BlueHydra
       BlueHydra.logger.error("gatt: handoff for #{address} raised #{e.class}: #{e.message}")
     end
 
-    # Write one GATT Walk result to the Device record, on the result thread,
-    # which stays the only writer of the Gatt_Columns (Requirement 11.2).
-    # Device.update_or_create_from_result sees the gatt_walk tag and routes to
-    # Device.apply_gatt_result, which returns the record or nil when no record
-    # has the address; neither is acted on here.
-    #
-    # Rescued so a single bad result cannot end the thread. apply_gatt_result
-    # raises ArgumentError for a result outside its contract - an outcome not
-    # in GattScanner::OUTCOMES_WITH_RESULT, or a characteristic entry outside
-    # GattCharacteristics' schema - which is a fault in the walker or scanner
-    # that built the hash, not in this device's data or anyone else's. Letting
-    # it reach the loop's outer rescue would stop every device's processing for
-    # the rest of the run over one Walk, so it is logged here at error with the
-    # address and backtrace and the loop moves on to the next result. The
-    # requirements say nothing about this case; the steering rule that
-    # best-effort paths degrade rather than raise decides it, the same way
-    # Device.stored_gatt_list treats an unreadable stored column.
-    def apply_gatt_walk_result(result, recent = nil)
-      BlueHydra::Device.update_or_create_from_result(result, recent)
-    rescue => e
-      BlueHydra.logger.error("gatt: #{result[:address]} Walk result not applied, #{e.class}: #{e.message}")
-      e.backtrace.each { |line| BlueHydra.logger.error(line) }
-    end
-
     def update_cui_status(chunk, attrs, address)
       CliUserInterfaceTracker.new(self, chunk, attrs, address, @cui_row_ids).update_cui_status
     end
@@ -2689,16 +2703,16 @@ module BlueHydra
     # what lets the chunker and parser be verified against btmon captures
     # alone.
     #
-    # Why the parser thread and not the result thread, which already handles
-    # the Walk result: cui_status is the live operator table, and the result
-    # thread sits behind database writes that would delay it. The parser
-    # thread already builds every row (update_cui_status, once per chunk) and
+    # Why the parser thread and not the database thread, which gets the answer to
+    # the Walk result: cui_status is the live operator table, and that answer
+    # sits behind database writes that would delay it. The parser thread
+    # already builds every row (update_cui_status, once per chunk) and
     # deletes the expired ones (prune_cui_status, right after this), so
     # applying the names here keeps the table at one writer - rows, names and
     # deletions alike (Requirement 13.15). The other parties, the CUI thread
     # and the file-API thread, read a whole-Hash, whole-row dup snapshot
     # (CliUserInterface#cui_status) and write nothing, which is why no mutex
-    # is needed. The result thread never writes cui_status.
+    # is needed. The database thread never writes cui_status.
     #
     # The scanner pushes [address, name] from its Walk threads in the same
     # critical section as the result push, so no pair arrives after shutdown

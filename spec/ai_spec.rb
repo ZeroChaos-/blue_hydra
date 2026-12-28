@@ -2036,6 +2036,10 @@ describe BlueHydra::CliUserInterface do
       @mgmt              = nil # matches a real Runner before discovery starts
       @le_direct_pending = {}  # the direct-connect backlog, empty
     end
+
+    def results_waiting
+      result_queue.length
+    end
   end
 
   def silence_stdout

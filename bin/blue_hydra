@@ -200,6 +200,7 @@ begin
     when :reopen_logs
       BlueHydra.initialize_logger
       BlueHydra.update_logger
+      runner.reopen_logs
     when :thread_ended
       status = runner.status
 
@@ -207,7 +208,8 @@ begin
         :btmon_thread,
         :chunker_thread,
         :parser_thread,
-        :result_thread
+        :result_thread,
+        :database_thread
       ]
 
       unless BlueHydra.config["file"]

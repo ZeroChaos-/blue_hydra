@@ -32,6 +32,10 @@ describe BlueHydra::CliUserInterface do
         @le_direct_pending = nil # a real Runner before start_discovery_thread
         @gatt_scanner      = nil # gatt_scan false, or discovery not started
       end
+
+      def results_waiting
+        result_queue.length
+      end
     end
 
     # A Runner from before the gatt_scanner accessor existed: the line must

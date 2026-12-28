@@ -366,6 +366,10 @@ describe "GATT value re-reads while the Database Hash matches" do
         @processing_speed = 1.0
         @stunned          = false
       end
+
+      def results_waiting
+        result_queue.length
+      end
     end
   end
 

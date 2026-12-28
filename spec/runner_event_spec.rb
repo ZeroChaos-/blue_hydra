@@ -228,7 +228,7 @@ describe "BlueHydra::Runner event-driven waits" do
 
     it "has new results thrown away only while more than RESULT_QUEUE_LIMIT wait, until none do" do
       go = Queue.new
-      allow(BlueHydra::Device).to receive(:update_or_create_from_result) { go.pop; raise "stop here" if go.closed?; double.as_null_object }
+      allow(BlueHydra::Device).to receive(:update_or_create_from_result) { go.pop; BlueHydra::Device.new(address: address) }
       allow(runner).to receive(:push_to_queue)
       stub_const("BlueHydra::Runner::PROCESSING_SPEED_WINDOW", 3600)
       stub_const("BlueHydra::Runner::RESULT_QUEUE_LIMIT", 250)
@@ -275,7 +275,7 @@ describe "BlueHydra::Runner event-driven waits" do
         BlueHydra::Device.new({ address: "02:0E:00:00:00:%02X" % minutes, classic_mode: true, status: "online",
                                 last_seen: Time.now.to_i - minutes * 60 }.merge(values)).save
       end
-      2.times { runner.queue_l2pings }
+      2.times { runner.ask_database(:sweep) }
       expect(runner.l2ping_queue.size).to eq(1)
       expect(runner.l2ping_queue.pop).to eq(command: :l2ping, address: "02:0E:00:00:00:08")
     end
@@ -295,7 +295,7 @@ describe "BlueHydra::Runner event-driven waits" do
 
     it "lets the result thread finish the write it is in, and every queued result" do
       written = []
-      allow(runner).to receive(:apply_gatt_walk_result) { |result| sleep 0.3; written << result[:n] }
+      allow(BlueHydra::Device).to receive(:update_or_create_from_result) { |result| sleep 0.3; written << result[:n] }
       runner.start_result_thread
       3.times { |n| runner.result_queue.push(gatt_walk: true, n: n) }
       sleep 0.7 # the queue is empty and the last write under way
@@ -309,7 +309,7 @@ describe "BlueHydra::Runner event-driven waits" do
 
     it "takes what the chunker and parser still hold through to the result thread" do
       written = Queue.new
-      device  = double(address: address, le_mode: false, classic_mode: false)
+      device  = BlueHydra::Device.new(address: address, le_mode: false, classic_mode: false)
       allow(BlueHydra::Device).to receive(:update_or_create_from_result) { |result| written << result[:address]; device }
       runner.start_result_thread
       runner.start_parser_thread

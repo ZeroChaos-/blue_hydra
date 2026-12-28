@@ -1516,7 +1516,7 @@ describe "BlueHydra::Runner GATT integration" do
       expect(runner).to have_received(:push_to_queue).with(:le, advertised, "Random").once
     end
 
-    it "apply_gatt_walk_result does only the Device update: gatt_device_name is set, the Device name " \
+    it "a Walk result does only the Device update: gatt_device_name is set, the Device name " \
        "column is unchanged and cui_status is not touched, the CUI active or not (12.9, 13.13)" do
       recorded = "AA:BB:CC:DD:EE:D4"
       allow(BlueHydra).to receive(:daemon_mode).and_return(false)
@@ -1529,8 +1529,8 @@ describe "BlueHydra::Runner GATT integration" do
       BlueHydra::Device.update_or_create_from_result(advertisement(recorded)) # name: RunnerGattDevice
       expect(BlueHydra::Device.where(address: recorded).count).to eq(1)
 
-      runner.send(:apply_gatt_walk_result,
-                  walk_result(recorded, :complete).merge(identity: { device_name: "Walked Device" }))
+      runner.result_queue = Queue.new
+      runner.ask_database(:store, walk_result(recorded, :complete).merge(identity: { device_name: "Walked Device" }))
 
       device = BlueHydra::Device.first(address: recorded)
       expect(device.name).to eq("RunnerGattDevice")
@@ -1762,8 +1762,7 @@ describe "BlueHydra::Runner GATT integration" do
       before = snapshot
 
       # the result thread's half: the Device, and nothing in the table
-      runner.send(:apply_gatt_walk_result,
-                  walk_result(recorded, :complete).merge(identity: { device_name: gatt_name }))
+      runner.ask_database(:store, walk_result(recorded, :complete).merge(identity: { device_name: gatt_name }))
       expect(runner.cui_status).to eq(before)
 
       # the parser thread's half: the table, and nothing in the Device. The

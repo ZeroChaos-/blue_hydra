@@ -432,7 +432,7 @@ HELP
             File.write("/dev/shm/blue_hydra_internal.json", JSON.generate(
               {processing_speed: "#{@runner.processing_speed.round}/s",
                db_stunned: @runner.stunned,
-               result_queue: result_queue.length,
+               result_queue: @runner.results_waiting,
                info_scan_queue: info_scan_queue,
                l2ping_queue: l2ping_queue.length,
               })
@@ -520,7 +520,7 @@ HELP
         # second line, information about runner queues to help determine if we
         # have a backlog. backlogs mean that the data being displayed may be
         # delayed
-        pbuff << "Queue status: result_queue: #{result_queue.length}, info_scan_queue: #{info_scan_queue}, l2ping_queue: #{l2ping_queue.length}\n"
+        pbuff << "Queue status: result_queue: #{@runner.results_waiting}, info_scan_queue: #{info_scan_queue}, l2ping_queue: #{l2ping_queue.length}\n"
         lines += 1
 
         # unless we are reading from a file we add a line with information

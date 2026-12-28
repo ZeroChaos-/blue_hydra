@@ -26,7 +26,7 @@ module BlueHydra
 
     # Per process and cumulative: bytes of gatt_characteristics text stored
     # by cause, and stores the caps trimmed. Written by
-    # Device.apply_gatt_result on the result thread.
+    # Device.apply_gatt_result, from the database process.
     LIST_COUNTS       = { list_bytes_walk: 0, list_bytes_refresh: 0, lists_capped: 0 }
     LIST_COUNTS_MUTEX = Mutex.new
     LIST_BYTES_KEYS   = { walk: :list_bytes_walk, refresh: :list_bytes_refresh }.freeze

@@ -46,8 +46,8 @@ module BlueHydra
   # a device that has since been power-cycled or replaced, and most of these
   # addresses are private ones that rotate anyway.
   #
-  # THREADING: the result thread asks, records connectability and forgets offline
-  # devices; the discovery thread reports how connects ended; the HciCommand
+  # THREADING: the database thread asks, records connectability and forgets
+  # offline devices; the discovery thread reports how connects ended; the HciCommand
   # reader reports version reads; the GATT scanner's callers and Walk threads
   # report Walks. Every access goes through the mutex.
   module ConnectTracker

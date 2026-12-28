@@ -68,8 +68,33 @@ One direction, one thread per stage, queues between them. `Runner#start` wires
 it up and the queue declarations name the direction:
 
 ```
-btmon (PTY) -> raw_queue -> chunker -> chunk_queue -> parser -> result_queue -> result thread -> DB
+btmon (PTY) -> raw_queue -> chunker -> chunk_queue -> parser -> result_queue -> result thread
+  -> pipe -> database process -> pipe -> database thread
 ```
+
+The database has a process of its own (`HelperProcess`, `DatabaseWorker`), since
+Ruby runs one thread of a process at a time, and storing took turns with
+everything else. `Runner#start` forks it before there are other threads or
+Bluetooth sockets.
+
+- `HelperProcess` has the rules: closing the pipe to a helper tells it to finish,
+  say goodbye and exit, and the kernel does the same when the main process is
+  killed. A pipe that ends without a goodbye is a crash, which ends blue_hydra
+  with status 1. Helpers have handlers that do nothing for INT, TERM and HUP, so
+  a signal to the whole process group leaves the order to the main process.
+- A helper has a copy of everything as it was at the fork. What it changes there,
+  nobody sees. Calls that act on state of the main process are named in the
+  worker's `.run` (`parent.forward`) and run there, on the thread that reads that
+  helper's pipe. A new one (a counter, `ConnectTracker`, an event) has to be added.
+- The Stream Builder add-on's threads exist in the main process only, so
+  `StreamBuilder` calls are forwarded. `Pulse.do_send` is not.
+- The main process has no connection to the database after the fork. Nothing in
+  it may use `Device` or `BlueHydra::DB`.
+- Every result handed over gets one answer, so `Runner#results_waiting` counts
+  what is in the pipe too. `RESULT_QUEUE_LIMIT` applies to that.
+- Under `BLUE_HYDRA=test` the result thread runs `DatabaseWorker` itself, on the
+  suite's database. `spec/helper_process_spec.rb` runs `bin/blue_hydra` with its
+  real processes: kill, stop and signal them there.
 
 Each piece of mutable state has exactly one writing thread. Keep it that way;
 when another thread needs the data, pass it on a queue or copy it, do not reach
@@ -80,7 +105,9 @@ across.
 | btmon | `raw_queue`; `BtmonHandler#enqueue` drops most messages here, which is where filtering belongs | |
 | chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk; `@cui_row_ids`, which finds a known device's row without reading the table | touch the DB; do work per message that grows with the number of devices |
-| result | the database, including the `gatt_*` columns; `GattMetrics`' list counts | write `cui_status` (it sits behind DB writes and would delay the live table) |
+| result | the pipe to the database process; when it stores, marks devices offline and syncs | write `cui_status`; wait for an answer |
+| database | what follows from an answer: `query_history`, the l2ping and info scan queues, `ConnectTracker`'s connectability; calls the process forwards (`GattMetrics`' list counts, `forget` of devices gone offline) | wait for anything but the pipe: the database process stops when its answers are not read |
+| the database process | the database, including the `gatt_*` columns; the `DeviceCache` | rely on state changed after the fork |
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, `@gatt_only`, `@classic_retries`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm and the Start Discovery without an outcome; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
@@ -527,11 +554,10 @@ read their columns from the open database when they load.
 - A remote device can put a NUL in a name. SQLite ends a statement there, so
   `Database::CutAtNul` cuts every text literal at it.
 - `Device#save` on an unchanged record does nothing: no hooks, no sync.
-- The result thread keeps the records it wrote last (`DeviceCache`) and hands
+- `DatabaseWorker` keeps the records it wrote last (`DeviceCache`) and hands
   them to `Device.update_or_create_from_result` instead of having each one read
   again. That is only right while nothing else writes the table: a change made
-  outside that call has to `clear` the cache, as the sweep in
-  `Runner#start_result_thread` does.
+  outside that call has to `clear` the cache, as `DatabaseWorker#sweep` does.
 - `result_queue` holds the parser's Hash, not a copy. The parser must not change
   one after pushing it.
 
@@ -544,10 +570,10 @@ replay through the real `Runner`.
   opens the database. `BlueHydra.state_dir`, seeded like `@@no_db`, keeps the
   config, logs and database in the child's temporary directory. A new file the
   library writes has to honour it too.
-- Writes are timed around `Device.update_or_create_from_result`. If that method
-  goes, move the timer.
-- The time is wall clock. A write that sleeps or releases the GVL also waits for
-  the parser thread to give it back, so it costs more than its own time.
+- Writes are timed in `DatabaseWorker#store`, and the totals come back with the
+  database process' goodbye.
+- The time is wall clock, and the database works beside the parser, so its share
+  is not part of a sum.
 - Without FILE it replays the largest capture in `spec/fixtures`, local ones
   included, so adding a larger one ends the comparison with earlier results.
 - `--benchmark` runs in daemon mode, so it cannot show what the CUI costs. After

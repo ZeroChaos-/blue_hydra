@@ -8,7 +8,7 @@ require "etc"
 
 module LandingProbe
   PERIOD  = 0.5
-  THREADS = %i[btmon_thread chunker_thread parser_thread result_thread discovery_thread cui_thread].freeze
+  THREADS = %i[btmon_thread chunker_thread parser_thread result_thread database_thread discovery_thread cui_thread].freeze
   QUEUES  = %i[raw_queue chunk_queue result_queue info_scan_queue le_info_scan_queue].freeze
   COUNTERS = %i[auto_connect_added auto_connect_connected auto_connect_failed auto_connect_timeout le_direct_connected
                 le_direct_failed le_direct_abandoned le_direct_error le_direct_conn_limit le_direct_dropped
@@ -163,10 +163,16 @@ module LandingProbe
     { version: devices.select { |_, entry| entry[:strikes] >= tracker::STRIKE_LIMIT }.keys }
   end
 
+  # Results the database process was given and has not stored count as queued.
+  def depth(runner, queue)
+    return runner.results_waiting if queue == :result_queue && runner.result_queue && runner.respond_to?(:results_waiting)
+    runner.public_send(queue)&.length.to_i
+  end
+
   def sample(runner, known)
     known[Process.pid] ||= "main"
     THREADS.each do |name|
-      tid = runner.public_send(name)&.native_thread_id
+      tid = runner.respond_to?(name) && runner.public_send(name)&.native_thread_id
       known[tid] = name.to_s.delete_suffix("_thread") if tid
     end
     threads = Dir.children("/proc/self/task").each_with_object(Hash.new(0.0)) do |tid, sums|
@@ -175,7 +181,7 @@ module LandingProbe
     times = Process.times
     main  = times.utime + times.stime
     forked_cpu, forked_kb = forked
-    { at: Time.now.to_f, queues: QUEUES.to_h { |q| [q, (runner.public_send(q)&.length if runner.respond_to?(q)).to_i] }, threads: threads,
+    { at: Time.now.to_f, queues: QUEUES.to_h { |q| [q, depth(runner, q)] }, threads: threads,
       cpu: main + forked_cpu, main_cpu: main, chunks: runner.chunks_parsed, shed: runner.shed.to_i,
       dropped: dropped, phase: phase(runner), scanned: scanned(runner.mgmt), counters: counters, given_up: given_up,
       requests: (BlueHydra::ConnectTracker.counters if BlueHydra::ConnectTracker.respond_to?(:counters)), le_direct_pending: runner.le_direct_pending&.size.to_i, gc: GC.stat(:time) / 1000.0,
