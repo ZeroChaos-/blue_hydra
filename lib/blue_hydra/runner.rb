@@ -2323,7 +2323,7 @@ module BlueHydra
     PROCESSING_SPEED_WINDOW = 10
 
     # Results that may wait to be stored before new ones are thrown away.
-    RESULT_QUEUE_LIMIT = 200
+    RESULT_QUEUE_LIMIT = 500
 
     # Seconds between sweeps for devices to l2ping or mark offline. Both go by
     # last_seen ages measured in minutes.

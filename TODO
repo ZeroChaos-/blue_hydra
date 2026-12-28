@@ -907,7 +907,7 @@ Open items
       with RESULT_QUEUE_LIMIT 500    7       0            0.09 s  0.13 s
   With "busy", 5 seeds each: 1 missed with 200 (p95 0.16 s), none with 500
   (0.44 s). Without the device being sent again, 500 threw away 407 and 631
-  results in two of ten runs, so it can still happen there.
+  results in two of ten runs, so it can still happen there. 500 is the limit now.
 - Bursts of a few hundred results within half a second are what fills the queue;
   the database could store them in that time. Throwing results away only while
   more than the limit wait, instead of until none do, gained nothing.
