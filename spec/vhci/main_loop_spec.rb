@@ -14,7 +14,7 @@ describe "bin/blue_hydra's main loop", :vhci do
                { "bt_device" => Vhci.scanner_device, "log_level" => "debug" }.to_yaml)
     env = { "BLUE_HYDRA" => nil, "BUNDLE_GEMFILE" => File.join(root, "Gemfile") }
     @pid = spawn(env, "bundle", "exec", "ruby", "bin/blue_hydra", "-d", chdir: @dir,
-                 out: File.join(@dir, "stdout.txt"), err: [:child, :out])
+                 out: File.join(@dir, "stdout.txt"), err: [:child, :out], pgroup: true)
     expect(Vhci.wait_until(30) { log.include?("Result thread starting") && btmon }).to be_truthy
     sleep 2
   end
@@ -43,14 +43,22 @@ describe "bin/blue_hydra's main loop", :vhci do
     end
   end
 
-  # The btmon this blue_hydra started, at any depth below it.
-  def btmon
+  # The processes this blue_hydra started, at any depth below it: pid => comm.
+  def family
     all = processes
-    all.each_key.find do |pid|
-      next unless all[pid][0] == "btmon"
-      pid = all[pid][1] while pid != @pid && all.key?(pid)
-      pid == @pid
+    all.each_key.with_object({}) do |pid, found|
+      up = all[pid][1]
+      up = all[up][1] while up != @pid && all.key?(up)
+      found[pid] = all[pid][0] if up == @pid
     end
+  end
+
+  def btmon
+    family.key("btmon")
+  end
+
+  def open_files(pid)
+    Dir["/proc/#{pid}/fd/*"].filter_map { |fd| File.readlink(fd) rescue nil }
   end
 
   def exit_status(timeout)
@@ -73,5 +81,19 @@ describe "bin/blue_hydra's main loop", :vhci do
     Process.kill("TERM", @pid)
     expect(exit_status(30)).to eq(0)
     expect(log).to include("GOODBYE")
+  end
+
+  it "leaves the database to its own process, and nothing running after Ctrl-C reaches every process" do
+    titles = family.keys.to_h { |pid| [File.read("/proc/#{pid}/cmdline").delete("\0").strip, pid] }
+    expect(titles).to include("BlueHydra btmon", "BlueHydra database")
+    with_database = [@pid, *family.keys].select { |pid| open_files(pid).any? { |name| name.end_with?("blue_hydra.db") } }
+    expect(with_database).to eq([titles["BlueHydra database"]])
+
+    running = family.keys
+    Process.kill("INT", -@pid)
+    expect(exit_status(30)).to eq(0)
+    expect(log).to include("GOODBYE")
+    expect(log).not_to match(/ended unexpectedly|did not exit|nobody reads/)
+    expect(Vhci.wait_until(2) { (running & processes.keys).empty? }).to be(true), "still there: #{processes.slice(*running)}"
   end
 end

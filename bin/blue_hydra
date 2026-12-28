@@ -206,7 +206,6 @@ begin
 
       threads = [
         :btmon_thread,
-        :chunker_thread,
         :parser_thread,
         :result_thread,
         :database_thread

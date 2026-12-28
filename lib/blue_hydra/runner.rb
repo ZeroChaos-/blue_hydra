@@ -4,6 +4,7 @@ module BlueHydra
   # is responsible for managing all the threads for device interaction, data
   # processing and, when not in daemon mode, the CLI UI thread and tracker.
   class Runner
+    include BtmonThreads
 
     attr_accessor :command,
                   :raw_queue,
@@ -99,21 +100,6 @@ module BlueHydra
     # threads the process cannot do without has ended. Set before #start.
     attr_accessor :on_thread_end
 
-    # Have on_thread_end run once the thread in accessor +name+ ends, unless
-    # another has replaced it by then (restart_btmon_thread).
-    def watch_thread(name)
-      watched = public_send(name)
-      Thread.new do
-        begin
-          watched.join
-        rescue Exception
-          nil # raised by the thread that ended, which has reported it
-        end
-        current = @btmon_mutex.synchronize { public_send(name) }
-        on_thread_end&.call if current.equal?(watched)
-      end
-    end
-
     # Start the runner after being initialized
     #
     # == Parameters
@@ -154,10 +140,9 @@ module BlueHydra
         # the command used to capture data
         self.command         = command
 
-        # various queues used for thread intercommunication, could be replaced
-        # by true IPC sockets at some point but these work prety damn well
-        self.raw_queue          = Queue.new # btmon thread   -> chunker thread
-        self.chunk_queue        = Queue.new # chunker thread -> parser thread
+        # various queues used for thread intercommunication
+        self.raw_queue          = Queue.new # btmon thread   -> chunker thread, both in the btmon process
+        self.chunk_queue        = Queue.new # btmon thread   -> parser thread
         self.cui_name_queue     = Queue.new # GATT walk threads -> parser thread (Device Names for the CUI table)
         self.result_queue       = Queue.new # parser thread, GATT walk threads -> result thread
         self.info_scan_queue    = Queue.new # database thread -> discovery thread (classic)
@@ -166,8 +151,7 @@ module BlueHydra
 
         register_gatt_metrics
 
-        # before any other thread or a Bluetooth socket exists, which the
-        # process it forks would get a copy of
+        fork_processes unless ENV["BLUE_HYDRA"] == "test"
         start_database
 
         # start the result processing thread
@@ -184,14 +168,14 @@ module BlueHydra
         # blobs to be sorted in the db
         start_parser_thread
 
-        # start the thread responsible for breaking the filtered btmon output
-        # into chunks by device, basically a pre-parser
-        start_chunker_thread
-
-        # start the thread which runs the command, typically btmon so this is
-        # the btmon thread but this thread will also run the xzcat, zcat or cat
-        # commands for files
-        start_btmon_thread
+        # run the command, typically btmon, or xzcat, zcat or cat for files, and
+        # break its output into chunks by device
+        if @btmon_process
+          start_btmon_process_thread
+        else
+          start_chunker_thread
+          start_btmon_thread
+        end
 
         # helper hashes for tracking status of the scanners and also the in
         # memory copy of data for the CUI
@@ -330,7 +314,7 @@ module BlueHydra
         le_info_scan_queue: self.le_info_scan_queue.length,
         l2ping_queue:      self.l2ping_queue.length,
         btmon_thread:      self.btmon_thread.status,
-        chunker_thread:    self.chunker_thread.status,
+        chunker_thread:    self.chunker_thread&.status,
         parser_thread:     self.parser_thread.status,
         result_thread:     self.result_thread.status,
         database_thread:   self.database_thread&.status,
@@ -376,7 +360,9 @@ module BlueHydra
       self.hci.stopping!          if self.hci
       self.gatt_scanner.stopping! if self.gatt_scanner
       @btmon_mutex.synchronize do
-        if self.btmon_thread
+        if @btmon_process
+          @btmon_process.finish # stops btmon and sends what is left of its output
+        elsif self.btmon_thread
           self.btmon_thread.kill # stop this first thread so data stops flowing ...
           # ...then wait for it to actually finish unwinding. Its ensure closes
           # the btmon gzip log(s), which writes the gzip trailer; without joining
@@ -478,7 +464,7 @@ module BlueHydra
 
     # SIGHUP: have the other processes open their logs again too.
     def reopen_logs
-      @database_process&.reopen_logs
+      [@btmon_process, @database_process].compact.each(&:reopen_logs)
     end
 
     # Put on result_queue at shutdown, behind the last result.
@@ -495,8 +481,9 @@ module BlueHydra
     # that order, so that nothing is added behind a stage that has ended.
     # Closing a queue hands its reader the entries left and then nil.
     def drain_pipeline
-      self.raw_queue.close if self.raw_queue
-      drain_stage("raw_queue", self.chunker_thread) { self.raw_queue.length }
+      self.raw_queue.close if self.raw_queue && !@btmon_process
+      drain_stage("raw_queue", @btmon_process ? self.btmon_thread : self.chunker_thread) { self.raw_queue.length }
+      @btmon_process&.reap
       self.chunk_queue.close if self.chunk_queue
       drain_stage("chunk_queue", self.parser_thread) { self.chunk_queue.length }
       self.result_queue.push(RESULTS_END) if self.result_thread
@@ -521,44 +508,6 @@ module BlueHydra
         thread.join(1)
         break
       end
-    end
-
-    # Start the thread which runs the specified command
-    # replacing is a btmon thread being stopped, waited for before the new
-    # btmon starts so the two never both read.
-    def start_btmon_thread(replacing = nil)
-      BlueHydra.logger.info("Btmon thread starting")
-      self.btmon_thread = Thread.new do
-        begin
-          replacing&.join(5)
-          # spawn the handler for btmon and pass in the shared raw queue as a
-          # param so that it can feed data back into the runner threads
-          BlueHydra::BtmonHandler.new(
-            self.command,
-            self.raw_queue
-          )
-        rescue BtmonExitedError
-          BlueHydra.logger.error("Btmon thread exiting...")
-          BlueHydra.send_event('blue_hydra',
-            {key: 'blue_hydra_btmon_exited',
-          title: 'Blue Hydras Btmon Thread Exited',
-          message: "Btmon Thread exited...",
-          severity: 'ERROR'
-          })
-        rescue => e
-          BlueHydra.logger.error("Btmon thread #{e.message}")
-          e.backtrace.each do |x|
-            BlueHydra.logger.error("#{x}")
-          end
-          BlueHydra.send_event('blue_hydra',
-          {key: 'blue_hydra_btmon_thread_error',
-          title: 'Blue Hydras BTmon Thread Encountered An Error',
-          message: "Btmon thread #{e.message}",
-          severity: 'ERROR'
-          })
-        end
-      end
-      watch_thread(:btmon_thread)
     end
 
     def ubertooth_firmware_check(ubertooth_stderr)
@@ -775,16 +724,12 @@ module BlueHydra
       restart_btmon_thread
     end
 
-    # The new thread is assigned before the old one is killed: bin/blue_hydra
-    # exits when btmon_thread is a dead thread.
     def restart_btmon_thread
       @btmon_mutex.synchronize do
         return if @stopping
         return unless self.command.to_s.start_with?("btmon")
         self.command = self.command.sub(/-i \S+/, "-i #{BlueHydra.config["bt_device"]}")
-        old = self.btmon_thread
-        start_btmon_thread(old)
-        old&.kill
+        @btmon_process ? @btmon_process.post(:run, self.command) : replace_btmon_thread
       end
     end
 
@@ -2119,38 +2064,6 @@ module BlueHydra
       end
     end
 
-    # thread responsible for chunking up btmon output to be parsed
-    def start_chunker_thread
-      BlueHydra.logger.info("Chunker thread starting")
-      self.chunker_thread = Thread.new do
-        loop do
-          begin
-            # handler, pass in chunk queue for data to be fed back out
-            chunker = BlueHydra::Chunker.new(
-              self.raw_queue,
-              self.chunk_queue
-            )
-            chunker.chunk_it_up
-            break if self.raw_queue.closed? # stop has ended the pipeline
-          rescue => e
-            BlueHydra.logger.error("Chunker thread #{e.message}")
-            e.backtrace.each do |x|
-              BlueHydra.logger.error("#{x}")
-            end
-            BlueHydra.logger.warn("Restarting Chunker...")
-            BlueHydra.send_event('blue_hydra',
-            {key: 'blue_hydra_chunker_error',
-            title: 'Blue Hydras Chunker Thread Encountered An Error',
-            message: "Chunker thread error: #{e.message}",
-            severity: 'ERROR'
-            })
-          end
-          sleep 1
-        end
-      end
-      watch_thread(:chunker_thread)
-    end
-
     # thread responsible for parsed chunked up btmon output
     def start_parser_thread
       BlueHydra.logger.info("Parser thread starting")
@@ -2423,50 +2336,68 @@ module BlueHydra
       end
     end
 
-    # Start the process that has the database and wait until it has cleaned up
-    # after the last run. Specs run its work on the result thread.
+    # Start the processes for btmon and the database, before there are other
+    # threads or Bluetooth sockets. They do nothing until asked. Specs run their
+    # work on threads of this process instead.
+    def fork_processes
+      BlueHydra::DB.disconnect # a connection must not be used across a fork
+      @btmon_process = BlueHydra::HelperProcess.start("BlueHydra btmon") { |parent| BlueHydra::BtmonWorker.run(parent) }
+      @database_process = BlueHydra::HelperProcess.start("BlueHydra database") { |parent| BlueHydra::DatabaseWorker.run(parent) }
+    end
+
+    # Have the database cleaned up after the last run, and wait for it.
     def start_database
-      if ENV["BLUE_HYDRA"] == "test"
-        ask_database(:startup)
-      else
-        BlueHydra::DB.disconnect # a connection must not be used across a fork
-        @database_process = BlueHydra::HelperProcess.start("BlueHydra database") do |parent|
-          BlueHydra::DatabaseWorker.run(parent)
+      return ask_database(:startup) unless @database_process
+      @database_started = Queue.new
+      start_database_thread
+      ask_database(:startup)
+      @database_started.pop || raise(FailedThreadError, :database_thread)
+    end
+
+    # What the btmon process has not sent yet, in place of the raw_queue it has.
+    QueueDepth = Struct.new(:length)
+
+    # Passes the chunks from the btmon process on to the parser.
+    def start_btmon_process_thread
+      self.raw_queue = QueueDepth.new(0)
+      @btmon_process.post(:run, self.command)
+      self.btmon_thread = Thread.new do
+        report_process_end(@btmon_process, "btmon") do
+          @btmon_process.each_message do |_, chunks, waiting, dropped|
+            chunks.each { |chunk| chunk_queue.push(chunk) }
+            raw_queue.length = waiting
+            BlueHydra::SocketQueue.report(:btmon, dropped) if dropped
+          end
         end
-        @database_started = Queue.new
-        start_database_thread
-        ask_database(:startup)
-        @database_started.pop || raise(FailedThreadError, :database_thread)
       end
+      watch_thread(:btmon_thread)
     end
 
     # The database process' answers, acted on as they come.
     def start_database_thread
       self.database_thread = Thread.new do
-        begin
+        report_process_end(@database_process, "database") do
           @database_totals = @database_process.each_message { |answer| act_on_answer(*answer) }
-        rescue BlueHydra::HelperProcess::Crashed => e
-          BlueHydra.logger.error(e.message)
-          BlueHydra.send_event('blue_hydra',
-          {key: 'blue_hydra_database_process_ended',
-          title: 'Blue Hydras Database Process Ended',
-          message: e.message,
-          severity: 'ERROR'
-          })
-        rescue => e
-          BlueHydra.logger.error("Database thread #{e.message}")
-          e.backtrace.each { |line| BlueHydra.logger.error(line) }
-          BlueHydra.send_event('blue_hydra',
-          {key: 'blue_hydra_database_thread_error',
-          title: 'Blue Hydras Database Thread Encountered An Error',
-          message: "Database thread #{e.message}",
-          severity: 'ERROR'
-          })
-        ensure
-          @database_started.close
         end
+      ensure
+        @database_started.close
       end
       watch_thread(:database_thread)
+    end
+
+    # Runs the block, which reads what +process+ sends. If either fails, it is
+    # logged and reported, and the thread ends, which ends blue_hydra.
+    def report_process_end(process, name)
+      yield
+    rescue => e
+      BlueHydra.logger.error(e.message)
+      e.backtrace.each { |line| BlueHydra.logger.error(line) } unless e.is_a?(BlueHydra::HelperProcess::Crashed)
+      BlueHydra.send_event('blue_hydra',
+      {key: "blue_hydra_#{name}_process_error",
+      title: "Blue Hydras #{process.title.delete_prefix("BlueHydra ").capitalize} Process Failed",
+      message: e.message,
+      severity: 'ERROR'
+      })
     end
 
     # { writes:, seconds: } of the database, once stop has returned.

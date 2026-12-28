@@ -72,6 +72,15 @@ module BlueHydra
         @mutex.synchronize { @closed[name] += dropped(sock) if @watched[name]&.delete(sock) }
       end
 
+      # Take +count+ for what was dropped under +name+, whose sockets another
+      # process watches.
+      def report(name, count)
+        @mutex.synchronize do
+          @watched[name] ||= []
+          @closed[name] = count
+        end
+      end
+
       # Messages dropped under +name+, or nil if no socket of it was watched.
       def drops(name)
         @mutex.synchronize { @closed[name] + @watched[name].sum { |sock| dropped(sock) } if @watched[name] }

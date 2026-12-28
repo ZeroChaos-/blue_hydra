@@ -208,11 +208,12 @@ time per message should hardly grow with their number, since every message in ra
 
 ## Processes
 
-While it scans, blue_hydra is more than one process, so that storing devices does not hold up
-everything else on a busy site:
+While it scans, blue_hydra is more than one process, so that reading btmon and storing devices do not
+wait for everything else on a busy site:
 
 * `BlueHydra` controls the radio, reads what btmon said and draws the CUI. The PID file has its
   number, and it is the one to send signals to (INT or TERM to stop, HUP to open the logs again).
+* `BlueHydra btmon` runs btmon, reads its output and writes the btmon logs.
 * `BlueHydra database` is the only one that opens the database.
 
 They end together. If one is killed, blue_hydra logs it and exits with status 1.

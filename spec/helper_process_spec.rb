@@ -100,6 +100,7 @@ describe "blue_hydra's processes" do
     within(10, "devices to be stored") { stored >= 20 }
     expect(open_files(database).grep(/blue_hydra\.db/)).not_to be_empty
     expect(open_files(@pid).grep(/blue_hydra\.db/)).to be_empty
+    expect(open_files(pid_of("BlueHydra btmon")).grep(/blue_hydra\.db/)).to be_empty
 
     Process.kill("INT", @pid)
     expect(ended.exitstatus).to eq(0)
@@ -130,6 +131,31 @@ describe "blue_hydra's processes" do
     expect(ended.exitstatus).to eq(1)
     expect(log).to match(/ERROR -- : BlueHydra database ended unexpectedly \(.*SIGKILL/)
     expect(log).to include("Thread failure: database_thread")
+    expect(family).to be_empty
+  end
+
+  it "end with an error when the btmon process is killed, after storing what it had sent" do
+    start(env: { "BH_HARNESS_SLOW_STORE" => "0.01" })
+    feed(0..100)
+    within(10, "the first to be stored") { stored > 5 }
+    btmon = pid_of("BlueHydra btmon")
+    within(5, "all to be sent") { File.read("/proc/#{btmon}/stat")[/.*\) (\S)/, 1] == "S" }
+    Process.kill("KILL", btmon)
+    expect(ended.exitstatus).to eq(1)
+    expect(log).to match(/ERROR -- : BlueHydra btmon ended unexpectedly \(.*SIGKILL/)
+    expect(log).to include("Thread failure: btmon_thread")
+    expect(stored).to be >= 99
+    expect(family).to be_empty
+  end
+
+  it "end with an error at the end of a capture, once all of it is stored" do
+    start
+    feed(0..400)
+    @feed.close
+    expect(ended.exitstatus).to eq(1)
+    expect(log).to include("Thread failure: btmon_thread")
+    expect(log).not_to include("unexpectedly")
+    expect(stored).to be >= 400 # the chunker may hold the last, which has no end
     expect(family).to be_empty
   end
 

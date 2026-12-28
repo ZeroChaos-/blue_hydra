@@ -68,14 +68,16 @@ One direction, one thread per stage, queues between them. `Runner#start` wires
 it up and the queue declarations name the direction:
 
 ```
-btmon (PTY) -> raw_queue -> chunker -> chunk_queue -> parser -> result_queue -> result thread
-  -> pipe -> database process -> pipe -> database thread
+btmon process:    btmon (PTY) -> raw_queue -> chunker -> chunk_queue -> pipe
+main process:     btmon thread -> chunk_queue -> parser -> result_queue -> result thread -> pipe
+database process: DB -> pipe
+main process:     database thread
 ```
 
-The database has a process of its own (`HelperProcess`, `DatabaseWorker`), since
-Ruby runs one thread of a process at a time, and storing took turns with
-everything else. `Runner#start` forks it before there are other threads or
-Bluetooth sockets.
+btmon and the database have processes of their own (`HelperProcess`,
+`BtmonWorker`, `DatabaseWorker`), since Ruby runs one thread of a process at a
+time, and reading btmon and storing took turns with everything else.
+`Runner#start` forks them before there are other threads or Bluetooth sockets.
 
 - `HelperProcess` has the rules: closing the pipe to a helper tells it to finish,
   say goodbye and exit, and the kernel does the same when the main process is
@@ -93,7 +95,8 @@ Bluetooth sockets.
 - Every result handed over gets one answer, so `Runner#results_waiting` counts
   what is in the pipe too. `RESULT_QUEUE_LIMIT` applies to that.
 - Under `BLUE_HYDRA=test` the result thread runs `DatabaseWorker` itself, on the
-  suite's database. `spec/helper_process_spec.rb` runs `bin/blue_hydra` with its
+  suite's database, and the Runner has the btmon and chunker threads
+  (`BtmonThreads`). `spec/helper_process_spec.rb` runs `bin/blue_hydra` with its
   real processes: kill, stop and signal them there.
 
 Each piece of mutable state has exactly one writing thread. Keep it that way;
@@ -102,8 +105,9 @@ across.
 
 | Thread | Owns (sole writer) | Must never |
 |---|---|---|
-| btmon | `raw_queue`; `BtmonHandler#enqueue` drops most messages here, which is where filtering belongs | |
-| chunker | `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
+| btmon, in the btmon process | `raw_queue`; `BtmonHandler#enqueue` drops most messages here, which is where filtering belongs | |
+| btmon, in the main process | `chunk_queue`, with the chunks the process sends; calls it forwards (chunk and truncation counters) | |
+| chunker, in the btmon process | its `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk; `@cui_row_ids`, which finds a known device's row without reading the table | touch the DB; do work per message that grows with the number of devices |
 | result | the pipe to the database process; when it stores, marks devices offline and syncs | write `cui_status`; wait for an answer |
 | database | what follows from an answer: `query_history`, the l2ping and info scan queues, `ConnectTracker`'s connectability; calls the process forwards (`GattMetrics`' list counts, `forget` of devices gone offline) | wait for anything but the pipe: the database process stops when its answers are not read |

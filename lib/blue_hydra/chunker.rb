@@ -137,11 +137,12 @@ module BlueHydra
       # start with an empty working set before any messages have been received
       working_set = []
       ts = last_second = released = nil
+      quiet = QUIET unless BlueHydra.config["file"] # a pause in reading a file says nothing
 
       # pop a chunk (array of lines of filtered btmon output) off the
       # incoming queue
       loop do
-        current_msg = @incoming_q.pop(timeout: working_set.empty? ? nil : QUIET)
+        current_msg = @incoming_q.pop(timeout: working_set.empty? ? nil : quiet)
         break if current_msg.nil? && @incoming_q.closed?
 
         # test if the message indicates the start of a new message

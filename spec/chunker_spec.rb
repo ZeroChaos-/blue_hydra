@@ -1,6 +1,22 @@
 require 'spec_helper'
 
 describe BlueHydra::Chunker do
+  it "sends a device's chunk on after a silence, but not while replaying a file, where a pause says nothing" do
+    message = ["> HCI Event: Role Change (0x12) plen 8      2015-12-10 11:31:08.667931\r\n",
+               "        Address: 02:00:00:00:02:00 (Apple)\r\n"]
+    sent = [false, "capture.log"].map do |file|
+      allow(BlueHydra).to receive(:config).and_return(BlueHydra.config.merge("file" => file))
+      incoming, outgoing = Queue.new, Queue.new
+      thread = Thread.new { described_class.new(incoming, outgoing).chunk_it_up }
+      incoming << message
+      chunk = outgoing.pop(timeout: 0.5)
+      incoming.close
+      thread.join
+      chunk
+    end
+    expect(sent.map(&:nil?)).to eq([false, true])
+  end
+
   it "can determine if a message indicates a new host" do
     yep1 = ["> HCI Event: Connect Complete (0x03) plen 11         2015-12-10 11:30:24.387882\r\n",
             "        Status: Page Timeout (0x04)\r\n",
