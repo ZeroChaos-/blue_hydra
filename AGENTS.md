@@ -550,6 +550,10 @@ replay through the real `Runner`.
   the parser thread to give it back, so it costs more than its own time.
 - Without FILE it replays the largest capture in `spec/fixtures`, local ones
   included, so adding a larger one ends the comparison with earlier results.
+- `--benchmark` runs in daemon mode, so it cannot show what the CUI costs. After
+  a change to the device table or its drawing run `--benchmark-cui`
+  (`lib/blue_hydra/cui_benchmark.rb`): looking for a row by reading the table took
+  a quarter of the CPU among 2,000 devices and nothing here showed it.
 
 ## Replaying captures
 

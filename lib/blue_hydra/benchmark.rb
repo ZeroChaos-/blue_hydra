@@ -43,9 +43,7 @@ module BlueHydra
     end
 
     def run
-      yjit = defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? "on" : "off"
-      @out.puts format("Benchmark: %s (%.1f MB, sha256 %s), ruby %s, YJIT %s", @capture, File.size(@capture) / 1e6,
-                       Digest::SHA256.file(@capture).hexdigest[0, 12], RUBY_VERSION, yjit)
+      report_start
       load = load_average
       runs = (1..RUNS).map do |number|
         run_in_child.tap { |result| report_run(number, result) }
@@ -57,6 +55,12 @@ module BlueHydra
     end
 
     private
+
+    def report_start
+      yjit = defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? "on" : "off"
+      @out.puts format("Benchmark: %s (%.1f MB, sha256 %s), ruby %s, YJIT %s", @capture, File.size(@capture) / 1e6,
+                       Digest::SHA256.file(@capture).hexdigest[0, 12], RUBY_VERSION, yjit)
+    end
 
     def report_run(number, result)
       @out.puts format("run %d: %7.2f s  %7.1f chunks/s   database %7.2f s, %d writes", number, result["seconds"],
@@ -85,13 +89,15 @@ module BlueHydra
       raise Error, "no chunks in #{@capture}: is it btmon output?" if counts.first["chunks"].zero?
     end
 
-    def run_in_child
+    # What the block returns in a child process, given a directory of its own.
+    def run_in_child(&work)
+      work ||= method(:replay)
       dir = Dir.mktmpdir("blue_hydra-benchmark-")
       pid = nil
       reader, writer = IO.pipe
       pid = fork do
         reader.close
-        child(dir, writer)
+        child(dir, writer, work)
       end
       writer.close
       output = reader.read
@@ -110,9 +116,9 @@ module BlueHydra
     end
 
     # exit! keeps the at_exit handlers inherited from the parent from running.
-    def child(dir, writer)
+    def child(dir, writer, work)
       result = begin
-        replay(dir)
+        work.call(dir)
       rescue Error => e
         { "error" => e.message }
       rescue Exception => e
@@ -124,7 +130,7 @@ module BlueHydra
       exit!(0)
     end
 
-    def replay(dir)
+    def load_library(dir)
       # Runner puts the path in a shell command unquoted.
       link = File.join(dir, "capture#{File.extname(@capture)}")
       File.symlink(@capture, link)
@@ -132,7 +138,10 @@ module BlueHydra
       BlueHydra.class_variable_set(:@@state_dir, dir)
       require 'blue_hydra'
       BlueHydra.daemon_mode = true
+    end
 
+    def replay(dir)
+      load_library(dir)
       database = time_database_writes
       runner   = BlueHydra::Runner.new
       started  = now

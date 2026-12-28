@@ -75,6 +75,17 @@ describe BlueHydra::Benchmark do
       expect(state.call).to eq(before)
     end
 
+    it "with --benchmark-cui times the device table and its drawing as well" do
+      output, status = blue_hydra("--benchmark-cui", File.join(root, "spec/fixtures/btmon.stdout"))
+
+      expect(status.exitstatus).to eq(0), output
+      expect(output.scan(/^run \d: +[\d.]+ s +table +\d+ us per chunk +[1-9]\d* redraws, [\d.]+ ms each$/).size).to eq(5), output
+      expect(output).to match(/^Average of 3 runs, .*: \d+ us per chunk\n40 chunks, 27 writes, 3 devices$/)
+      messages = output.scan(/^ +(\d+) +(\d+) us +[\d.]+ ms$/).to_h { |numbers| numbers.map(&:to_i) }
+      expect(messages.keys).to eq([100, 1000, 5000])
+      expect(messages[5000]).to be < 10 * [messages[100], 5].max # 50 times as many devices
+    end
+
     it "exits 1 for a file that is missing, empty or not btmon output" do
       output, status = blue_hydra("--benchmark", "/nonexistent/capture.log")
       expect([output, status.exitstatus]).to eq(["Benchmark failed: cannot read /nonexistent/capture.log\n", 1])

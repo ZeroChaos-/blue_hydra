@@ -68,6 +68,7 @@ There are a few flags that can be passed to this script:
 * `--no-info`: skip info scans, for fox hunting; some device details will be missing but tracking has fewer gaps
 * `--mohawk-api`: write the CLI table as JSON to `/dev/shm/blue_hydra.json`
 * `--benchmark [FILE]`: time 5 replays of a btmon capture and exit, see [Benchmark](#benchmark)
+* `--benchmark-cui [FILE]`: the same for the CUI
 * `-v` or `--version`: print the version and exit
 * `-h` or `--help`: show the option summary and exit
 
@@ -179,6 +180,7 @@ Usage: BlueHydra [options]
         --no-info                    For the purposes for fox hunting, don't info scan.  Some info may be missing, but there will be less gaps during tracking
         --mohawk-api                 For the purposes of making a hat to cover a mohawk, shit out the ui as json at /dev/shm/blue_hydra.json
         --benchmark [FILE]           Time 5 replays of a btmon capture (default: the largest in spec/fixtures) and quit. Needs no root or controller; other options do not apply
+        --benchmark-cui [FILE]       The same with the CUI drawing to a terminal nobody sees, and its cost per message and per redraw with 100 to 5000 devices
     -v, --version                    Show version and quit
     -h, --help                       Show this message
 ```
@@ -198,6 +200,11 @@ database. Without FILE it takes the largest capture in `spec/fixtures`.
   difference.
 * The chunk, write and device counts should be the same on both sides. If they are not, the two
   versions did different work.
+
+`--benchmark` runs without the CUI. `--benchmark-cui [FILE]` replays the capture with it, on a hidden
+terminal of 50 rows and 200 columns, and prints the CPU time it took to keep the device table (per
+chunk) and to draw it (per redraw). It then does both with 100, 1,000 and 5,000 made-up devices. The
+time per message should hardly grow with their number, since every message in range costs it.
 
 ## Logging
 

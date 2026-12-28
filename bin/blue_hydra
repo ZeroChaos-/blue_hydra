@@ -52,6 +52,10 @@ OptionParser.new do |opts|
   opts.on("--benchmark [FILE]", "Time 5 replays of a btmon capture (default: the largest in spec/fixtures) and quit. Needs no root or controller; other options do not apply") do |v|
     options[:benchmark] = v || :largest_fixture
   end
+  opts.on("--benchmark-cui [FILE]", "The same with the CUI drawing to a terminal nobody sees, and its cost per message and per redraw with 100 to 5000 devices") do |v|
+    options[:benchmark] = v || :largest_fixture
+    options[:benchmark_cui] = true
+  end
   opts.on("-v", "--version", "Show version and quit") do |v|
     puts "#{$0}: #{Version}"
     exit
@@ -68,8 +72,10 @@ RubyVM::YJIT.enable if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enabl
 # Before anything that touches a running instance's files or loads the library.
 if options[:benchmark]
   require 'blue_hydra/benchmark'
+  require 'blue_hydra/cui_benchmark'
   begin
-    BlueHydra::Benchmark.new(options[:benchmark] == :largest_fixture ? nil : options[:benchmark]).run
+    benchmark = options[:benchmark_cui] ? BlueHydra::CuiBenchmark : BlueHydra::Benchmark
+    benchmark.new(options[:benchmark] == :largest_fixture ? nil : options[:benchmark]).run
     exit 0
   rescue BlueHydra::Benchmark::Error => e
     warn "Benchmark failed: #{e.message}"

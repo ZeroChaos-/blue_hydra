@@ -2184,10 +2184,7 @@ module BlueHydra
 
             if address
 
-              if !BlueHydra.daemon_mode || BlueHydra.file_api
-                tracker = CliUserInterfaceTracker.new(self, chunk, attrs, address, @cui_row_ids)
-                tracker.update_cui_status
-              end
+              update_cui_status(chunk, attrs, address) if !BlueHydra.daemon_mode || BlueHydra.file_api
 
               if scan_results[address]
                 needs_push = false
@@ -2669,6 +2666,10 @@ module BlueHydra
     rescue => e
       BlueHydra.logger.error("gatt: #{result[:address]} Walk result not applied, #{e.class}: #{e.message}")
       e.backtrace.each { |line| BlueHydra.logger.error(line) }
+    end
+
+    def update_cui_status(chunk, attrs, address)
+      CliUserInterfaceTracker.new(self, chunk, attrs, address, @cui_row_ids).update_cui_status
     end
 
     # Move the GATT Device Names waiting on cui_name_queue into the NAME cell
