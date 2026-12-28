@@ -7,8 +7,9 @@ module BlueHydra
 
     # optional "toolname[pid]: " prefix that newer bluez prepends ahead of the
     # line marker (e.g. "hcitool[123]: < HCI Command..."). Stripped so prefixed
-    # and unprefixed lines dispatch the same way.
-    TOOL_PREFIX_RE = /^\w*\[\d*\]: /.freeze
+    # and unprefixed lines dispatch the same way. The name is the process', which
+    # may have dots, dashes and spaces in it (ruby3.3).
+    TOOL_PREFIX_RE = /\A[^<>@=\[]*\[\d*\]: /.freeze
 
     # pulls the "(0xNN)" event code out of a "> HCI Event:" header, once,
     # instead of scanning the line with a regex per drop code

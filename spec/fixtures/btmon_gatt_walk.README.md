@@ -58,7 +58,7 @@ btmon attributes a frame to the process that caused it:
 - `[672192]: ` with an empty tool name on 67 lines: the 63 `< ACL Data TX` ATT
   frames the Walk threads sent and the 4 `< HCI Command: Read Remote Version
   Information` the HciCommand thread issued. `BtmonHandler::TOOL_PREFIX_RE`
-  (`/^\w*\[\d*\]: /`) accepts the empty name; a frame-boundary regex that
+  accepts the empty name; a frame-boundary regex that
   requires a non-empty name misses these lines.
 
 ## Links in the window

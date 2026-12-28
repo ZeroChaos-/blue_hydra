@@ -87,6 +87,15 @@ describe BlueHydra::BtmonHandler do
       expect(enqueued?(["bluetoothd[123]: @ MGMT Command: Start Discovery (0x0023) plen 1\r\n"])).to eq(false)
     end
 
+    it "finds the marker behind any process name" do
+      ["", "ruby", "ruby3.3", "bluetooth-applet", "Web Content", "(sd-pam)"].each do |name|
+        expect(enqueued?(["#{name}[123]: @ MGMT Command: Add Device (0x0033) plen 8\r\n",
+                          "        LE Address: AA:BB:CC:DD:EE:FF\r\n"])).to eq(false), name
+        expect(enqueued?(["#{name}[123]: < HCI Command: Inquiry (0x01|0x0001) plen 5\r\n"])).to eq(false), name
+        expect(enqueued?(["#{name}[123]: > HCI Event: Extended Inquiry Result (0x2f) plen 255\r\n"])).to eq(true), name
+      end
+    end
+
     it "drops noisy HCI events by code" do
       expect(enqueued?(["> HCI Event: Command Status (0x0f) plen 4\r\n"])).to eq(false)
       expect(enqueued?(["> HCI Event: Number of Completed Packets (0x13) plen 5\r\n"])).to eq(false)
