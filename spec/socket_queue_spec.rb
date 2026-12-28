@@ -42,11 +42,9 @@ describe BlueHydra::SocketQueue do
   it "reaches the sockets of one family in a child process, and gives them a longer queue" do
     ours, theirs = UNIXSocket.pair(:DGRAM)
     ready, go = IO.pipe
-    pid = fork do
-      ours.close
-      go.write("x")
-      UDPSocket.new.tap { sleep }
-    end
+    # not a fork, which would have every UNIX socket this process has
+    pid = spawn(RbConfig.ruby, "-rsocket", "-e", "udp = UDPSocket.new; $stdout.syswrite('x'); sleep",
+                theirs => theirs, in: File::NULL, out: go, err: File::NULL)
     ready.read(1)
     theirs.close
     begin

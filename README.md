@@ -368,10 +368,10 @@ The pieces, for running them by hand:
 - Images: `docker build --network host --target vhci -f ci/docker/<distro>.Dockerfile -t blue-hydra-vhci-<distro> .`
   adds qemu and BlueZ's test tools (`ci/vhci/bluez.version` and
   `ci/vhci/bluez.sha256`), built into `/opt/bluez`.
-- Run: `ci/vhci/run-vm.sh [-t tree] [-o outdir] <image> <bzImage> <guest script> [args...]`
+- Run: `ci/vhci/run-vm.sh [-t tree] [-o outdir] [-c cores] <image> <bzImage> <guest script> [args...]`
   runs the guest script in the VM and exits with its status. `-t` mounts a
   checkout read-only over the image's copy, for iterating without rebuilding;
-  `-o` is the results directory. Guest arguments must not contain spaces.
+  `-o` is the results directory and `-c` the number of CPUs (4). Guest arguments must not contain spaces.
   `/app/ci/vhci/run.sh` runs the whole suite, or rspec with whatever arguments
   it is given (`/app/ci/vhci/run.sh spec/vhci`); `/app/ci/vhci/selftest.sh`
   checks that an image is complete.

@@ -10,6 +10,7 @@ describe "discovery re-arm behind an unanswered connect", :vhci do
   connect_seconds = 6
 
   before do
+    Vhci.drop_peer_links
     @proxy = VhciProxy.new(Vhci.proxy_backends.first, address: address).start
     @mgmt = BlueHydra::Mgmt.new(@proxy.index)
     @mgmt.set_powered(true)
