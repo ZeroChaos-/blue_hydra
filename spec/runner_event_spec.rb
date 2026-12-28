@@ -226,6 +226,31 @@ describe "BlueHydra::Runner event-driven waits" do
       expect(results.map { |r| r[:le_flags] }).to eq([["LE General Discoverable Mode"], ["BR/EDR Not Supported"]])
     end
 
+    it "has new results thrown away only while more than RESULT_QUEUE_LIMIT wait, until none do" do
+      go = Queue.new
+      allow(BlueHydra::Device).to receive(:update_or_create_from_result) { go.pop; raise "stop here" if go.closed?; double.as_null_object }
+      allow(runner).to receive(:push_to_queue)
+      stub_const("BlueHydra::Runner::PROCESSING_SPEED_WINDOW", 3600)
+      stub_const("BlueHydra::Runner::RESULT_QUEUE_LIMIT", 250)
+      runner.start_result_thread
+      sleep 0.01 until runner.result_thread.stop?
+      runner.processing_speed = 4 # a quiet spell just ended
+
+      250.times { |n| runner.result_queue.push(result(n % 200)) }
+      go << true
+      within(2) { go.empty? && runner.result_queue.size == 248 }
+      expect(runner.stunned).to be_falsey
+
+      10.times { |n| runner.result_queue.push(result(n)) }
+      go << true
+      within(2) { runner.stunned }
+      257.times { go << true }
+      within(2) { go.empty? && runner.result_queue.empty? }
+      expect(runner.stunned).to be(true)
+      go << true
+      within(2) { !runner.stunned }
+    end
+
     it "drops the kept records after a sweep, which changes the table itself" do
       cleared = Queue.new
       allow_any_instance_of(BlueHydra::DeviceCache).to receive(:clear) { cleared << true }

@@ -2401,6 +2401,9 @@ module BlueHydra
     # Processing speed sampling window in seconds.
     PROCESSING_SPEED_WINDOW = 10
 
+    # Results that may wait to be stored before new ones are thrown away.
+    RESULT_QUEUE_LIMIT = 200
+
     # Seconds between sweeps for devices to l2ping or mark offline. Both go by
     # last_seen ages measured in minutes.
     DEVICE_SWEEP_INTERVAL = 30
@@ -2484,13 +2487,8 @@ module BlueHydra
               update_processing_speed
               @processing_tracker += 1
 
-              unless BlueHydra.config["file"]
-                # arbitrary low end cut off on slow processing to avoid stunning too often
-                if self.processing_speed > 3 && result_queue.length >= self.processing_speed * 10
-                  self.stunned = true
-                elsif result_queue.length > 200
-                  self.stunned = true
-                end
+              if !BlueHydra.config["file"] && result_queue.length > RESULT_QUEUE_LIMIT
+                self.stunned = true
               end
 
               # Two shapes travel on this queue. A GATT Walk result (the hash
