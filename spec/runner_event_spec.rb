@@ -111,6 +111,53 @@ describe "BlueHydra::Runner event-driven waits" do
     expect(mono - started).to be_between(0.3, 2)
   end
 
+  describe "an Add Device the kernel holds back" do
+    let(:others) { Array.new(3) { |n| "02:00:00:00:01:%02X" % n } }
+
+    before do
+      stub_const("BlueHydra::Runner::ADD_HELD", 0.2)
+      others.each { |other| runner.le_pending[other] = "Public" }
+    end
+
+    it "ends the scan phase, and leaves the other devices for the next" do
+      allow(mgmt).to receive(:add_device) do |added, _|
+        sleep 0.3 if added == others[1]
+        BlueHydra::Mgmt::STATUS_SUCCESS
+      end
+      started = mono
+      runner.scan_phase(30)
+      expect(mono - started).to be_between(0.3, 2)
+      expect(runner.auto_connect_list.keys).to eq(others.first(2))
+      expect(runner.le_pending.keys).to eq(others.last(1))
+
+      stub_const("BlueHydra::Runner::CONNECT_PENDING_LIMIT", 3)
+      stub_const("BlueHydra::Runner::MIN_SCAN_TIME", 0)
+      runner.scan_phase(30)
+      expect(runner.auto_connect_list.keys).to eq(others)
+    end
+
+    it "ends it too if the device was added as its request came in" do
+      allow(mgmt).to receive(:add_device) { sleep 0.3; BlueHydra::Mgmt::STATUS_SUCCESS }
+      runner.le_pending.clear
+      others.each { |other| runner.le_info_scan_queue << { address: other, le_address_type: "Public", reason: :version } }
+      runner.scan_phase(30)
+      expect(runner.auto_connect_list.keys).to eq(others.first(1))
+    end
+
+    it "does not end it while no device is in the list to connect to" do
+      allow(mgmt).to receive(:add_device) do
+        sleep 0.3
+        BlueHydra::Mgmt::STATUS_REJECTED
+      end
+      phase = background { runner.scan_phase(30) }
+      within(2) { runner.le_pending.size == 2 }
+      sleep 0.5
+      expect(phase).to be_alive
+      wake.ring
+      within(2) { runner.le_pending.size <= 1 }
+    end
+  end
+
   describe "a whole discovery pass" do
     let(:pass) { [Time.now - 100] }
 

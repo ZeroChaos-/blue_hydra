@@ -1,5 +1,6 @@
 require "spec_helper"
 require "support/vhci"
+require "support/vhci_proxy"
 
 # TODO item 10 on a real kernel: an Add Device entry survives a power cycle, so
 # only the startup clear stops the kernel reconnecting a previous run's devices.
@@ -42,5 +43,52 @@ describe "Runner's startup clear of the kernel auto-connect list", :vhci do
 
     power_cycle
     expect(link_back_within(3)).to be_falsey
+  end
+end
+
+# The kernel makes one LE connection at a time and answers an Add Device only
+# after that. A peer that advertises and then does not answer keeps it busy.
+describe "Runner's scan phase behind an unanswered auto-connect", :vhci do
+  before do
+    Vhci.drop_peer_links
+    @proxy = VhciProxy.new(Vhci.proxy_backends.first, address: "0E:B4:7C:00:00:03").start
+    @mgmt = BlueHydra::Mgmt.new(@proxy.index)
+    @mgmt.set_powered(true)
+    @mgmt.ensure_transports_enabled
+    @proxy.silent_peers = true
+    @mgmt.start_discovery
+    expect(Vhci.wait_until(5) { @mgmt.discovering? }).to be_truthy
+    @runner = BlueHydra::Runner.new
+    @runner.mgmt = @mgmt
+    @runner.auto_connect_list  = {}
+    @runner.le_pending         = {}
+    @runner.le_direct_pending  = {}
+    @runner.query_history      = {}
+    @runner.le_info_scan_queue = Queue.new
+    @runner.info_scan_queue    = Queue.new
+    allow(@runner).to receive(:refresh_le_identity_if_restored)
+  end
+
+  after do
+    @phase&.kill&.join
+    BlueHydra::ConnectTracker.forget(Vhci.peer("le-gatt")["address"])
+    3.times { |n| BlueHydra::ConnectTracker.forget("02:00:00:00:02:%02X" % n) }
+    @mgmt&.remove_all_devices
+    @mgmt&.stop_discovery
+    @mgmt&.close
+    @proxy&.stop
+  end
+
+  it "goes on to the connect phase once an Add Device was held back" do
+    silent = Vhci.peer("le-gatt")["address"]
+    others = Array.new(3) { |n| "02:00:00:00:02:%02X" % n }
+    @runner.le_pending[silent] = "Public"
+    @phase = Thread.new { @runner.scan_phase(60) }
+    expect(Vhci.wait_until(5) { !@mgmt.discovering? }).to be_truthy
+
+    others.each { |address| @runner.push_to_queue(:le, address, "Public") }
+    expect(@phase.join(12)).to be_truthy, "still in the scan phase with #{@runner.auto_connect_list.keys}"
+    expect(@runner.auto_connect_list).to have_key(silent)
+    expect(@runner.le_pending.keys).to eq(others.drop(1))
   end
 end

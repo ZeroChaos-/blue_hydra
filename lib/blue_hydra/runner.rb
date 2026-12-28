@@ -606,9 +606,13 @@ module BlueHydra
     # A backlog ends the phase early, but not before MIN_SCAN_TIME: with a
     # backlog the list is full on the first pass, and every cycle would
     # otherwise go straight to its CONNECT phase without scanning.
+    #
+    # An Add Device the kernel held back (ADD_HELD) ends it too. Discovery is off
+    # while it makes connections, and each further one would wait like that again.
     def scan_phase(seconds)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       @hold_connects = full_pass_owed?
+      @add_held = false
       turn_taken = false
       loop do
         seen = @discovery_wake.count
@@ -631,6 +635,8 @@ module BlueHydra
         process_connection_events
 
         fill_auto_connect
+        break if @add_held && !auto_connect_list.empty?
+        @add_held = false
 
         limit = if @hold_connects
                   FULL_PASS_LIMIT
@@ -867,6 +873,9 @@ module BlueHydra
     DISCOVERY_OFF_BUDGET = 7
     # Max devices we admit into a single CONNECT phase (<= AUTO_CONNECT_LIMIT).
     CONNECT_PENDING_LIMIT = AUTO_CONNECT_LIMIT
+    # Seconds an Add Device takes, at least, if it waited for a connection to be
+    # made. The kernel answers any other within milliseconds.
+    ADD_HELD = 2
     # Least time (seconds) a SCAN phase lasts; see scan_phase.
     MIN_SCAN_TIME = 1
     # Seconds after a whole discovery pass (Mgmt::FULL_PASS) until the next is
@@ -990,7 +999,7 @@ module BlueHydra
     # are removed event-driven during the CONNECT phase, not by aging here.
     def fill_auto_connect
       return if @hold_connects || @auto_connect_waits
-      while self.auto_connect_list.size < CONNECT_PENDING_LIMIT && (waiting = take_waiting(self.le_pending))
+      while !@add_held && self.auto_connect_list.size < CONNECT_PENDING_LIMIT && (waiting = take_waiting(self.le_pending))
         add_to_auto_connect(*waiting)
       end
     end
@@ -1015,6 +1024,7 @@ module BlueHydra
       # Connected before this thread wakes from the reply, so a stamp read after
       # it could discard the entry's own event as stale.
       event_seq = mgmt.connection_event_seq
+      asked = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       begin
         status = mgmt.add_device(address, addr_type)
       rescue Timeout::Error
@@ -1025,6 +1035,10 @@ module BlueHydra
         )
         BlueHydra::ConnectTracker.refused(address)
         return
+      ensure
+        waited    = Process.clock_gettime(Process::CLOCK_MONOTONIC) - asked
+        @add_held = waited >= ADD_HELD
+        BlueHydra.logger.debug("mgmt add device held back for %.1fs" % waited) if @add_held
       end
       if status == BlueHydra::Mgmt::STATUS_SUCCESS
         self.auto_connect_list[address] = {

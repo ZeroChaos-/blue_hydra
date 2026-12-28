@@ -322,7 +322,9 @@ detail.
   bluetoothd's entries and the BR/EDR accept list on a shared adapter.
 - `Runner#add_to_auto_connect`: the kernel serialises Add Device behind an
   in-flight LE create-connection, so it can exceed the mgmt reply timeout (6 s,
-  measured 4.5 s on device); that is counted as `add-err`, never fatal.
+  measured 4.5 s on device); that is counted as `add-err`, never fatal. Discovery
+  is off meanwhile, so one that took `ADD_HELD` ends the scan phase, or each
+  further device would wait like that. Remove Device is answered at once.
 - `GattWalker::Bearer`: the ATT bearer is an L2CAP socket bound with CID 0x0004
   *before* `connect`, which attaches to the existing link and holds it open; an
   unbound connect would create a new connection. The bearer never sets

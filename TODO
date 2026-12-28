@@ -923,11 +923,12 @@ Open items
     messages parsed per second  1280 -> 673    441 -> 196  443 -> 186
     CPU                         54 -> 38       24 -> 15    23 -> 15
   Devices stored did not change. Replaying a capture takes 30 % less time.
-- Open: a landing stalls when the kernel holds Add Device back behind a connect
-  while scan_phase is still filling the list: discovery is off and the phase
-  does not end. One of 54 landings scanned 5 % of the time for it. Add Device timed
-  out in about 1 of 40 earlier ones too. Going on to the connect phase after a
-  held back Add Device would shorten it.
+- Done: a landing stalled when the kernel held Add Device back behind a connect
+  while scan_phase was still filling the list: discovery was off and the phase
+  did not end. One of 54 landings scanned 5 % of the time for it. Add Device timed
+  out in about 1 of 40 earlier ones too. A held back Add Device now ends the phase
+  (Runner::ADD_HELD). spec/vhci/auto_connect_spec.rb makes it happen; in 24
+  landings with 30 to 720 devices it did not, and nothing else changed.
 - Not done: reading btmon's socket instead of its text. It would spare the
   0.1 s waits for the end of a message and the breakage when btmon's output
   changes, but needs decoders for every event and field in use, BlueZ's tables
