@@ -81,6 +81,7 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
     capture = Dir[File.join(@dir, "btmon_raw_*.log.gz")].first
     if capture
       Vhci.save("btmon_vhci_e2e.log.gz", path: capture)
+      @undecoded = Zlib::GzipReader.wrap(File.open(capture)) { |gz| gz.each_line.count { |line| line.include?("Control Event: 0xffff") } }
       @discovery = DiscoveryWindows.new(capture)
       Vhci.save("discovery.txt", content: "#{@discovery}\n  re-arms      #{@counters['Discovery re-arm']}\n")
     end
@@ -210,6 +211,10 @@ describe "bin/blue_hydra against emulated controllers", :vhci do
   it "keeps the controller and discovery healthy" do
     expect(counter("Controller", "drops")).to eq(0)
     expect(counter("Discovery re-arm", "refused")).to eq(0)
+  end
+
+  it "opens the mgmt socket where btmon learns of it" do
+    expect(@undecoded).to eq(0)
   end
 
   # From the kernel's Discovering events in the capture; the CUI's own figure

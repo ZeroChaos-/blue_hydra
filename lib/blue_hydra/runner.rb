@@ -168,6 +168,8 @@ module BlueHydra
         # blobs to be sorted in the db
         start_parser_thread
 
+        open_mgmt_socket unless BlueHydra.config["file"] || ENV["BLUE_HYDRA"] == "test"
+
         # run the command, typically btmon, or xzcat, zcat or cat for files, and
         # break its output into chunks by device
         if @btmon_process
@@ -1675,6 +1677,16 @@ module BlueHydra
       BlueHydra.logger.error("mgmt power on failed (status #{BlueHydra::Mgmt.status_label(status)})") unless status == BlueHydra::Mgmt::STATUS_SUCCESS
     end
 
+    # Call before btmon starts. The kernel tells btmon which control sockets are
+    # open as it starts, and about each one opened after that, but one opened at
+    # that very moment falls between the two, and btmon then prints all of its
+    # messages as "Control Event: 0xffff".
+    def open_mgmt_socket
+      @mgmt_socket = BlueHydra::Mgmt.open_socket
+    rescue SystemCallError
+      nil # the discovery thread tries again and reports it
+    end
+
     # thread responsible for sending interesting commands to the hci device so
     # that interesting things show up in the btmon ouput
     def start_discovery_thread
@@ -1698,7 +1710,7 @@ module BlueHydra
           # and restored by Mgmt's presence watcher, while this thread's
           # commands are held. A wait that times out comes back here as the one
           # FATAL, from the watcher thread, wherever this thread is.
-          self.mgmt = BlueHydra::Mgmt.new(mgmt_index, wait_for_controller: true,
+          self.mgmt = BlueHydra::Mgmt.new(mgmt_index, socket: @mgmt_socket, wait_for_controller: true,
                                           address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
                                           identify: ->(index) { BlueHydra::ControllerKey.read(index) })
           self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }

@@ -326,6 +326,16 @@ module BlueHydra
 
     DISCOVERY_STATE_COMMANDS = [CMD_SET_POWERED, CMD_START_DISCOVERY, CMD_STOP_DISCOVERY].freeze
 
+    # A new control socket, for +socket:+.
+    def self.open_socket
+      sock = Socket.new(AF_BLUETOOTH, Socket::SOCK_RAW, BTPROTO_HCI)
+      # struct sockaddr_hci { __u16 family; __u16 dev; __u16 channel; }
+      sock.bind([AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL].pack("S!S!S!"))
+      BlueHydra::SocketQueue.filter(sock, DEVICE_FOUND_FILTER)
+      BlueHydra::SocketQueue.watch(:mgmt, sock)
+      sock
+    end
+
     # == Parameters
     #   hci_index :: controller index (the N in hciN), e.g. 0 for hci0
     #   socket    :: optional pre-opened socket, primarily for testing
@@ -2138,12 +2148,7 @@ module BlueHydra
     end
 
     def open_socket
-      sock = Socket.new(AF_BLUETOOTH, Socket::SOCK_RAW, BTPROTO_HCI)
-      # struct sockaddr_hci { __u16 family; __u16 dev; __u16 channel; }
-      sock.bind([AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL].pack("S!S!S!"))
-      BlueHydra::SocketQueue.filter(sock, DEVICE_FOUND_FILTER)
-      BlueHydra::SocketQueue.watch(:mgmt, sock)
-      sock
+      self.class.open_socket
     end
 
     # The caller holds @io_mutex.

@@ -813,7 +813,22 @@ describe "BlueHydra::Runner GATT integration" do
       run_discovery_thread
 
       expect(BlueHydra::Mgmt).to have_received(:new)
-        .with(0, wait_for_controller: true, address: BlueHydra::LOCAL_ADAPTER_ADDRESS, identify: kind_of(Proc))
+        .with(0, socket: nil, wait_for_controller: true, address: BlueHydra::LOCAL_ADAPTER_ADDRESS, identify: kind_of(Proc))
+    end
+
+    it "gives the Mgmt the socket opened before btmon started" do
+      socket = instance_double(Socket)
+      allow(BlueHydra::Mgmt).to receive(:open_socket).and_return(socket)
+      runner.open_mgmt_socket
+      run_discovery_thread
+      expect(BlueHydra::Mgmt).to have_received(:new).with(0, a_hash_including(socket: socket))
+    end
+
+    it "leaves opening the mgmt socket to the discovery thread when it fails before btmon starts" do
+      allow(BlueHydra::Mgmt).to receive(:open_socket).and_raise(Errno::EPERM)
+      expect { runner.open_mgmt_socket }.not_to raise_error
+      run_discovery_thread
+      expect(BlueHydra::Mgmt).to have_received(:new).with(0, a_hash_including(socket: nil))
     end
 
     # A controller with no address has no identity until a power-on sets its
