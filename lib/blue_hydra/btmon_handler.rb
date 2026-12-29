@@ -217,6 +217,14 @@ module BlueHydra
       nil
     end
 
+    # A thread interrupted while it writes, as PTY does to ours when btmon ends,
+    # can get a BufError. The line may be lost, but not the reason we stop.
+    def log_line(writer, line)
+      writer.puts(line.chomp)
+    rescue Zlib::BufError
+      nil
+    end
+
     # Decide how to handle btmon color codes. If we are actually running btmon
     # and it supports "--color=never", ask it to emit no ANSI color codes and
     # skip the per-line color-stripping gsub. For file replay (cat/xzcat/zcat)
@@ -304,7 +312,7 @@ module BlueHydra
 
             # log used btmon output for review if we are in debug mode
             if rawlog
-              @rawlog_writer.puts(line.chomp)
+              log_line(@rawlog_writer, line)
             end
 
             # btmon prints a device's advertised or remote name byte for byte
@@ -548,7 +556,7 @@ module BlueHydra
       # log used btmon output for review
       if BlueHydra.config["btmon_log"] && !BlueHydra.config["file"] && !BlueHydra.config["btmon_rawlog"]
         buffer.each do |line|
-          @log_writer.puts(line.chomp)
+          log_line(@log_writer, line)
         end
       end
 

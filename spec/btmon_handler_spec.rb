@@ -660,6 +660,17 @@ describe BlueHydra::BtmonHandler do
       expect(filters.size).to eq(1)
     end
 
+    it "ends with btmon's own ending when that interrupts a write to the raw log" do
+      allow(BlueHydra::SocketQueue).to receive(:of_process).and_return([])
+      allow_any_instance_of(Zlib::GzipWriter).to receive(:puts).and_raise(Zlib::BufError)
+      Dir.mktmpdir do |dir|
+        allow(BlueHydra).to receive(:config).and_return(BlueHydra.config.merge("btmon_rawlog" => true))
+        allow(Dir).to receive(:exist?).and_call_original
+        allow(Dir).to receive(:exist?).with("/var/log/blue_hydra").and_return(false)
+        Dir.chdir(dir) { expect { run_btmon("= Note: a\\n= Note: b\\n", "-T -i hci12") }.not_to raise_error }
+      end
+    end
+
     it "is not looked for while only the version has been printed, or in a replay" do
       allow(BlueHydra::SocketQueue).to receive(:of_process)
       run_btmon("Bluetooth monitor ver 5.88\\n")
