@@ -745,10 +745,11 @@ module BlueHydra
 
     # CONNECT phase: suppress discovery so the kernel's auto-connect scan gets
     # the radio, then react to mgmt connection events until the pending set
-    # empties (primary exit) or DISCOVERY_OFF_BUDGET elapses (sole time-based
-    # safety net). No new devices are added here. On exit the auto-connect list
-    # is cleared so the in-memory view matches the kernel, and discovery resumes
-    # on the next cycle's start_discovery (which clears the suppression flag).
+    # empties (primary exit), only GATT walks hold the links left, or
+    # DISCOVERY_OFF_BUDGET elapses (sole time-based safety net). No new devices
+    # are added here. On exit the auto-connect list is cleared so the in-memory
+    # view matches the kernel, and discovery resumes on the next cycle's
+    # start_discovery (which clears the suppression flag).
     def connect_phase
       started = Time.now
       disable_scan_before_connect # sets @discovery_suppressed + Stop Discovery
@@ -763,6 +764,7 @@ module BlueHydra
         break if self.auto_connect_list.empty? # primary exit: all queries done
         remaining = deadline - Time.now
         break if remaining <= 0                # safety net
+        break if only_walks_left?(remaining)
         @discovery_wake.wait(seen, remaining)
       end
       clear_auto_connect
@@ -776,6 +778,19 @@ module BlueHydra
       # The drain disables scanning per operation anyway, so handing it a
       # discovering controller costs nothing.
       resume_discovery_after_connects
+    end
+
+    # Is every device left connected, with its version answered? A GATT walk
+    # holds its link itself and does not need discovery to be off: one that got
+    # no answer kept it off for the whole of DISCOVERY_OFF_BUDGET. A second
+    # adapter has no discovery to put back on.
+    def only_walks_left?(timeout)
+      return false if two_adapters? || hci.nil?
+      return false unless auto_connect_list.each_value.all? { |entry| entry[:connected] }
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      auto_connect_list.each_key.all? do |address|
+        hci.await_version(address, deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC))
+      end
     end
 
     # Drain the LE info-scan queue into the auto-connect machinery. Must run only

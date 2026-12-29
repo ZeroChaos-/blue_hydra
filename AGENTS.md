@@ -331,6 +331,9 @@ detail.
   is the answer: `FULL_PASS_INTERVAL` after the last whole pass, `scan_phase`
   holds connects back until the next one ends (`Mgmt#full_pass_at`, rung through
   `on_connection_event`), and the direct phase and the classic drain stop for it.
+- `Runner#only_walks_left?`: a connect phase ends once every device left is
+  connected and its version answered. A GATT walk holds its link itself, also
+  while discovery is on.
 - `ConnectTracker.missed_turn`: the controller makes one LE connection at a
   time, and one to a device that advertises every 2 s keeps it for 2 s or more.
   A device that got no answer while others kept connecting was not asked, so it

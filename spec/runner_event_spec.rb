@@ -240,6 +240,35 @@ describe "BlueHydra::Runner event-driven waits" do
     expect(phase.join(0.5)).not_to be_nil
   end
 
+  # A GATT walk that got no answer kept discovery off for 7 s.
+  describe "connect_phase with a link that only a GATT walk holds" do
+    let(:hci) { instance_double(BlueHydra::HciCommand) }
+
+    before { runner.hci = hci }
+
+    def connected(yes)
+      { address_type: BlueHydra::Mgmt::LE_PUBLIC, connected: yes, event_seq: 0 }
+    end
+
+    it "ends when the version is answered" do
+      answered = Queue.new
+      allow(hci).to receive(:await_version) { answered.pop }
+      runner.auto_connect_list = { address => connected(true) }
+      phase = background { runner.connect_phase }
+      expect(phase.join(0.2)).to be_nil
+      answered << true
+      expect(phase.join(0.5)).not_to be_nil
+      expect(runner.auto_connect_list).to be_empty
+    end
+
+    it "goes on while another device is still to connect" do
+      allow(hci).to receive(:await_version).and_return(true)
+      runner.auto_connect_list = { address => connected(true), "02:00:00:00:00:77" => connected(false) }
+      phase = background { runner.connect_phase }
+      expect(phase.join(0.3)).to be_nil
+    end
+  end
+
   describe "the result thread" do
     def result(n)
       { address: ["02:00:00:00:01:%02X" % n], last_seen: [Time.now.to_i] }

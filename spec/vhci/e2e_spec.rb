@@ -19,8 +19,9 @@ module VhciE2E
   # Limits on the time discovery is off, against the same peers every run. Six
   # runs in the VM: scanning 89.3 to 91.8 %, longest gap 4.4 to 5.5 s, power cycle
   # 0.03 s, no watchdog re-arm. CI's arm64 runners scan about 4 points less.
-  # The longest gap is a connect window that waits for the dual-mode peer's link,
-  # whose GATT walk gets no answer. DISCOVERY_OFF_BUDGET, 7 s, ends such a window.
+  # The longest gap is a connect window that waits for a peer that does not
+  # advertise. DISCOVERY_OFF_BUDGET, 7 s, ends such a window. btvirt's peer stops
+  # advertising when the kernel cancels a connect that has just come up.
   # Raise MIN_SCANNING when scanning improves; do not lower it for a change that
   # costs scanning time without saying so.
   MIN_SCANNING = 85
