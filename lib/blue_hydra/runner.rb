@@ -31,6 +31,7 @@ module BlueHydra
                   :mgmt,
                   :hci,
                   :le_connect,
+                  :classic_info,
                   :gatt_scanner,
                   :auto_connect_list,
                   :le_pending,
@@ -377,7 +378,7 @@ module BlueHydra
       unless BlueHydra.config["file"] #then stop doing anything if we are doing anything
         # Kill both, then WAIT for them to unwind, for the same reason the btmon
         # thread is joined above. These two are the ones that run external
-        # commands - hcitool info, ubertooth-rx/-scan - and Command.execute3's
+        # commands - rfkill-reset, ubertooth-rx/-scan - and Command.execute3's
         # ensure is what stops those children, signalling and reaping them with a
         # short bound. Thread#kill only schedules the unwind, so without a join
         # here the reset and the queue drain below race that cleanup, and process
@@ -720,7 +721,7 @@ module BlueHydra
     end
 
     # Mgmt#on_controller_restored, on the presence watcher thread, after every
-    # restore: bt_device, which hcitool and the log lines read, and btmon,
+    # restore: bt_device, which rfkill-reset and the log lines read, and btmon,
     # started with -i, follow a controller that came back under another index.
     # Must not block; the LE identity, which needs mgmt commands, is
     # refreshed by the discovery thread (refresh_le_identity_if_restored).
@@ -815,19 +816,15 @@ module BlueHydra
       exit 1
     end
 
-    # Run a connect-based classic scan (the block returns the command's stderr,
-    # or nil on success). Stage B of item 9: instead of power-cycling the
-    # controller before every connect, we try once and only hci_reset + retry
-    # once if the connection itself failed in a way a reset may clear (see
-    # RESET_WORTHY_CONNECT_ERROR). Returns the final stderr.
+    # Run a classic connect. The block returns its outcome, and on :error, which
+    # is our own side's failure and not the device's, the controller is reset and
+    # it runs once more. Returns the final outcome.
     def scan_with_reset_retry
-      errors = yield
-      if errors && errors =~ RESET_WORTHY_CONNECT_ERROR
-        BlueHydra.logger.debug("connect failed (#{errors.chomp}); resetting and retrying once")
-        hci_reset
-        errors = yield
-      end
-      errors
+      outcome = yield
+      return outcome unless outcome == :error
+      BlueHydra.logger.debug("classic connect failed on our side; resetting and retrying once")
+      hci_reset
+      yield
     end
 
     # Keep contiguous discovery-off time within DISCOVERY_OFF_BUDGET during the
@@ -919,12 +916,6 @@ module BlueHydra
     # Cap on the direct-connect backlog. Devices rotate private addresses (often
     # every 15 minutes), so the end of a deep queue would be tried too late.
     LE_DIRECT_PENDING_LIMIT = 256
-
-    # hcitool/l2ping connect errors that a controller reset may clear, as
-    # opposed to "no route to host" / "host is down" (the device is simply not
-    # reachable, so a reset would not help). Used to decide whether to reset and
-    # retry a failed classic connect (item 9, stage B).
-    RESET_WORTHY_CONNECT_ERROR = /create connection: (Input\/output|I\/O) error|Command Disallowed/i
 
     # Request an LE info scan for a device, routing it to whichever mechanism can
     # actually reach it.
@@ -1436,54 +1427,31 @@ module BlueHydra
       exit 1
     end
 
-    # Seconds one hcitool info may run.
-    HCITOOL_INFO_TIMEOUT = 4
-
-    # One classic info scan: hcitool info against the queued address. Errors
-    # are captured, stdout is not (what matters reaches btmon). Tried once
-    # without a reset, and reset and retried only if the connection itself
-    # failed (stage B).
+    # One classic info scan (ClassicInfo).
     #
     # A first failure is tried once more by itself (queue_classic_retries): a
     # discoverable device may not turn up in the next inquiries.
     def run_classic_info_scan(command)
       address  = command[:address]
       reported = false
-      answered = nil
       return if BlueHydra::ConnectTracker.held?(address, :classic)
 
       # stop scanning before the classic connection (stage C will revisit
       # whether classic connects actually need this).
       disable_scan_before_connect
 
-      info_errors = scan_with_reset_retry do
-        result = BlueHydra::Command.execute3("hcitool -i #{BlueHydra.config["bt_device"]} info #{command[:address]}", HCITOOL_INFO_TIMEOUT)
-        # Present at start (start_discovery_thread checks), so removed or made
-        # unexecutable since.
-        hcitool_missing_fatal(result[:stderr]) if BlueHydra::Command.not_run?(result)
-        answered = result[:exit_code] == 0
-        result[:stderr]
-      end
-
+      outcome  = scan_with_reset_retry { classic_info.read(address) }
       reported = true
-      if answered
+      case outcome
+      when :read
         BlueHydra::ConnectTracker.succeeded(address, :info)
+      when :error
+        BlueHydra.logger.error("Classic info scan could not be run... #{command.inspect}")
+        BlueHydra::ConnectTracker.refused(address, :classic)
       else
         first = BlueHydra::ConnectTracker.strikes(address, :info).zero?
         BlueHydra::ConnectTracker.failed(address, :classic, retrying: first)
         @classic_retries[address] = Time.now + BlueHydra::ConnectTracker::FAILED_RETRY_INTERVAL if first
-      end
-
-      return unless info_errors
-      if info_errors.chomp =~ /connect: No route to host/i
-        # We could handle this as negative feedback if we want
-      elsif info_errors.chomp =~ /create connection: Input\/output error/i
-        # We failed to connect, not sure why, not sure we care
-      else
-        BlueHydra.logger.error("Error with info command... #{command.inspect}")
-        info_errors.split("\n").each do |ln|
-          BlueHydra.logger.error(ln)
-        end
       end
     ensure
       BlueHydra::ConnectTracker.dropped(address, :classic) unless reported
@@ -1496,28 +1464,6 @@ module BlueHydra
         @classic_retries.delete(address)
         info_scan_queue.push({command: :info, address: address})
       end
-    end
-
-    # Classic info scans run hcitool, which BlueZ ships only among its
-    # deprecated tools, so a host can lack it. Without it this process cannot
-    # do the classic half of its job, so it is fatal for as long as info scans
-    # depend on hcitool (TODO item 4 replaces it). --no-info turns info scans
-    # off and needs no hcitool. Called on the main thread at start, or on the
-    # discovery thread if hcitool goes away mid-run; exit from either ends the
-    # process.
-    def hcitool_missing_fatal(detail)
-      message = "hcitool could not be found or run (#{detail}). Blue Hydra needs it for classic info " \
-                "scans: install BlueZ's deprecated tools (Gentoo net-wireless/bluez[deprecated], " \
-                "Alpine bluez-deprecated, Debian/Ubuntu bluez) or run with --no-info to disable info scans"
-      BlueHydra.logger.fatal(message)
-      puts message unless BlueHydra.daemon_mode
-      BlueHydra.send_event('blue_hydra',
-        {key: 'blue_hydra_hcitool_missing',
-        title: 'Blue Hydra Cannot Run hcitool',
-        message: message,
-        severity: 'FATAL'
-        })
-      exit 1
     end
 
     # BlueHydra::Mgmt has already tried to recover and could not: an absent
@@ -1704,13 +1650,6 @@ module BlueHydra
     # thread responsible for sending interesting commands to the hci device so
     # that interesting things show up in the btmon ouput
     def start_discovery_thread
-      # Checked here, on the thread that called start, so a host without
-      # hcitool stops before any discovery thread exists rather than crashing
-      # its loop on every cycle that has a classic device to scan.
-      if BlueHydra.info_scan && BlueHydra::Command.which("hcitool").nil?
-        hcitool_missing_fatal("not on PATH")
-      end
-
       BlueHydra.logger.info("Discovery thread starting")
       self.discovery_thread = Thread.new do
         begin
@@ -1740,7 +1679,10 @@ module BlueHydra
           # features but never the version). Its own thread keeps this as close
           # to real time as possible so the command lands inside the brief
           # connected window. Closed in #stop alongside mgmt.
-          self.hci = BlueHydra::HciCommand.new(-> { self.mgmt.index })
+          self.classic_info = BlueHydra::ClassicInfo.new(
+            send_command: ->(opcode, params) { self.hci.send_command(opcode, params) }
+          )
+          self.hci = BlueHydra::HciCommand.new(-> { self.mgmt.index }, listener: self.classic_info.method(:receive))
           self.hci.start
 
           # Native L2CAP reachability probe (replaces the external l2ping
@@ -1869,14 +1811,9 @@ module BlueHydra
                   # Native L2CAP reachability probe replaces shelling out to
                   # l2ping: it pages the device (raising the ACL link that btmon
                   # captures for parsing) and returns as soon as reachability is
-                  # known, with no echo exchange. A socket-level :error is
-                  # treated as reset-worthy so scan_with_reset_retry hci_resets
-                  # and retries once, mirroring the old connect-failure retry;
-                  # :reachable / :unreachable need no retry.
-                  probe_error = scan_with_reset_retry do
-                    l2ping_probe.reach?(command[:address]) == :error ? "create connection: I/O error" : nil
-                  end
-                  if probe_error
+                  # known, with no echo exchange.
+                  probe = scan_with_reset_retry { l2ping_probe.reach?(command[:address]) }
+                  if probe == :error
                     BlueHydra.logger.error("Error with l2ping probe... #{command.inspect}")
                   end
                 end

@@ -1955,39 +1955,25 @@ describe "BlueHydra::Runner helpers" do
     end
   end
 
-  it "scan_with_reset_retry does not reset when the connect succeeds" do
+  it "scan_with_reset_retry does not reset for an answer, nor for a device that gave none" do
     runner = BlueHydra::Runner.new
     expect(runner).not_to receive(:hci_reset)
 
-    calls  = 0
-    result = runner.scan_with_reset_retry { calls += 1; nil } # nil stderr == success
-
-    expect(calls).to eq(1)
-    expect(result).to be_nil
+    %i[read lost unreachable reachable].each do |outcome|
+      calls = 0
+      expect(runner.scan_with_reset_retry { calls += 1; outcome }).to eq(outcome)
+      expect(calls).to eq(1)
+    end
   end
 
-  it "scan_with_reset_retry resets and retries once on a reset-worthy connect error" do
+  it "scan_with_reset_retry resets and retries once when our own side failed" do
     runner = BlueHydra::Runner.new
     allow(runner).to receive(:hci_reset)
 
-    results = ["Could not create connection: Input/output error", nil]
-    calls   = 0
-    final   = runner.scan_with_reset_retry { r = results[calls]; calls += 1; r }
-
+    outcomes = %i[error error read]
+    expect(runner.scan_with_reset_retry { outcomes.shift }).to eq(:error)
+    expect(outcomes).to eq([:read])
     expect(runner).to have_received(:hci_reset).once
-    expect(calls).to eq(2)      # original attempt + one retry
-    expect(final).to be_nil     # retry succeeded
-  end
-
-  it "scan_with_reset_retry does not reset for an unreachable device (no route to host)" do
-    runner = BlueHydra::Runner.new
-    expect(runner).not_to receive(:hci_reset)
-
-    calls = 0
-    final = runner.scan_with_reset_retry { calls += 1; "connect: No route to host" }
-
-    expect(calls).to eq(1)      # not reset-worthy, no retry
-    expect(final).to match(/No route to host/)
   end
 
   it "reports a status hash for its queues and threads" do

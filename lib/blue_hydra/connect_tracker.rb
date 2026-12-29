@@ -6,7 +6,7 @@ module BlueHydra
   #
   #   :version  the remote version of an LE device
   #   :gatt     a walk of its GATT database, on the same LE connection
-  #   :info     hcitool info of a classic device
+  #   :info     name, version and features of a classic device (ClassicInfo)
   #
   # An LE connection always reads the version and is always offered to the GATT
   # scanner, so there is one LE connection to ask for whichever is missing.

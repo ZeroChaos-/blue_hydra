@@ -15,7 +15,7 @@ describe "BlueHydra::Runner backoff" do
     double("mgmt", connection_events: Queue.new, connection_event_seq: 0, controller_generation: 0,
                    add_device: success, remove_device: success)
   end
-  let(:hcitool) { [] }
+  let(:scans) { [] }
 
   before do
     %i[debug info warn error].each { |level| allow(BlueHydra.logger).to receive(level) }
@@ -29,7 +29,8 @@ describe "BlueHydra::Runner backoff" do
     runner.info_scan_queue    = Queue.new
     runner.l2ping_queue       = Queue.new
     allow(runner).to receive(:disable_scan_before_connect)
-    allow(BlueHydra::Command).to receive(:execute3) { hcitool.shift }
+    runner.classic_info = instance_double(BlueHydra::ClassicInfo)
+    allow(runner.classic_info).to receive(:read) { scans.shift }
   end
 
   after { tracker.reset! }
@@ -164,7 +165,7 @@ describe "BlueHydra::Runner backoff" do
       now[0] += rate
       runner.push_to_queue(:classic, classic)
       see_le(private_address)
-      expect(BlueHydra::Command).not_to receive(:execute3)
+      expect(runner.classic_info).not_to receive(:read)
       runner.run_classic_info_scan(runner.info_scan_queue.pop(true))
       expect(tracker.waiting?(classic, :classic)).to be(false)
     end
@@ -194,16 +195,12 @@ describe "BlueHydra::Runner backoff" do
   end
 
   describe "a classic info scan" do
-    let(:failed)   { { stderr: "Can't create connection: Connection timed out", exit_code: 1 } }
-    let(:killed)   { { exit_code: nil } }
-    let(:answered) { { stdout: "Requesting information ...", exit_code: 0 } }
-
     def scan_next
       runner.run_classic_info_scan(runner.info_scan_queue.pop(true))
     end
 
     it "is retried once by itself, then when seen, and given up after three" do
-      hcitool.replace([failed, killed, failed])
+      scans.replace(%i[unreachable lost unreachable])
       runner.push_to_queue(:classic, classic)
       scan_next
       runner.push_to_queue(:classic, classic)
@@ -230,7 +227,7 @@ describe "BlueHydra::Runner backoff" do
     end
 
     it "waits info_scan_rate from its success" do
-      hcitool.replace([answered])
+      scans.replace([:read])
       runner.push_to_queue(:classic, classic)
       now[0] += 300
       scan_next
@@ -238,6 +235,20 @@ describe "BlueHydra::Runner backoff" do
       runner.push_to_queue(:classic, classic)
       expect(runner.info_scan_queue).to be_empty
       now[0] += 1
+      runner.push_to_queue(:classic, classic)
+      expect(runner.info_scan_queue.size).to eq(1)
+    end
+
+    it "is no strike when our own side failed, and waits for the device to be seen again" do
+      allow(runner).to receive(:hci_reset)
+      scans.replace(%i[error error])
+      runner.push_to_queue(:classic, classic)
+      scan_next
+      expect(runner).to have_received(:hci_reset).once
+      expect(tracker.strikes(classic, :info)).to eq(0)
+      now[0] += tracker::FAILED_RETRY_INTERVAL
+      runner.queue_classic_retries
+      expect(runner.info_scan_queue).to be_empty
       runner.push_to_queue(:classic, classic)
       expect(runner.info_scan_queue.size).to eq(1)
     end

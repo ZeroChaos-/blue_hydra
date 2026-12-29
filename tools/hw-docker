@@ -14,6 +14,8 @@
 #       2fe3) in port order, or BH_HW_HCI and BH_HW_TWIN; the other adapter is
 #       BH_HW_OTHER or the lowest-numbered other controller. They are found
 #       again by USB port for each step, since their indexes move.
+#   tools/hw-docker classic-check ADDRESS...      classic info scans of the
+#       devices named, by hcitool and by blue_hydra's own code
 #
 # Stop bluetoothd on the host first, except for run-check. Output goes to hw-out/<test>-<time>/
 # (ignored by git): summary.txt with addresses replaced, plus btmon captures,
@@ -153,6 +155,10 @@ bind-check)
 	trap - EXIT
 	run_step "$debugfs" static-off
 	echo "hw-docker: PHONE: its screen may turn off"
+	;;
+classic-check)
+	[ $# -ge 1 ] || usage
+	run_step "" "$@"
 	;;
 run-check)
 	[ $# -ge 2 ] || usage

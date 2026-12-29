@@ -118,7 +118,7 @@ across.
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, `@gatt_only`, `@classic_retries`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
 | `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm and the Start Discovery without an outcome; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
 | `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
-| `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`); reports each version to `ConnectTracker` | touch the DB |
+| `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`); reports each version to `ConnectTracker`; gives every packet to `ClassicInfo#receive`, which notes a classic device's answers under a mutex and asks for the next features page | touch the DB; wait |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | ubertooth, and `Command.execute3`'s stdout reader for it | nothing; pushes each address to `result_queue` and `info_scan_queue` as the tool prints it | touch the DB or `cui_status` |
 | Stream Builder sender (add-on) | `GattMetrics`' last-reported readings | from `GattMetrics#call`: touch a Bluetooth socket, the radio or the DB, or read the scanner other than through `counters`, `in_flight`, `oldest_walk_age` and `walk_cost` |
@@ -223,7 +223,18 @@ detail.
   Runner applies an event to an auto-connect entry only if it is LE and was
   queued after the entry's Add Device (`Runner#applies_to_entry?`, against the
   `connection_event_seq` read before the send), so the queue is never cleared.
-- `L2Ping` (PSM 0, BR/EDR) binds to `LOCAL_ADAPTER_ADDRESS`; `LeConnect` (no
+- `ClassicInfo`: for a classic link it makes itself, the kernel reads the
+  features, their page 1 and the name, in that order (`hci_conn_complete_evt` and
+  the two features events), never the version or a further page. It skips the
+  name after an error, which no event tells, hence `NAME_GRACE`. hcitool sleeps
+  1 s before it reads anything and does not cancel its page when killed: in two
+  device captures 17 of 25 scans were killed after 4 s with the page going on.
+  Closing the L2CAP socket cancels it. The socket is raw, so it also gets a copy
+  of the link's signalling (`l2cap_raw_recv`): readable does not mean failed.
+- A classic device that answers "not supported" has been read. Only a lost link
+  or a missing answer is a failure (`ClassicInfo::LINK_LOST`), or a device that
+  lacks something would be asked again and again.
+- `L2Ping` (PSM 0, BR/EDR) and `ClassicInfo` bind to `LOCAL_ADAPTER_ADDRESS`; `LeConnect` (no
   PSM, no CID) and the GATT bearer (CID 4) bind to the controller's LE
   identity, `Runner#le_identity`. Unbound, `l2cap_chan_connect` takes
   `hci_get_route`'s pick: the first up controller whose address is not the
@@ -381,7 +392,7 @@ detail.
   at startup), and exactly one may match; otherwise nothing is followed and
   the wait ends in the FATAL. The Runner follows at the restore
   (`Runner#follow_controller`, from `Mgmt#on_controller_restored`):
-  `bt_device`, which `hcitool` and log lines read, and btmon, restarted on the
+  `bt_device`, which `rfkill-reset` and log lines read, and btmon, restarted on the
   new `-i`; `HciCommand` reads `Mgmt#index` at each reopen. The LE identity is
   re-resolved by the discovery thread (`refresh_le_identity_if_restored`). A command's INVALID_INDEX can arrive before Index Removed
   (0.13 s on device); removals counted before the read that finds the
@@ -659,9 +670,8 @@ strongest verification short of hardware.
   by construction: an absent controller that did not come back has already
   ended the process through `Mgmt#on_controller_gone`. Do not rescue it outside
   the discovery thread's outermost block.
-- A missing `hcitool` is fatal while info scans run it (`Runner#hcitool_missing_fatal`,
-  checked before the discovery thread starts; `--no-info` needs none) until
-  TODO item 4 replaces it. `Command.execute3` never raises for a binary that
+- `btmon` is the only BlueZ tool blue_hydra runs. `hcitool` is for specs and
+  `tools/` alone. `Command.execute3` never raises for a binary that
   cannot be run: it returns exit 127 or 126 as a shell would, and
   `Command.not_run?` tells a caller so. A caller that reads "no output" as
   success must check that first (`Mgmt#rfkill_reset_outcome` does).

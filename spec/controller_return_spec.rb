@@ -791,7 +791,6 @@ describe "BlueHydra::Mgmt tracking the controller's presence" do
         allow(BlueHydra::HciCommand).to receive(:new).and_return(instance_double(BlueHydra::HciCommand, start: nil))
         allow(BlueHydra::L2Ping).to receive(:new).and_return(instance_double(BlueHydra::L2Ping))
         allow(BlueHydra::LeConnect).to receive(:new).and_return(instance_double(BlueHydra::LeConnect))
-        allow(BlueHydra::Command).to receive(:which).with("hcitool").and_return("/usr/bin/hcitool")
         allow(runner).to receive(:sleep) { |seconds| @now += seconds }
         # exit would end the spec process; record it and end only the thread
         # that called it.

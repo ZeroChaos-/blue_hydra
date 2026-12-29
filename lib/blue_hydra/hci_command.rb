@@ -83,9 +83,11 @@ module BlueHydra
     #                callable returning it, read at every (re)open so the
     #                socket follows a controller that came back under another
     #                index (Mgmt#index)
+    #   listener  :: callable given every packet, on the reader thread
     #   socket    :: optional pre-opened socket, primarily for testing
-    def initialize(hci_index, socket: nil)
+    def initialize(hci_index, listener: nil, socket: nil)
       @index_source  = hci_index.respond_to?(:call) ? hci_index : -> { hci_index }
+      @listener      = listener
       @sock          = socket
       @io_mutex      = Mutex.new
       @running       = false
@@ -172,6 +174,16 @@ module BlueHydra
       send_command(OPCODE_READ_REMOTE_VERSION, [handle & HANDLE_MASK].pack("S<"))
     end
 
+    def send_command(opcode, params = "")
+      sock = @sock
+      raise IOError, "hci raw socket not open" if sock.nil? || sock.closed?
+      sock.send(self.class.encode_command(opcode, params), 0)
+    rescue IOError, SystemCallError => e
+      # fire-and-forget: a send failure just means we missed this one read; the
+      # reader loop will reopen the socket on its own next error/select pass.
+      BlueHydra.logger.warn(format("hci: failed to send command 0x%04x on %s: %s", opcode, device, e.message))
+    end
+
     # hciN device name for this controller index.
     def device
       "hci#{index}"
@@ -249,6 +261,7 @@ module BlueHydra
     def handle_packet(data)
       record_link(data)
       return if @stopping
+      @listener&.call(data)
       handle = self.class.le_connection_handle(data)
       return unless handle
       BlueHydra.logger.debug("hci: LE connection handle 0x%04x up, reading remote version" % handle)
@@ -372,16 +385,6 @@ module BlueHydra
     # 16 rather than the 14 bytes of packed fields.
     def self.event_filter
       [1 << HCI_EVENT_PKT, 0xffffffff, 0xffffffff, 0x0000].pack("VVVv") + "\x00\x00"
-    end
-
-    def send_command(opcode, params = "")
-      sock = @sock
-      raise IOError, "hci raw socket not open" if sock.nil? || sock.closed?
-      sock.send(self.class.encode_command(opcode, params), 0)
-    rescue IOError, SystemCallError => e
-      # fire-and-forget: a send failure just means we missed this one read; the
-      # reader loop will reopen the socket on its own next error/select pass.
-      BlueHydra.logger.warn(format("hci: failed to send command 0x%04x on %s: %s", opcode, device, e.message))
     end
   end
 end

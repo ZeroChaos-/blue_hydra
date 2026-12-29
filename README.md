@@ -19,16 +19,10 @@ libsqlite3-dev
 
 If your chosen distro is still on bluez 4 please choose a more up to date distro.  Bluez 5 was released in 2012 and is required.
 
-Classic (BR/EDR) info scans still run `hcitool`, which BlueZ ships among its
-deprecated tools: Debian and Ubuntu include it in `bluez`, Alpine in
-`bluez-deprecated`, and Gentoo builds it with `net-wireless/bluez[deprecated]`.
-Blue Hydra exits at startup with a FATAL if `hcitool` is not on `PATH`, unless
-it is run with `--no-info`, which turns info scans off.
-
-BlueHydra now drives discovery, resets, and connections through the kernel
-Bluetooth management (mgmt) API and raw HCI/L2CAP sockets directly, so the
-dbus `test-discovery` helper and the external `l2ping` binary are no longer
-used. The `bluez-test-scripts`, `python3-bluez`, and `python3-dbus` packages
+BlueHydra drives discovery, resets, connections and info scans through the
+kernel Bluetooth management (mgmt) API and raw HCI/L2CAP sockets directly, so
+`btmon` is the only BlueZ tool it runs. The deprecated tools (`hcitool`,
+`l2ping`) and the dbus `test-discovery` helper are not needed. The `bluez-test-scripts`, `python3-bluez`, and `python3-dbus` packages
 that those relied on are therefore no longer required.
 
 On Debian-based systems, these packages can be installed with the following command line:
@@ -295,11 +289,16 @@ tools/hw-docker bind-check [SECONDS]          # TODO item 26: a phone with its s
 tools/hw-docker run-check SECONDS REF...      # compare commits, e.g. run-check 120 master HEAD
 tools/hw-docker presence-check [a b c m d]    # TODO item 20: drops the controller off USB
 tools/hw-docker dongle-check [MODE...]        # TODO items 20, 25, 26: two LE-only dongles
+tools/hw-docker classic-check ADDRESS...      # classic info scans: ours and hcitool's
 ```
 
 `run-check` runs each commit (`.` for the working tree) twice in turn, then the last one with the
 controller dropped for 3 s halfway, and reports scanning uptime, version reads,
 the counters, power failures and discovery-off time of each run.
+`classic-check` reads each classic device it is given five times with
+`hcitool info` and five times with blue_hydra's own code, and prints how long
+each took, how it ended and whether both learned the same. The devices need not
+be discoverable, but have to be on and nearby.
 `bind-check` probes and runs blue_hydra (`gatt_scan` on, `SECONDS` each,
 default 150) with the adapter's public identity, then with a static random one
 (`btmgmt static-addr` plus debugfs `force_static_address`), then again with the
