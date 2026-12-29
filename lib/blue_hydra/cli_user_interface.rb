@@ -605,7 +605,8 @@ HELP
           # when their turn came.
           pbuff << "Requests: " +
                    BlueHydra::ConnectTracker.counters.map { |request, n|
-                     "#{request} asked: #{n[:asked]} ok: #{n[:succeeded]} repeats: #{n[:repeats]} failed: #{n[:failed]} given-up: #{n[:given_up]}"
+                     "#{request} asked: #{n[:asked]} ok: #{n[:succeeded]} repeats: #{n[:repeats]} failed: #{n[:failed]} given-up: #{n[:given_up]}" +
+                       (n[:not_due] ? " not-due: #{n[:not_due]}" : "")
                    }.join(", ") + ", gone: #{BlueHydra::CliUserInterfaceTracker.le_gone_count}\n"
           lines += 1
         end

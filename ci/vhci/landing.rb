@@ -200,7 +200,8 @@ class Landing
     @dir = Dir.mktmpdir("landing-run-")
     %w[bin lib].each { |d| FileUtils.cp_r(File.join(@options[:tree], d), @dir) }
     File.write(File.join(@dir, "blue_hydra.yml"),
-               { "bt_device" => "hci#{index}", "log_level" => @options[:log_level], "btmon_rawlog" => @options[:record] }.to_yaml)
+               { "bt_device" => "hci#{index}", "log_level" => @options[:log_level], "btmon_rawlog" => @options[:record],
+                 "info_scan_rate" => @options[:info_scan_rate] }.compact.to_yaml)
     @probe = File.join(@out, "probe.jsonl")
     File.write(@probe, "")
     env = { "BLUE_HYDRA" => nil, "BUNDLE_GEMFILE" => File.join(ROOT, "Gemfile"), "LANDING_PROBE" => @probe,
@@ -324,6 +325,7 @@ if $PROGRAM_NAME == __FILE__
       opts.on("--#{name.to_s.tr('_', '-')} N", Integer) { |n| options[name] = n }
     end
     opts.on("--airtime S", Float) { |seconds| options[:airtime] = seconds }
+    opts.on("--info-scan-rate S", Integer, "seconds until a device is read again") { |n| options[:info_scan_rate] = n }
     opts.on("--complete", "end once every device was found and read") { options[:complete] = true }
     opts.on("--daemon", "run blue_hydra without its CUI") { options[:daemon] = true }
     opts.on("--record", "keep btmon's output as landing_btmon.log.gz") { options[:record] = true }

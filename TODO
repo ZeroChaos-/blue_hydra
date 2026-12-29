@@ -39,6 +39,10 @@ mgmt API + raw HCI/L2CAP sockets. Done and verified on-device (2026-07..08):
   with two more that did not answer 11.29 s in place of 10.72 (10 rounds).
   A page waiting behind another uses up its own time limit too: one ran out as the
   phone answered, which left a link the kernel did not know of for 60 s.
+- LE version reads rate-limited (was item 12). A link reads the version only when
+  the last answer is older than info_scan_rate (ConnectTracker.version_due?), and
+  LeConnect does not hold a link that reads none. A device that answers that it
+  has no version has been read.
 - LE info scan "Command Disallowed" fixed: replaced hcitool leinfo + dbus
   test-discovery with mgmt Start Discovery (reader thread keeps it continuous)
   and mgmt Add Device auto-connect; LE address-type brute force removed (peer
@@ -518,32 +522,6 @@ Open items
   taken 96% of the version reads after 45 minutes among 720 emulated devices.
 - Still open: the config floor of info_scan_rate is 45 s. Nothing depends on it
   any more, so it can be lowered.
-
---------------------------------------------------------------------------------
-12. Rate-limit LE Read Remote Version to the info-scan cadence
---------------------------------------------------------------------------------
-- Background: BlueHydra::HciCommand issues a Read Remote Version on EVERY LE
-  Connection Complete. That is what populated LE versions, and it works, but it
-  fires far more than needed: ACTION_AUTO_CONNECT reconnects a device on each
-  re-advertise and info_scan_rate re-queues it, so a device connects many times
-  per run (observed: 11 devices, 50 connections, 48 version reads). Once we have
-  a good version, re-reading on every reconnect is wasted HCI traffic in the
-  already-tiny connected window.
-- Goal: fire the version read no more often than the info-scan cadence for that
-  device - gate it like an info scan (info_scan_rate + item 9 success-gating)
-  instead of once per connection.
-- Design: gate per device (by address), not per handle. The hard part is the
-  thread boundary - HciCommand runs on its own raw-HCI thread, only knows the
-  HANDLE, and must not touch the DB. Preferred: parse the peer address out of
-  the LE (Enhanced) Connection Complete event (offsets after the handle) and
-  consult a small in-memory address -> last-version-read map (shares the handle
-  map of item 3b). PRESERVE THE RETRY BENEFIT: only start the cooldown once a
-  device has a GOOD version (real LMP, not 0x00/0xff); until then keep retrying
-  on each reconnect (that is what rescues flaky devices whose read races the
-  disconnect). Consider folding info scan / l2ping / version read into one shared
-  per-device scan cadence (with item 9).
-- BlueHydra::ConnectTracker now keeps the last successful version read of each
-  address, told by the HciCommand reader, so the gate is a lookup there.
 
 --------------------------------------------------------------------------------
 13. Finish the connect-attempt gating (connectability + strikes)

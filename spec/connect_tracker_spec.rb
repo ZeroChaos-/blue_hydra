@@ -32,6 +32,58 @@ describe BlueHydra::ConnectTracker do
 
   let(:mac) { "7A:BB:CC:DD:EE:FF" }
 
+  describe ".version_due?" do
+    it "is due for a device without one, and again info_scan_rate after an answer" do
+      expect(described_class.version_due?(mac)).to be(true)
+      described_class.succeeded(mac, :version)
+      expect(described_class.version_due?(mac)).to be(false)
+      now[0] += rate
+      expect(described_class.version_due?(mac)).to be(true)
+    end
+
+    it "is due after a failure, and for one given up" do
+      fail_version(described_class::STRIKE_LIMIT)
+      expect(described_class.version_due?(mac)).to be(true)
+    end
+
+    # Property 1: whenever ask_le wants a connection for the version, a link that
+    # comes up then, or later, reads it.
+    it "is due on every link raised for the version" do
+      property_of {
+        sized(12) { array { [choose(:version, :gatt, :fail, :wait), range(1, 700)] } }
+      }.check(200) do |steps|
+        described_class.reset!
+        described_class.clock = -> { now[0] }
+        steps.each do |step, seconds|
+          case step
+          when :fail then described_class.failed(mac)
+          when :wait then now[0] += seconds
+          else described_class.succeeded(mac, step)
+          end
+          due    = described_class.version_due?(mac)
+          before = described_class.counters[:version][:asked]
+          described_class.ask_le(mac, gatt: true)
+          raise "asked, not due: #{steps.inspect}" if described_class.counters[:version][:asked] > before && !due
+          described_class.dropped(mac)
+        end
+      end
+    end
+
+    it "leaves version and walk on one connection once both are due" do
+      described_class.succeeded(mac, :version)
+      now[0] += 100
+      expect(described_class.ask_le(mac, gatt: true)).to eq(:gatt)
+      described_class.walk_started(mac)
+      described_class.walk_ended(mac, :succeeded)
+      described_class.link_ended(mac)
+      now[0] += rate - 1
+      expect(described_class.ask_le(mac, gatt: true)).to be_nil
+      now[0] += 1
+      expect(described_class.ask_le(mac, gatt: true)).to eq(:repeat)
+      expect(described_class.version_due?(mac)).to be(true)
+    end
+  end
+
   describe "connectability" do
     it "knows nothing about an address it has never seen" do
       expect(described_class.connectable(mac)).to be_nil
@@ -493,7 +545,7 @@ describe BlueHydra::ConnectTracker do
     described_class.ask_info(mac)
     described_class.succeeded(mac, :info)
     expect(described_class.counters).to eq(
-      version: { asked: 3, succeeded: 0, repeats: 0, failed: 3, given_up: 1 },
+      version: { asked: 3, succeeded: 0, repeats: 0, failed: 3, given_up: 1, not_due: 0 },
       gatt:    { asked: 0, succeeded: 0, repeats: 0, failed: 0, given_up: 0 },
       info:    { asked: 1, succeeded: 1, repeats: 0, failed: 0, given_up: 0 }
     )

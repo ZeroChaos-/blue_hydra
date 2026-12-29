@@ -185,7 +185,7 @@ describe BlueHydra::CliUserInterface do
       BlueHydra::ConnectTracker.ask_info("02:00:48:00:00:01")
       BlueHydra::ConnectTracker.succeeded("02:00:48:00:00:01", :info)
       lines = with_log_level("debug") { render_lines(CuiCountersFakeRunner.new) }
-      expect(lines.grep(/\ARequests: /).join).to include("version asked: 0 ok: 0 repeats: 0 failed: 0 given-up: 0, gatt asked: 0",
+      expect(lines.grep(/\ARequests: /).join).to include("version asked: 0 ok: 0 repeats: 0 failed: 0 given-up: 0 not-due: 0, gatt asked: 0",
                                                          "info asked: 1 ok: 1 repeats: 0 failed: 0 given-up: 0, gone: ")
     ensure
       BlueHydra::ConnectTracker.reset!

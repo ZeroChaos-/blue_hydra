@@ -226,7 +226,10 @@ describe "BlueHydra::HciCommand#await_version" do
   before do
     %i[debug warn].each { |level| allow(BlueHydra.logger).to receive(level) }
     allow(hci).to receive(:read_remote_version)
+    BlueHydra::ConnectTracker.reset!
   end
+
+  after { BlueHydra::ConnectTracker.reset! }
 
   def packet_in(packet)
     hci.send(:handle_packet, packet)
@@ -268,24 +271,70 @@ describe "BlueHydra::HciCommand#await_version" do
     expect(waiter.join(1)&.value).to be(true)
   end
 
-  it "tells ConnectTracker of a version before anyone waiting for it, and not of a refusal" do
-    BlueHydra::ConnectTracker.reset!
-    link_up
-    version_read(status: 0x1a)
-    expect(BlueHydra::ConnectTracker.counters.dig(:version, :succeeded)).to eq(0)
-    link_down
+  describe "with ConnectTracker" do
+    let(:tracker) { BlueHydra::ConnectTracker }
+    let(:now)     { [1000.0] }
 
-    link_up
-    seen = nil
-    allow(BlueHydra::ConnectTracker).to receive(:succeeded).with(address, :version).and_wrap_original do |original, *args|
-      seen = hci.await_version(address, 0)
-      original.call(*args)
+    before { tracker.clock = -> { now[0] } }
+
+    def version_counts
+      tracker.counters[:version].slice(:succeeded, :failed, :not_due)
     end
-    version_read
-    expect(seen).to be(false)
-    expect(BlueHydra::ConnectTracker.counters.dig(:version, :succeeded)).to eq(1)
-  ensure
-    BlueHydra::ConnectTracker.reset!
+
+    it "tells it of a version before anyone waiting for it" do
+      link_up
+      seen = nil
+      allow(tracker).to receive(:succeeded).with(address, :version).and_wrap_original do |original, *args|
+        seen = hci.await_version(address, 0)
+        original.call(*args)
+      end
+      version_read
+      expect(seen).to be(false)
+      expect(version_counts).to include(succeeded: 1)
+    end
+
+    it "takes a device that has no version for read" do
+      tracker.ask_le(address)
+      link_up
+      version_read(status: 0x1a)
+      tracker.link_ended(address)
+      expect(version_counts).to eq(succeeded: 1, failed: 0, not_due: 0)
+    end
+
+    BlueHydra::HciCommand::LINK_LOST.each do |status|
+      it "takes a read that lost its link for failed, status 0x%02x" % status do
+        tracker.ask_le(address)
+        link_up
+        version_read(status: status)
+        tracker.link_ended(address)
+        expect(version_counts).to eq(succeeded: 0, failed: 1, not_due: 0)
+      end
+    end
+
+    it "reads on every link until one succeeds, then not before info_scan_rate has passed" do
+      expect(hci).to receive(:read_remote_version).exactly(3).times
+      link_up
+      version_read(status: 0x08)
+      link_down
+      link_up
+      version_read
+      link_down
+      now[0] += BlueHydra.config["info_scan_rate"].to_i - 1
+      link_up
+      expect(hci.await_version(address, 0)).to be(true)
+      expect(version_counts).to eq(succeeded: 1, failed: 0, not_due: 1)
+      link_down
+      now[0] += 1
+      link_up
+      expect(hci.await_version(address, 0)).to be(false)
+    end
+
+    it "reads another device's version all the same" do
+      link_up
+      version_read
+      expect(hci).to receive(:read_remote_version).with(0x41)
+      link_up(handle: 0x41, to: "02:00:00:00:00:02")
+    end
   end
 
   it "waits for a link the reader has not seen yet" do
@@ -308,7 +357,7 @@ describe "BlueHydra::HciCommand#await_version" do
 
   it "does not take another link's read, or an earlier one's, for this one" do
     link_up
-    version_read
+    version_read(status: 0x08)
     link_down
     link_up
     link_up(handle: 0x41, to: "02:00:00:00:00:02")

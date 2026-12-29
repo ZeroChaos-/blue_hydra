@@ -232,8 +232,8 @@ detail.
   Closing the L2CAP socket cancels it. The socket is raw, so it also gets a copy
   of the link's signalling (`l2cap_raw_recv`): readable does not mean failed.
 - A classic device that answers "not supported" has been read. Only a lost link
-  or a missing answer is a failure (`ClassicInfo::LINK_LOST`), or a device that
-  lacks something would be asked again and again.
+  or a missing answer is a failure (`HciCommand::LINK_LOST`, for LE version reads
+  too), or a device that lacks something would be asked again and again.
 - `L2Ping` (PSM 0, BR/EDR) and `ClassicInfo` bind to `LOCAL_ADAPTER_ADDRESS`; `LeConnect` (no
   PSM, no CID) and the GATT bearer (CID 4) bind to the controller's LE
   identity, `Runner#le_identity`. Unbound, `l2cap_chan_connect` takes
@@ -305,9 +305,10 @@ detail.
   A device that got no answer while others kept connecting was not asked, so it
   is `passed-over`, and never a strike: a crowd would give up most of the
   devices that advertise slowest without having failed to reach any.
-- `ConnectTracker.ask_le`: an LE link always gets a version read and is always
-  offered to the GATT scanner, so there is one kind of LE connect, asked for
-  while either is missing.
+- `ConnectTracker.ask_le`: an LE link gets a version read when that is due and is
+  always offered to the GATT scanner, so there is one kind of LE connect, asked
+  for while either is missing. `version_due?` has to use the same rule as
+  `ask_le`, or a link raised for the version would not read it and be a strike.
 - `Mgmt#stop_late_discovery`: Stop Discovery is REJECTED while a Start Discovery
   waits, which then turns discovery on inside the connect window (90 of 1,900
   windows in one capture). Discovering=1 during a window is answered with
@@ -476,8 +477,9 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
 - requests: `asked` = `ok` + `failed` + missed turns, refusals and drops, per
   request type. `repeats` is how many of `ok` were not the device's first; read
   it before calling a steady `ok` progress. `failed` counts strikes, so
-  `version ok` can exceed what was asked for it: every link reads a version,
-  whatever it was raised for.
+  `version ok` can exceed what was asked for it: every link reads a version that
+  is due, whatever it was raised for. `not-due` counts the links that did not,
+  since the last answer was less than `info_scan_rate` old.
   A request given up is tried again `GIVEN_UP_RETRY` after its last failure.
   `given-up` climbing while devices stay online means the limit or
   `FAILED_RETRY_INTERVAL` is too tight. `gone` devices left the queue untried.

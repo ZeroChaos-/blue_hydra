@@ -428,6 +428,7 @@ through. `--walk SECONDS` walks past the crowd instead: each device is in range
 for that long, at a random time. `--complete` ends the landing once every
 device was found, has its version read and its GATT database walked, or after
 `--landed` seconds, and the report says how long each share of them took. `--record` keeps btmon's output and reports how long discovery was off,
+`--info-scan-rate 45` has devices read again within a short landing,
 `--log-level debug` logs every connect, and `--tree DIR` runs another
 checkout's blue_hydra. With `-t`, the checkout's own ignored `Gemfile.lock` hides
 the image's: if gems are reported missing, use a copy of the tree without it.

@@ -15,7 +15,8 @@ module BlueHydra
   # A single dedicated reader thread owns a raw HCI socket (HCI_CHANNEL_RAW) for
   # the life of the process. It watches for LE (Enhanced) Connection Complete
   # events and, the instant it sees a new connection handle, issues Read Remote
-  # Version Information for that handle - reaching the controller inside the
+  # Version Information for that handle, unless ConnectTracker says that the
+  # device's last answer is recent enough - reaching the controller inside the
   # brief window the kernel holds the link open for its own feature read. The
   # version itself is not read here: the resulting Read Remote Version Complete
   # is captured by the existing btmon -> parser pipeline (LMP version -> VERS
@@ -70,6 +71,18 @@ module BlueHydra
     OPCODE_READ_REMOTE_VERSION = 0x041D
     HANDLE_MASK                = 0x0fff
 
+    # Statuses of a read that say the link was lost. Any other error is the
+    # device's answer: it does not have what was asked for.
+    LINK_LOST = [
+      0x02, # Unknown Connection Identifier
+      0x04, # Page Timeout
+      0x08, # Connection Timeout
+      0x13, 0x14, 0x15, 0x16, # ended by the remote side, or by ours
+      0x22, # LMP Response Timeout
+      0x3d, # MIC Failure
+      0x3e  # Connection Failed to be Established
+    ].freeze
+
     # Seconds between tries to (re)open the socket. controller_restored ends the
     # wait early; the timer is for an open that fails for any other reason. A
     # failed open is logged once per outage; see note_socket_open_failed.
@@ -99,8 +112,8 @@ module BlueHydra
       @open_failures      = 0
       @open_failing_since = nil
       @wake = BlueHydra::WakePipe.new
-      # LE links up now, handle => [address, version read finished]. Written by
-      # the reader thread, read by await_version callers.
+      # LE links up now, handle => [address, version read finished or not due].
+      # Written by the reader thread, read by await_version callers.
       @links       = {}
       @links_mutex = Mutex.new
       @links_cv    = ConditionVariable.new
@@ -236,17 +249,20 @@ module BlueHydra
 
     # Keep @links in step with one packet and wake await_version. A version is
     # reported before that, so that it is known when the hold on the link ends.
+    # Returns the handle of a new link whose version is to be read.
     def record_link(data)
       event, ended = self.class.link_event(data)
       up = self.class.le_connection_handle(data) unless event
       return unless event || up
-      if event == EVT_REMOTE_VERSION_COMPLETE && data.getbyte(3) == 0x00
+      if event == EVT_REMOTE_VERSION_COMPLETE && !LINK_LOST.include?(data.getbyte(3))
         address, = @links_mutex.synchronize { @links[ended] }
         BlueHydra::ConnectTracker.succeeded(address, :version) if address
       end
+      address = self.class.le_connection_address(data) if up
+      due     = up && BlueHydra::ConnectTracker.version_due?(address)
       @links_mutex.synchronize do
         if up
-          @links[up] = [self.class.le_connection_address(data), false]
+          @links[up] = [address, !due]
         elsif event == EVT_DISCONNECT_COMPLETE
           @links.delete(ended)
         elsif @links[ended]
@@ -254,15 +270,16 @@ module BlueHydra
         end
         @links_cv.broadcast
       end
+      up if due
     end
 
     # React to one received packet: if it announces a new LE connection, fire a
-    # version read for its handle. Never raises out to the reader loop.
+    # version read for its handle, unless the last one is recent enough. Never
+    # raises out to the reader loop.
     def handle_packet(data)
-      record_link(data)
+      handle = record_link(data)
       return if @stopping
       @listener&.call(data)
-      handle = self.class.le_connection_handle(data)
       return unless handle
       BlueHydra.logger.debug("hci: LE connection handle 0x%04x up, reading remote version" % handle)
       read_remote_version(handle)

@@ -8,8 +8,9 @@ module BlueHydra
   #   :gatt     a walk of its GATT database, on the same LE connection
   #   :info     name, version and features of a classic device (ClassicInfo)
   #
-  # An LE connection always reads the version and is always offered to the GATT
-  # scanner, so there is one LE connection to ask for whichever is missing.
+  # An LE connection reads the version if that is due (#version_due?) and is always
+  # offered to the GATT scanner, so there is one LE connection to ask for
+  # whichever is missing.
   #
   # The rules, applied each time a device is seen (#ask):
   #
@@ -133,6 +134,16 @@ module BlueHydra
       # Is a waiting device's turn a repeat that has to make way for a first read?
       def held?(address, transport = :le)
         !!peek(address, transport) { |entry| entry.reason == :repeat && first_read_wanted? }
+      end
+
+      # An LE link came up: is its version to be read? Not within info_scan_rate of
+      # the last success, the rule #ask_le connects by, so a link raised for the
+      # version always reads it.
+      def version_due?(address)
+        fresh = peek(address, :version) do |entry|
+          fresh?(entry.requests[:version]).tap { |skip| @counters[:version][:not_due] += 1 if skip }
+        end
+        !fresh
       end
 
       # +request+ was answered. Starts its info_scan_rate wait.
@@ -297,7 +308,8 @@ module BlueHydra
 
       # request => { asked:, succeeded:, repeats:, failed:, given_up: } since the
       # start. repeats are those of succeeded that were not the device's first.
-      # given_up counts the devices each time they reach STRIKE_LIMIT.
+      # given_up counts the devices each time they reach STRIKE_LIMIT, and not_due
+      # the LE links whose version was not read again.
       def counters
         @mutex.synchronize { @counters.transform_values(&:dup) }
       end
@@ -332,6 +344,7 @@ module BlueHydra
           @clock     = MONOTONIC
           @devices   = {} # [transport, address] => Entry
           @counters  = REQUESTS.to_h { |request| [request, { asked: 0, succeeded: 0, repeats: 0, failed: 0, given_up: 0 }] }
+          @counters[:version][:not_due] = 0
           @pruned_at = nil
           @walks_on  = false
           @wanted    = nil # key of the device #first_read_wanted? found last

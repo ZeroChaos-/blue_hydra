@@ -159,7 +159,7 @@ describe BlueHydra::ClassicInfo do
     end
 
     it "is lost when an answer says that the link is gone" do
-      BlueHydra::ClassicInfo::LINK_LOST.each do |status|
+      BlueHydra::HciCommand::LINK_LOST.each do |status|
         request = described_class::Request.new(address)
         info.send(:answered, request, :version, status)
         expect(request.lost).to be(true)

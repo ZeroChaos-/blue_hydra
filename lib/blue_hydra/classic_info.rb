@@ -54,17 +54,6 @@ module BlueHydra
     # Bit 63 of the features: the device has extended features pages.
     EXTENDED_FEATURES = 0x80
 
-    # Statuses that say the link was lost. Any other error is the device's answer:
-    # it does not have what was asked for.
-    LINK_LOST = [
-      0x02, # Unknown Connection Identifier
-      0x04, # Page Timeout
-      0x08, # Connection Timeout
-      0x13, 0x14, 0x15, 0x16, # ended by the remote side, or by ours
-      0x22, # LMP Response Timeout
-      0x3d  # MIC Failure
-    ].freeze
-
     # What the kernel answers (bt_to_errno) when the device did not take the
     # link. Anything else means that our side could not page it.
     UNREACHABLE_ERRORS = [
@@ -323,7 +312,7 @@ module BlueHydra
 
     def answered(request, question, status)
       request.changed_at = now
-      request.lost = true if LINK_LOST.include?(status)
+      request.lost = true if HciCommand::LINK_LOST.include?(status)
       request.missing.delete(question)
       request.refused.delete(question)
     end
