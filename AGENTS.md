@@ -36,6 +36,9 @@ one adapter, so `two_adapters?` is the only question to ask.
   counts with the mean of its last 8 differences, and the median of at least 8
   devices decides. The weaker of two UD100s was 7.5 to 14 dB down in each of six
   recordings of 3 minutes, with 9 to 16 devices shared.
+- `auto_connect_turn?`: with two adapters the kernel's auto-connect list waits until
+  no classic or private device does, 30 s at most, and is refilled while it is in
+  use. In a crowd the item finders that fill it connect slowly.
 - `listener_away?` keeps new connections from being started while the listener is
   gone. The connector's own absence holds its commands (`Mgmt#presence_loop`).
 

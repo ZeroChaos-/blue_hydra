@@ -82,6 +82,42 @@ describe "BlueHydra::Runner with two adapters" do
     expect(runner.classic_drain_over?(Time.now)).to eq(true)
   end
 
+  describe "the kernel's auto-connect list" do
+    let(:public_device) { "00:11:22:33:44:55" }
+
+    before do
+      allow(hands).to receive_messages(add_device: success, remove_device: success)
+      allow(BlueHydra::ConnectTracker).to receive_messages(gone?: false, held?: false)
+      runner.le_pending[public_device] = "Public"
+    end
+
+    it "waits while a classic or private device does, but no longer than AUTO_CONNECT_INTERVAL" do
+      runner.info_scan_queue.push({ command: :info, address: "02:00:00:00:00:09" })
+      runner.instance_variable_set(:@connect_phase_ended, mono)
+      runner.fill_auto_connect
+      expect(runner.auto_connect_list).to be_empty
+      expect(runner.le_pending).to have_key(public_device)
+      runner.instance_variable_set(:@connect_phase_ended, mono - BlueHydra::Runner::AUTO_CONNECT_INTERVAL)
+      runner.fill_auto_connect
+      expect(runner.auto_connect_list).to have_key(public_device)
+    end
+
+    it "is used at once when nothing else waits" do
+      runner.instance_variable_set(:@connect_phase_ended, mono)
+      runner.fill_auto_connect
+      expect(runner.auto_connect_list).to have_key(public_device)
+    end
+
+    it "takes devices found while it is waiting for others" do
+      stub_const("BlueHydra::Runner::DISCOVERY_OFF_BUDGET", 0.5)
+      runner.fill_auto_connect
+      runner.le_info_scan_queue.push({ address: "00:11:22:33:44:66", le_address_type: "Public", reason: :version })
+      runner.connect_phase
+      expect(hands).to have_received(:add_device).with("00:11:22:33:44:66", anything)
+      expect(runner.auto_connect_list).to be_empty
+    end
+  end
+
   it "asks neither of its own adapters" do
     [runner.listener, runner.adapter].each do |adapter|
       runner.push_to_queue(:classic, adapter.address)

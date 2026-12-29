@@ -695,6 +695,17 @@ module BlueHydra
       @hold_connects = false
     end
 
+    # A second adapter leaves the kernel's list for when nothing else waits, or
+    # every AUTO_CONNECT_INTERVAL. The list connects to whoever advertises next,
+    # one at a time, and most of what fills it in a crowd advertises every 2 s.
+    # Among 720 emulated devices this read 13 to 26 % more LE versions.
+    def auto_connect_turn?
+      return true unless two_adapters?
+      return true if le_direct_pending.empty? && info_scan_queue.empty?
+      @connect_phase_ended.nil? ||
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - @connect_phase_ended >= AUTO_CONNECT_INTERVAL
+    end
+
     # Is there anything for an adapter to do that need not listen as well?
     def connects_waiting?
       !(auto_connect_list.empty? && le_direct_pending.empty? && info_scan_queue.empty? && l2ping_queue.empty?)
@@ -745,12 +756,17 @@ module BlueHydra
       loop do
         seen = @discovery_wake.count
         process_connection_events
+        if two_adapters?
+          service_le_info_scans
+          fill_auto_connect unless listener_away?
+        end
         break if self.auto_connect_list.empty? # primary exit: all queries done
         remaining = deadline - Time.now
         break if remaining <= 0                # safety net
         @discovery_wake.wait(seen, remaining)
       end
       clear_auto_connect
+      @connect_phase_ended = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       BlueHydra.logger.debug("connect_phase: took %.2fs" % (Time.now - started))
     ensure
       # Leaving discovery off here used to be harmless, because the next cycle
@@ -901,6 +917,9 @@ module BlueHydra
     # Seconds an Add Device takes, at least, if it waited for a connection to be
     # made. The kernel answers any other within milliseconds.
     ADD_HELD = 2
+    # Longest (seconds) other work keeps a second adapter from the auto-connect
+    # list (auto_connect_turn?).
+    AUTO_CONNECT_INTERVAL = 30
     # Least time (seconds) a SCAN phase lasts; see scan_phase.
     MIN_SCAN_TIME = 1
     # Seconds after a whole discovery pass (Mgmt::FULL_PASS) until the next is
@@ -1017,7 +1036,7 @@ module BlueHydra
     # request so pending devices flow in as slots free. No TTL sweep - entries
     # are removed event-driven during the CONNECT phase, not by aging here.
     def fill_auto_connect
-      return if @hold_connects || @auto_connect_waits
+      return if @hold_connects || @auto_connect_waits || !auto_connect_turn?
       while !@add_held && self.auto_connect_list.size < CONNECT_PENDING_LIMIT && (waiting = take_waiting(self.le_pending))
         add_to_auto_connect(*waiting)
       end
