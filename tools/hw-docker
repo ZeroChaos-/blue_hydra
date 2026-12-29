@@ -36,13 +36,14 @@
 # debugfs, read-write, for hciN/identity and force_static_address, and its last
 # blue_hydra run gets none; presence-check gets the adapter's own USB device
 # directory and the btusb driver directory, read-write, for
-# tools/controller-drop, and /dev/vhci alone when it exists; pair-drop gets the
-# USB device directories of its two adapters. Nothing else in /sys is
-# writable.
+# tools/controller-drop, and /dev/vhci alone when it exists; the tests for
+# two adapters get debugfs, since adapters without an address keep the one the
+# last run gave them; pair-drop also gets their USB device directories. Nothing
+# else in /sys is writable.
 set -eu
 
 usage() {
-	sed -n '2,41s/^# \{0,1\}//p' "$0" >&2
+	sed -n '2,42s/^# \{0,1\}//p' "$0" >&2
 	exit 2
 }
 
@@ -154,11 +155,11 @@ usb_mounts() {
 case $test in
 two-adapters | pair-check)
 	[ $# -ge 2 ] || usage
-	run_step "" "$@"
+	run_step "$debugfs" "$@"
 	;;
 pair-drop)
 	[ $# -ge 2 ] || usage
-	extra=""
+	extra=$debugfs
 	for h in "$1" "$2"; do
 		usbdev=$(dirname "$(readlink -f "/sys/class/bluetooth/$h/device")")
 		[ -f "$usbdev/authorized" ] || { echo "hw-docker: $h is not a USB controller" >&2; exit 1; }
