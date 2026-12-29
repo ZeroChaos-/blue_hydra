@@ -234,7 +234,7 @@ detail.
 - A classic device that answers "not supported" has been read. Only a lost link
   or a missing answer is a failure (`HciCommand::LINK_LOST`, for LE version reads
   too), or a device that lacks something would be asked again and again.
-- `L2Ping` (PSM 0, BR/EDR) and `ClassicInfo` bind to `LOCAL_ADAPTER_ADDRESS`; `LeConnect` (no
+- `L2Ping` (PSM 0, BR/EDR) and `ClassicInfo` bind to the adapter's address (`Adapter`); `LeConnect` (no
   PSM, no CID) and the GATT bearer (CID 4) bind to the controller's LE
   identity, `Runner#le_identity`. Unbound, `l2cap_chan_connect` takes
   `hci_get_route`'s pick: the first up controller whose address is not the
@@ -263,7 +263,7 @@ detail.
   powers on again; `Mgmt#assigned_static_address` is that address for the
   kernel device it was set on only, since bluetoothd may set its own on a
   returned device. The Runner powers on before resolving the identity at
-  startup (`Runner#power_on_for_identity`), because the first cycle's
+  startup (`Adapter#power_on`), because the first cycle's
   `hci_reset` comes later.
 - A bound `LeConnect` socket that connects is never writable: the PSM-0 bind
   allocates a dynamic LE PSM (`l2cap_add_psm`), which puts the channel in LE
@@ -392,7 +392,7 @@ detail.
   path or, failing that, our debugfs identity (`ControllerKey`, read for ours
   at startup), and exactly one may match; otherwise nothing is followed and
   the wait ends in the FATAL. The Runner follows at the restore
-  (`Runner#follow_controller`, from `Mgmt#on_controller_restored`):
+  (`Runner#follow_controller` and `Adapter#follow`, from `Mgmt#on_controller_restored`):
   `bt_device`, which `rfkill-reset` and log lines read, and btmon, restarted on the
   new `-i`; `HciCommand` reads `Mgmt#index` at each reopen. The LE identity is
   re-resolved by the discovery thread (`refresh_le_identity_if_restored`). A command's INVALID_INDEX can arrive before Index Removed

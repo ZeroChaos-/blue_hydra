@@ -740,7 +740,7 @@ describe "BlueHydra::Runner GATT integration" do
                                             gatt_scanner: scanner, local_identity: kind_of(Proc) }]])
 
       # both bind to whatever identity the Runner resolved last
-      runner.instance_variable_set(:@le_identity, ["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM].freeze)
+      runner.adapter.instance_variable_set(:@le_identity, ["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM].freeze)
       expect(scanner.instance_variable_get(:@local_identity).call).to eq(["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM])
       expect(le_connect_calls[0][1][:local_identity].call).to eq(["C0:00:00:00:00:07", BlueHydra::Mgmt::LE_RANDOM])
       expect(runner.le_connect).to be(le_connect)
@@ -836,7 +836,7 @@ describe "BlueHydra::Runner GATT integration" do
       order = []
       allow(mgmt).to receive(:ensure_transports_enabled)
       allow(mgmt).to receive(:configure_no_pairing)
-      allow(runner).to receive(:power_on_for_identity) { order << :power }
+      allow(runner.adapter).to receive(:power_on) { order << :power }
       allow(runner).to receive(:refresh_le_identity) { order << :identity; raise "harness: stop here" }
 
       runner.start_discovery_thread
@@ -922,7 +922,7 @@ describe "BlueHydra::Runner GATT integration" do
     end
 
     it "binds to the static address Mgmt set on a controller with no address, with other controllers present" do
-      stub_const("BlueHydra::LOCAL_ADAPTER_ADDRESS", "00:00:00:00:00:00")
+      allow(runner.adapter).to receive(:address).and_return("00:00:00:00:00:00")
       allow(mgmt).to receive(:read_settings).and_return([0, static])
       allow(mgmt).to receive(:controller_indexes).and_return([0, 1])
       allow(mgmt).to receive(:assigned_static_address).and_return("C0:FF:EE:00:00:01")
@@ -933,12 +933,12 @@ describe "BlueHydra::Runner GATT integration" do
       expect(logs(:info)).to include("LE connects bind to hci0's static random identity (from assigned)")
     end
 
-    describe "#power_on_for_identity" do
+    describe "Adapter#power_on" do
       it "powers on a controller that is off" do
         allow(mgmt).to receive(:read_settings).and_return([0, 0])
         allow(mgmt).to receive(:set_powered).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
 
-        runner.power_on_for_identity
+        runner.adapter.power_on
 
         expect(mgmt).to have_received(:set_powered).with(true)
       end
@@ -946,7 +946,7 @@ describe "BlueHydra::Runner GATT integration" do
       it "leaves a powered controller alone" do
         allow(mgmt).to receive(:set_powered)
 
-        runner.power_on_for_identity
+        runner.adapter.power_on
 
         expect(mgmt).not_to have_received(:set_powered)
       end
@@ -955,7 +955,7 @@ describe "BlueHydra::Runner GATT integration" do
         allow(mgmt).to receive(:read_settings).and_return([0, 0])
         allow(mgmt).to receive(:set_powered).and_return(BlueHydra::Mgmt::STATUS_FAILED)
 
-        expect { runner.power_on_for_identity }.not_to raise_error
+        expect { runner.adapter.power_on }.not_to raise_error
         expect(logs(:warn)).to include("mgmt: powering on hci0 failed (status 0x03 (FAILED))")
       end
     end

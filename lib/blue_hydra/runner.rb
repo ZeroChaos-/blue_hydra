@@ -28,7 +28,6 @@ module BlueHydra
                   :database_thread,
                   :stunned,
                   :processing_speed,
-                  :mgmt,
                   :hci,
                   :le_connect,
                   :classic_info,
@@ -63,7 +62,19 @@ module BlueHydra
     # Chunks parsed so far, counted by the parser thread.
     attr_reader :chunks_parsed
 
+    # The adapter in use, a BlueHydra::Adapter.
+    attr_reader :adapter
+
+    def mgmt
+      adapter.mgmt
+    end
+
+    def mgmt=(mgmt)
+      adapter.mgmt = mgmt
+    end
+
     def initialize
+      @adapter = BlueHydra::Adapter.new("bt_device", address: BlueHydra::LOCAL_ADAPTER_ADDRESS)
       @chunks_parsed = 0
       # The Auto_Connect_Mirror: address => mgmt LE address type for exactly
       # the addresses in auto_connect_list. auto_connect_list itself belongs to
@@ -715,9 +726,9 @@ module BlueHydra
       end
     end
 
-    # Controller index (the N in hciN) parsed from the configured bt_device.
+    # Controller index (the N in hciN) of the adapter.
     def mgmt_index
-      BlueHydra.config["bt_device"][/\d+/].to_i
+      adapter.index
     end
 
     # Mgmt#on_controller_restored, on the presence watcher thread, after every
@@ -726,18 +737,14 @@ module BlueHydra
     # Must not block; the LE identity, which needs mgmt commands, is
     # refreshed by the discovery thread (refresh_le_identity_if_restored).
     def follow_controller(index)
-      return if index == mgmt_index
-      old = BlueHydra.config["bt_device"]
-      BlueHydra.config["bt_device"] = "hci#{index}"
-      BlueHydra.logger.warn("#{old} came back as hci#{index}, following it")
-      restart_btmon_thread
+      restart_btmon_thread if adapter.follow(index)
     end
 
     def restart_btmon_thread
       @btmon_mutex.synchronize do
         return if @stopping
         return unless self.command.to_s.start_with?("btmon")
-        self.command = self.command.sub(/-i \S+/, "-i #{BlueHydra.config["bt_device"]}")
+        self.command = self.command.sub(/-i \S+/, "-i #{adapter.name}")
         @btmon_process ? @btmon_process.post(:run, self.command) : replace_btmon_thread
       end
     end
@@ -746,59 +753,22 @@ module BlueHydra
     # it) and before each connect phase, so walks and connects bind to the
     # restored controller's identity soon after a restore.
     def refresh_le_identity_if_restored
-      refresh_le_identity if mgmt.controller_generation != @le_identity_generation
+      refresh_le_identity if adapter.identity_stale?
     end
 
-    # The address and type LeConnect and the GATT bearer bind to; see
-    # LocalIdentity. Read by walk threads, so it is replaced whole.
     def le_identity
-      @le_identity
+      adapter.le_identity
     end
 
-    # Resolve the LE identity at startup and after every restore (a controller
-    # that comes back is a new kernel device, and a static address or
-    # force_static_address set on the old one may be gone). An identity that
-    # cannot be determined is fatal: connecting unbound could leave from
-    # another adapter.
+    # An identity that cannot be determined is fatal: connecting unbound could
+    # leave from another adapter.
     def refresh_le_identity
-      @le_identity_generation = mgmt.controller_generation
-      _supported, current = mgmt.read_settings
-      indexes = mgmt.controller_indexes
-      alone = indexes == [mgmt.index]
-      identity = BlueHydra::LocalIdentity.resolve(
-        public_address: BlueHydra::LOCAL_ADAPTER_ADDRESS, current_settings: current, index: mgmt.index,
-        probe: alone ? -> { BlueHydra::LocalIdentity.probe } : nil, assigned: mgmt.assigned_static_address
-      )
-      unless identity.address
-        others = alone ? "" : "; other controllers present (#{(indexes || []).map { |i| "hci#{i}" }.join(' ')})"
-        le_identity_fatal("#{identity.detail}#{others}")
-      end
-      @le_identity = identity.to_pair.freeze
-      summary = [identity.source, identity.type]
-      return if summary == @le_identity_summary
-      @le_identity_summary = summary
-      device = BlueHydra.config["bt_device"]
-      kind = identity.type == BlueHydra::Mgmt::LE_RANDOM ? "static random" : "public"
-      BlueHydra.logger.info("LE connects bind to #{device}'s #{kind} identity (from #{identity.source})")
-    end
-
-    # The identity is resolved before the first cycle's hci_reset powers the
-    # controller, but a controller with no address has none until Mgmt's
-    # power-on sets a static one, and the probe needs it up. Best effort: a
-    # failure is logged and the identity check reports what it then finds.
-    def power_on_for_identity
-      _supported, current = mgmt.read_settings
-      return if current && (current & BlueHydra::Mgmt::SETTING_POWERED) != 0
-      status = mgmt.set_powered(true)
-      return if status == BlueHydra::Mgmt::STATUS_SUCCESS
-      BlueHydra.logger.warn("mgmt: powering on #{BlueHydra.config["bt_device"]} failed " \
-                            "(status #{BlueHydra::Mgmt.status_label(status)})")
-    rescue => e
-      BlueHydra.logger.warn("mgmt: powering on #{BlueHydra.config["bt_device"]} failed: #{e.message}")
+      problem = adapter.resolve_le_identity
+      le_identity_fatal(problem) if problem
     end
 
     def le_identity_fatal(detail)
-      device = BlueHydra.config["bt_device"]
+      device = adapter.name
       message = "#{device} uses a static random identity address that blue_hydra cannot determine " \
                 "(#{detail}). Mount debugfs (/sys/kernel/debug, readable as root) or run with only " \
                 "this adapter attached; connecting without it could leave from another adapter"
@@ -1406,7 +1376,7 @@ module BlueHydra
       label   = BlueHydra::Mgmt.status_label(status)
       # attempts == 1 is only reachable on the first cycle, which gets no retries
       context = attempts > 1 ? "#{attempts} times in a row" : "on the first discovery cycle"
-      message = "mgmt start discovery failed #{context} on #{BlueHydra.config["bt_device"]} " \
+      message = "mgmt start discovery failed #{context} on #{adapter.name} " \
                 "(status #{label}), Blue Hydra cannot discover anything and is exiting"
 
       BlueHydra.logger.fatal(message)
@@ -1474,7 +1444,7 @@ module BlueHydra
     # on_controller_gone) raises SystemExit in the main thread, whose ensure
     # in bin/blue_hydra runs Runner#stop.
     def bluez_not_ready_fatal(error)
-      device = BlueHydra.config["bt_device"]
+      device = adapter.name
       if error.is_a?(ControllerAbsentError)
         message = format(
           "%s has been absent for %ds and did not come back. Check the kernel log (dmesg) " \
@@ -1664,7 +1634,7 @@ module BlueHydra
           # commands are held. A wait that times out comes back here as the one
           # FATAL, from the watcher thread, wherever this thread is.
           self.mgmt = BlueHydra::Mgmt.new(mgmt_index, socket: @mgmt_socket, wait_for_controller: true,
-                                          address: BlueHydra::LOCAL_ADAPTER_ADDRESS,
+                                          address: adapter.address,
                                           identify: ->(index) { BlueHydra::ControllerKey.read(index) })
           self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
           self.mgmt.on_controller_restored = lambda do |index|
@@ -1680,14 +1650,15 @@ module BlueHydra
           # to real time as possible so the command lands inside the brief
           # connected window. Closed in #stop alongside mgmt.
           self.classic_info = BlueHydra::ClassicInfo.new(
-            send_command: ->(opcode, params) { self.hci.send_command(opcode, params) }
+            send_command: ->(opcode, params) { self.hci.send_command(opcode, params) }, local_address: adapter.address
           )
           self.hci = BlueHydra::HciCommand.new(-> { self.mgmt.index }, listener: self.classic_info.method(:receive))
           self.hci.start
 
           # Native L2CAP reachability probe (replaces the external l2ping
           # subprocess). Reused for every l2ping-queue entry this thread drains.
-          l2ping_probe = BlueHydra::L2Ping.new(mgmt_index, connect_timeout: L2CAP_CONNECT_TIMEOUT)
+          l2ping_probe = BlueHydra::L2Ping.new(mgmt_index, connect_timeout: L2CAP_CONNECT_TIMEOUT,
+                                                local_address: adapter.address)
 
           # GATT walks over the LE links the two connect paths raise. Built
           # only when gatt_scan is on; left nil otherwise so the handoffs here
@@ -1745,7 +1716,7 @@ module BlueHydra
           # don't create bonds or trigger PIN/passkey prompts (the mgmt reader
           # also auto-rejects any pairing-request events). Best effort.
           mgmt.configure_no_pairing
-          power_on_for_identity
+          adapter.power_on
           refresh_le_identity
 
           clear_stale_auto_connect
@@ -2007,12 +1978,12 @@ module BlueHydra
         track_addr = address.split(":")[2,4]
 
         # do not send local adapter to be scanned y(>_<)y
-        return if track_addr == BlueHydra::LOCAL_ADAPTER_ADDRESS.split(":")[2,4]
+        return if track_addr == adapter.address.split(":")[2,4]
         return unless BlueHydra::ConnectTracker.ask_info(address)
         info_scan_queue.push({command: :info, address: address, le_address_type: le_address_type})
       when :le
         # do not send local adapter to be scanned y(>_<)y
-        return if address == BlueHydra::LOCAL_ADAPTER_ADDRESS
+        return if address == adapter.address
         reason = BlueHydra::ConnectTracker.ask_le(address, gatt: !gatt_scanner.nil?,
                                                   hash_retry: BlueHydra::GattTracker.hash_retry_connect_due?(address))
         return unless reason
