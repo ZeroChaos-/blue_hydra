@@ -9,12 +9,12 @@ require_relative "../../tools/vt_screen"
 # bin/blue_hydra end to end against the emulated peers in ci/vhci/peers.rb:
 # real btmon, real sockets, a file database, the CUI on a PTY with
 # log_level debug so the health counters render. What each peer should look
-# like comes from what btvirt emulates (BlueZ 5.88, -C 5.2): every controller
-# reports LMP 5.2, subversion 0, manufacturer 1521.
+# like comes from what btvirt emulates (BlueZ 5.88, Core 6.2): every controller
+# reports LMP 6.0, subversion 0, manufacturer 1521.
 module VhciE2E
   RUN_SECONDS = Integer(ENV.fetch("BLUE_HYDRA_VHCI_E2E_SECONDS", "100"))
   ROOT = File.expand_path("../..", __dir__)
-  EMULATED_VERSION = "Bluetooth 5.2 (0x0b) - Subversion 0 (0x0000)"
+  EMULATED_VERSION = "Bluetooth 6.0 (0x0e) - Subversion 0 (0x0000)"
   EMULATED_MANUFACTURER = "The Linux Foundation (1521)"
   # Limits on the time discovery is off, against the same peers every run. Six
   # runs in the VM: scanning 89.3 to 91.8 %, longest gap 4.4 to 5.5 s, power cycle

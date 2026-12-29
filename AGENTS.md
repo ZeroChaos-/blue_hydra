@@ -434,7 +434,9 @@ parser have to accept, all in `spec/fixtures/btmon_vhci_e2e.log`: a
 `Request: #N (...)` line comes before an event's `Status:`, so a status is
 found by searching the event, never by position; a features page is a
 `Features[page/subpage][len]:` label plus a hex dump line, which
-`Parser#legacy_features` rewrites to the old one-line `Features: 0x..` form; and
+`Parser#legacy_features` rewrites to the old one-line `Features: 0x..` form; with
+a Core 6 controller, LE features come in LE Read All Remote Features Complete
+(`0x2b`), whose pages after the first are three labels of 8 bytes each; and
 a classic mgmt Device Found carries `BR/EDR Address:`.
 
 `btmon` decodes connection payloads, and the decoded field names collide with

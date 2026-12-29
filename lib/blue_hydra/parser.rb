@@ -66,7 +66,9 @@ module BlueHydra
     #   Features[0/0][8]:                         Features: 0xa7 0x08 0x08 ...
     #   a7 08 08 c6 d8 1f 7b 83   ......{.
     # The Page/Features grouping and the bitmap attributes expect the old form.
-    FEATURES_LABEL_RE = /\A(\s+)Features\[\d+\/\d+\]\[(\d+)\]:\s*\z/.freeze
+    # LE Read All Remote Features Complete has no Page line, and its pages after
+    # the first come as three labels of 8 bytes each ([1/0], [1/1], [1/2]).
+    FEATURES_LABEL_RE = /\A(\s+)Features\[(\d+)\/(\d+)\]\[(\d+)\]:\s*\z/.freeze
 
     attr_accessor :attributes
 
@@ -474,15 +476,22 @@ module BlueHydra
       return chunk unless chunk.any? { |line| line.include?("Features[") }
 
       out = []
+      page_line = nil
       i = 0
       while i < chunk.length
         line = chunk[i]
         label = FEATURES_LABEL_RE.match(line.chomp)
         dump = label && chunk[i + 1]
         bytes = dump && line_depth(dump) == label[1].length &&
-                dump.strip.split(" ").first(label[2].to_i)
-        if bytes && bytes.length == label[2].to_i && bytes.all? { |b| b.match?(/\A\h\h\z/) }
-          out << "#{label[1]}Features: #{bytes.map { |b| "0x#{b}" }.join(' ')}\n"
+                dump.strip.split(" ").first(label[4].to_i)
+        if bytes && bytes.length == label[4].to_i && bytes.all? { |b| b.match?(/\A\h\h\z/) }
+          bytes = bytes.map { |b| "0x#{b}" }.join(' ')
+          if page_line && label[3] != "0"
+            page_line.sub!(/$/, " #{bytes}")
+          else
+            out << "#{label[1]}Page: #{label[2]}\n" if label[2] != "0" && out.last !~ /^\s+Page: /
+            out << (page_line = +"#{label[1]}Features: #{bytes}\n")
+          end
           i += 2
         else
           out << line

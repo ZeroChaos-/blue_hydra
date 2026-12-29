@@ -270,6 +270,7 @@ module Crowd
     OP_LE_REMOVE_ACCEPT = 0x2012
     OP_LE_CONN_UPDATE = 0x2013
     OP_LE_REMOTE_FEATURES = 0x2016
+    OP_LE_ALL_REMOTE_FEATURES = 0x2088
     OP_LE_DATA_LENGTH = 0x2022
     OP_LE_SET_PHY = 0x2032
     OP_LE_EXT_SCAN_PARAMS = 0x2041
@@ -512,7 +513,7 @@ module Crowd
 
     def link_command?(opcode)
       [OP_DISCONNECT, OP_REMOTE_FEATURES, OP_REMOTE_EXT_FEATURES, OP_REMOTE_VERSION, OP_READ_TX_POWER, OP_READ_RSSI,
-       OP_LE_CONN_UPDATE, OP_LE_REMOTE_FEATURES, OP_LE_DATA_LENGTH, OP_LE_SET_PHY,
+       OP_LE_CONN_UPDATE, OP_LE_REMOTE_FEATURES, OP_LE_ALL_REMOTE_FEATURES, OP_LE_DATA_LENGTH, OP_LE_SET_PHY,
        0x0411, 0x0413, 0x080d, 0x0c28, 0x0c37, 0x0c7b, 0x0c7c].include?(opcode)
     end
 
@@ -528,6 +529,11 @@ module Crowd
       when OP_LE_REMOTE_FEATURES
         status(opcode)
         answer(link) { le_event(0x04, "\x00".b + handle + "\xff\x59\x00\x00\x00\x00\x00\x00".b) }
+      when OP_LE_ALL_REMOTE_FEATURES
+        status(opcode)
+        answer(link) do
+          le_event(0x2b, "\x00".b + handle + "\x00\x00\xff\x59".b + "\x00".b * 246)
+        end
       when OP_REMOTE_FEATURES
         status(opcode)
         answer(link) { event(EV_REMOTE_FEATURES, "\x00".b + handle + "\xbf\xfe\xcf\xfe\xdb\xff\x7b\x87".b) }

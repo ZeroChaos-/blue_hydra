@@ -187,6 +187,33 @@ describe "BlueHydra::Parser on current btmon" do
     expect(a[:le_features]).to eq(["LL Privacy, LE 2M PHY"])
   end
 
+  it "reads every page of LE Read All Remote Features Complete" do
+    a = parse(["> HCI Event: LE Meta Event (0x3e) plen 254",
+               "      LE Read All Remote Features Complete (0x2b)",
+               "        Status: Success (0x00)",
+               "        Handle: 1 (LE-ACL) Address: 00:AA:01:01:00:01 (OUI 00-AA-01)",
+               "        Max Pages: 0x01",
+               "        Valid Pages: 0x01",
+               "        Features[0/0][8]:",
+               "        40 39 00 f3 01 00 00 80                          @9......        ",
+               "          LL Privacy",
+               "          LL Extended Feature Set",
+               "        Features[1/0][8]:",
+               "        00 03 00 00 00 00 00 00                          ........        ",
+               "          Shorter Connection Intervals",
+               "        Features[1/1][8]:",
+               "        00 00 00 00 00 00 00 00                          ........        ",
+               "        Features[1/2][8]:",
+               "        00 00 00 00 00 00 00 04                          ........        "])
+    expect(a[:address].uniq).to eq(["00:AA:01:01:00:01"])
+    expect(a[:le_features_bitmap]).to eq(
+      [["0", "0x40 0x39 0x00 0xf3 0x01 0x00 0x00 0x80"],
+       ["1", (%w[0x00 0x03] + ["0x00"] * 21 + ["0x04"]).join(" ")]]
+    )
+    expect(a[:le_features]).to eq(["LL Privacy, LL Extended Feature Set", "Shorter Connection Intervals"])
+    expect(a[:le_unknown]).to be_nil
+  end
+
   it "reads the address of a classic mgmt Device Found" do
     a = parse(["@ MGMT Event: Device Found (0x0012) plen 19",
                "        BR/EDR Address: 00:AA:01:05:00:05 (OUI 00-AA-01)",

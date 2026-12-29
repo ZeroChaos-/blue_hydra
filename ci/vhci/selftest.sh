@@ -2,14 +2,12 @@
 # Guest-side check that a vhci image is complete: BlueZ's emulator comes up
 # with two controllers, and Ruby, btmon and hcitool are present.
 # Usage: ci/vhci/run-vm.sh <image> <bzImage> /app/ci/vhci/selftest.sh
-# btvirt runs at -C 5.2: BlueZ 5.88's default Core 6.2 controllers never finish
-# setup on Linux 7.3.
 set -eu
 T=/opt/bluez
 PATH="$T/monitor:$T/tools:$PATH"
 export PATH
 
-"$T/emulator/btvirt" -C 5.2 -l2 >/tmp/btvirt.log 2>&1 &
+"$T/emulator/btvirt" -l2 >/tmp/btvirt.log 2>&1 &
 i=0
 until "$T/tools/btmgmt" info 2>/dev/null | grep -q 'Index list with 2 items'; do
   i=$((i + 1))

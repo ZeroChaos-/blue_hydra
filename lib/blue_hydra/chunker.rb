@@ -50,6 +50,10 @@ module BlueHydra
     #   0x0c LE PHY Update Complete (Handle+Address)
     #   0x0d LE Extended Advertising Report
     #   0x14 LE Channel Selection Algorithm (Handle+Address)
+    #   0x2b LE Read All Remote Features Complete (Handle+Address), which the
+    #        kernel asks for instead of 0x04 with a Core 6 controller
+    #   0x35 LE Frame Space Update Complete (Handle+Address)
+    #   0x37 LE Connection Rate Change (Handle+Address)
     # 0x03/0x07/0x0c were added after chunk-log evidence (blue_hydra_chunk.log)
     # showed them merging a second device into an open chunk during concurrent
     # connections (event-driven auto-connect keeps many devices connected at
@@ -63,7 +67,7 @@ module BlueHydra
     # interleaved with other devices' events whenever more than one device is
     # connected - which event-driven auto-connect makes the normal state.
     LE_META_EVENT_CODE     = "3e".freeze
-    LE_META_START_SUBEVENT = /\(0x(?:01|02|03|04|06|07|0a|0c|0d|14)\)/.freeze
+    LE_META_START_SUBEVENT = /\(0x(?:01|02|03|04|06|07|0a|0c|0d|14|2b|35|37)\)/.freeze
 
     # name has been moved into the MGMT "Device Found" event in newer bluez
     MGMT_DEVICE_FOUND_RE   = /@ MGMT Event: .* \(0x0012\)/.freeze

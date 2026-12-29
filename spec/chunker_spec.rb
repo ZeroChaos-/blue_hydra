@@ -539,6 +539,16 @@ describe BlueHydra::Chunker do
         expect(chunker.starting_chunk?(le_phy_update("AA:AA:AA:AA:AA:AA"))).to eq(true)         # 0x0c
       end
 
+      it "recognizes the LE meta subevents of Core 6 controllers as chunk starts" do
+        chunker = BlueHydra::Chunker.new(Queue.new, Queue.new)
+        ["LE Read All Remote Features Complete (0x2b)", "LE Frame Space Update Complete (0x35)",
+         "LE Connection Rate Change (0x37)"].each do |name|
+          event = ["> HCI Event: LE Meta Event (0x3e) plen 254\r\n", "      #{name}\r\n",
+                   "        Handle: 1 (LE-ACL) Address: AA:AA:AA:AA:AA:AA (OUI AA-AA-AA)\r\n"]
+          expect(chunker.starting_chunk?(event)).to eq(true), name
+        end
+      end
+
       it "does not merge a different device's link-management event into the open chunk" do
         before_unique = unique_counter
         pushed = flush_chunk([inquiry("AA:AA:AA:AA:AA:AA"), le_data_length_change("BB:BB:BB:BB:BB:BB")])

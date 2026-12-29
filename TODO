@@ -761,9 +761,6 @@ Open items
     a change above the qemu layer pays the full build again; the job allows
     90 min. If the 10 GB cache evicts it often, publish the image to a
     registry.
-  - btvirt must run with -C 5.2: BlueZ 5.88's default Core 6.2 controllers
-    fail setup on Linux 7.3, which rejects their LE Read Connection Interval
-    (0x20a3) reply length. Worth reporting upstream; drop -C once fixed.
 --------------------------------------------------------------------------------
 25. What the vhci peers cannot emulate
 --------------------------------------------------------------------------------

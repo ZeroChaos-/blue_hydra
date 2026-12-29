@@ -5,9 +5,9 @@
 #
 # Only emulated controllers are configured (VhciPeers.emulated), so on a host
 # with a real adapter (the arm64 host-vhci job) the real one is left alone.
-# btvirt runs at -C 5.2: BlueZ 5.88's default Core 6.2
-# controllers never finish setup on Linux 7.3, which rejects their LE Read
-# Connection Interval reply length.
+# btvirt's controllers are Core 6.2, which need Linux 7.3.8 or later: before
+# that, one that knows LE Read Connection Interval refused their reply to it and
+# they never finished setup.
 require "json"
 require_relative "peers"
 
@@ -19,7 +19,7 @@ before = VhciPeers.emulated(btmgmt)
 abort "emulated controllers already present: #{before.inspect}" unless before.empty?
 
 log_dir = File.dirname(out)
-btvirt = spawn(File.join(bluez, "emulator/btvirt"), "-C", "5.2", "-l#{VhciPeers.controllers}",
+btvirt = spawn(File.join(bluez, "emulator/btvirt"), "-l#{VhciPeers.controllers}",
                out: File.join(log_dir, "btvirt.log"), err: [:child, :out], pgroup: true)
 Process.detach(btvirt)
 

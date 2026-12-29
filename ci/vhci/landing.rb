@@ -179,7 +179,7 @@ class Landing
   def with_proxy
     btmgmt = File.join(@bluez, "tools/btmgmt")
     before = VhciPeers.emulated(btmgmt).map { |c| c[:index] }
-    btvirt = spawn(File.join(@bluez, "emulator/btvirt"), "-C", "5.2", "-l1", out: File::NULL, err: File::NULL, pgroup: true)
+    btvirt = spawn(File.join(@bluez, "emulator/btvirt"), "-l1", out: File::NULL, err: File::NULL, pgroup: true)
     backend = nil
     50.times do
       break if (backend = (VhciPeers.emulated(btmgmt).map { |c| c[:index] } - before).first)

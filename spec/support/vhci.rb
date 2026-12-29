@@ -49,7 +49,7 @@ module Vhci
   # own process group so it can be killed without touching the peers.
   def spawn_controller
     before = VhciPeers.emulated(btmgmt).map { |c| c[:index] }
-    pid = spawn(File.join(bluez, "emulator/btvirt"), "-C", "5.2", "-l1",
+    pid = spawn(File.join(bluez, "emulator/btvirt"), "-l1",
                 out: File::NULL, err: File::NULL, pgroup: true)
     index = nil
     100.times do
