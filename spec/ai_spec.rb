@@ -1721,6 +1721,21 @@ describe "BlueHydra::Runner helpers" do
       expect(BlueHydra.logger).not_to have_received(:error)
     end
 
+    # The kernel's list has the device although the reply is late. Left there it
+    # was connected to 14 times in a landing, which stopped every inquiry.
+    it "takes the device off the kernel's list" do
+      runner = runner_with(mgmt_timing_out_on(slow_addr).first)
+      runner.add_to_auto_connect(slow_addr, "Random")
+      expect(runner.mgmt).to have_received(:remove_device).with(slow_addr, BlueHydra::Mgmt::LE_RANDOM).once
+    end
+
+    it "carries on when that gets no answer either" do
+      runner = runner_with(mgmt_timing_out_on(slow_addr).first)
+      allow(runner.mgmt).to receive(:remove_device).and_raise(Timeout::Error, "no reply")
+      expect { runner.add_to_auto_connect(slow_addr, "Public") }.not_to raise_error
+      expect(BlueHydra.logger).to have_received(:error).with(/may keep connecting to it/)
+    end
+
     it "fill_auto_connect moves on to the next pending address after a timeout (19.1)" do
       runner = runner_with(mgmt_timing_out_on(slow_addr).first)
       runner.le_pending = { slow_addr => "Public", next_addr => "Random" }

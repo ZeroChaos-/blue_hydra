@@ -91,4 +91,15 @@ describe "Runner's scan phase behind an unanswered auto-connect", :vhci do
     expect(@runner.auto_connect_list).to have_key(silent)
     expect(@runner.le_pending.keys).to eq(others.drop(1))
   end
+
+  it "leaves nothing on the kernel's list when an Add Device is answered too late" do
+    late = "02:00:00:00:02:00"
+    @runner.add_to_auto_connect(Vhci.peer("le-gatt")["address"], "Public")
+    expect(Vhci.wait_until(5) { !@mgmt.discovering? }).to be_truthy
+
+    stub_const("BlueHydra::Mgmt::DEFAULT_TIMEOUT", 1)
+    @runner.add_to_auto_connect(late, "Public")
+    expect(@runner.auto_connect_list).not_to have_key(late)
+    expect(@mgmt.remove_device(late, BlueHydra::Mgmt::LE_PUBLIC)).to eq(0x0d) # INVALID_PARAMS: not on the list
+  end
 end

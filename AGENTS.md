@@ -367,7 +367,10 @@ detail.
   in-flight LE create-connection, so it can exceed the mgmt reply timeout (6 s,
   measured 4.5 s on device); that is counted as `add-err`, never fatal. Discovery
   is off meanwhile, so one that took `ADD_HELD` ends the scan phase, or each
-  further device would wait like that. Remove Device is answered at once.
+  further device would wait like that. Remove Device is answered at once. The
+  device is on the kernel's list before its reply is, so one whose reply came
+  too late is removed (`Runner#remove_late_add`). Forgotten, it was connected to
+  14 times in a landing, and no inquiry ever ran its whole length.
 - `GattWalker::Bearer`: the ATT bearer is an L2CAP socket bound with CID 0x0004
   *before* `connect`, which attaches to the existing link and holds it open; an
   unbound connect would create a new connection. The bearer never sets

@@ -1072,6 +1072,7 @@ module BlueHydra
           "#{BlueHydra::Mgmt::DEFAULT_TIMEOUT}s awaiting the kernel's reply; skipping it this cycle"
         )
         BlueHydra::ConnectTracker.refused(address)
+        remove_late_add(address, addr_type)
         return
       ensure
         waited    = Process.clock_gettime(Process::CLOCK_MONOTONIC) - asked
@@ -1100,6 +1101,17 @@ module BlueHydra
         BlueHydra::ConnectTracker.refused(address)
         BlueHydra.logger.error("mgmt add device failed for #{address} (status #{BlueHydra::Mgmt.status_label(status)})")
       end
+    end
+
+    # The kernel lists a device before it queues the Add Device (add_device), so
+    # one that is answered too late is on the list, unknown to us, and connected
+    # to on every advertisement. In a landing one such device broke off every
+    # inquiry until the end.
+    def remove_late_add(address, addr_type)
+      mgmt.remove_device(address, addr_type)
+    rescue Timeout::Error => e
+      BlueHydra.logger.error("mgmt remove device failed for #{address} after its late add: #{e.message}; " \
+                             "the kernel may keep connecting to it")
     end
 
     # Remove a single device from the auto-connect list (mgmt Remove Device) and
