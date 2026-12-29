@@ -151,7 +151,7 @@ module LandingProbe
   # Messages the kernel dropped for want of room in each socket's queue.
   def dropped
     return unless defined?(BlueHydra::SocketQueue)
-    %i[btmon mgmt hci].to_h { |name| [name, BlueHydra::SocketQueue.drops(name)] }
+    %i[btmon mgmt hci btmon_connector].to_h { |name| [name, BlueHydra::SocketQueue.drops(name)] }
   end
 
   # Addresses no longer tried after failing too often, per request type where
@@ -183,7 +183,7 @@ module LandingProbe
     forked_cpu, forked_kb = forked
     { at: Time.now.to_f, queues: QUEUES.to_h { |q| [q, depth(runner, q)] }, threads: threads,
       cpu: main + forked_cpu, main_cpu: main, chunks: runner.chunks_parsed, shed: runner.shed.to_i,
-      dropped: dropped, phase: phase(runner), scanned: scanned(runner.mgmt), counters: counters, given_up: given_up,
+      dropped: dropped, phase: phase(runner), scanned: scanned(runner.respond_to?(:listening_mgmt) ? runner.listening_mgmt : runner.mgmt), counters: counters, given_up: given_up,
       requests: (BlueHydra::ConnectTracker.counters if BlueHydra::ConnectTracker.respond_to?(:counters)), le_direct_pending: runner.le_direct_pending&.size.to_i, gc: GC.stat(:time) / 1000.0,
       memory_kb: memory("/proc/self") + forked_kb }
   end

@@ -77,6 +77,7 @@ module BlueHydra
     STATUS_RE         = /^\s+Status: /.freeze
     # LE Connection Complete and LE Enhanced Connection Complete, second line
     LE_CONNECT_COMPLETE_RE = /^\s+LE (?:Enhanced )?Connection Complete \(0x(?:01|0a)\)/.freeze
+    LE_ADVERTISEMENT_RE    = /^\s+LE .*Advertising Report \(0x(?:02|0b|0d)\)/.freeze
     STATUS_CANCELLED_RE    = /^\s+Status: Unknown Connection Identifier \(0x02\)/.freeze
 
     STATUS_SUCCESS_RE = /^\s+Status: Success \(0x00\)/.freeze
@@ -147,8 +148,12 @@ module BlueHydra
     #     the command to get data from, in most cases this is `btmon -T`
     #   parse_queue ::
     #     Queue object to push results into
-    def initialize(command, parse_queue)
+    #   connector ::
+    #     btmon listens to an adapter that connects while another one listens.
+    #     Advertisements are dropped, and logs are named after the adapter.
+    def initialize(command, parse_queue, connector: false)
       @command = command
+      @connector = connector
       @parse_queue = parse_queue
 
       # decide whether btmon will emit color codes (and thus whether we need to
@@ -158,18 +163,18 @@ module BlueHydra
       # # log used btmon output for review if requested
       if BlueHydra.config["btmon_log"]
         @log_file = if Dir.exist? ('/var/log/blue_hydra')
-                        File.open("/var/log/blue_hydra/btmon_#{Time.now.to_i}.log.gz",'wb')
+                        File.open("/var/log/blue_hydra/btmon_#{log_name}.log.gz",'wb')
                       else
-                        File.open("btmon_#{Time.now.to_i}.log.gz",'wb')
+                        File.open("btmon_#{log_name}.log.gz",'wb')
                       end
         @log_writer = Zlib::GzipWriter.wrap(@log_file)
       end
       # # log raw btmon output for review if requested
       if BlueHydra.config["btmon_rawlog"]
         @rawlog_file = if Dir.exist?('/var/log/blue_hydra')
-                         File.open("/var/log/blue_hydra/btmon_raw_#{Time.now.to_i}.log.gz",'wb')
+                         File.open("/var/log/blue_hydra/btmon_raw_#{log_name}.log.gz",'wb')
                        else
-                         File.open("btmon_raw_#{Time.now.to_i}.log.gz",'wb')
+                         File.open("btmon_raw_#{log_name}.log.gz",'wb')
                        end
         @rawlog_writer = Zlib::GzipWriter.wrap(@rawlog_file)
       end
@@ -430,6 +435,10 @@ module BlueHydra
       false
     end
 
+    def log_name
+      [(@command[/ -i (hci\d+)/, 1] if @connector), Time.now.to_i].compact.join("_")
+    end
+
     # Give btmon's socket a longer queue and a filter and have its drops counted,
     # best effort. Returns our descriptors for it. A raw log gets every message.
     def adopt_sockets(pid)
@@ -491,6 +500,10 @@ module BlueHydra
         BlueHydra::Chunker.addresses(buffer).empty?
     end
 
+    def advertisement?(buffer)
+      buffer[1].to_s.match?(LE_ADVERTISEMENT_RE)
+    end
+
     def enqueue(buffer)
       first_line = buffer.first
 
@@ -527,7 +540,7 @@ module BlueHydra
             # Current btmon puts a "Request: #N" line before the Status.
             return if (code == "03" || code == "07") && !status_success?(buffer)
 
-            return if code == "3e" && cancelled_le_connect?(buffer)
+            return if code == "3e" && (cancelled_le_connect?(buffer) || (@connector && advertisement?(buffer)))
 
           # elsif, so a surviving HCI event does not pay for this regex - ACL data
           # lines never start with "> HCI Event:". See ACL_DATA_RE.

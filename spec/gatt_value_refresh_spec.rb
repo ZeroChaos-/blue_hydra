@@ -355,6 +355,7 @@ describe "GATT value re-reads while the Database Hash matches" do
     Class.new do
       attr_accessor :cui_status, :scanner_status, :result_queue, :info_scan_queue, :l2ping_queue,
                     :query_history, :processing_speed, :stunned, :mgmt, :le_direct_pending, :gatt_scanner
+      alias_method :listening_mgmt, :mgmt
 
       def initialize
         @cui_status       = {}

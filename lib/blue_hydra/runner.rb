@@ -12,6 +12,7 @@ module BlueHydra
                   :cui_name_queue,
                   :result_queue,
                   :btmon_thread,
+                  :connector_btmon_thread,
                   :discovery_thread,
                   :ubertooth_thread,
                   :chunker_thread,
@@ -62,8 +63,17 @@ module BlueHydra
     # Chunks parsed so far, counted by the parser thread.
     attr_reader :chunks_parsed
 
-    # The adapter in use, a BlueHydra::Adapter.
-    attr_reader :adapter
+    # The Adapter that makes the connections and the one that runs discovery,
+    # the same one unless bt_connect_device names a second.
+    attr_reader :adapter, :listener
+
+    def two_adapters?
+      !listener.equal?(adapter)
+    end
+
+    def listening_mgmt
+      listener.mgmt
+    end
 
     def mgmt
       adapter.mgmt
@@ -74,7 +84,10 @@ module BlueHydra
     end
 
     def initialize
-      @adapter = BlueHydra::Adapter.new("bt_device", address: BlueHydra::LOCAL_ADAPTER_ADDRESS)
+      @listener = @adapter = BlueHydra::Adapter.new("bt_device", address: BlueHydra::LOCAL_ADAPTER_ADDRESS)
+      if BlueHydra.config["bt_connect_device"]
+        @adapter = BlueHydra::Adapter.new("bt_connect_device", address: BlueHydra::CONNECTOR_ADDRESS)
+      end
       @chunks_parsed = 0
       # The Auto_Connect_Mirror: address => mgmt LE address type for exactly
       # the addresses in auto_connect_list. auto_connect_list itself belongs to
@@ -121,6 +134,8 @@ module BlueHydra
     def start(command=@@command)
       @stopping = false
       begin
+        @listener, @adapter = BlueHydra::Adapters.power_on(listener, adapter) if two_adapters?
+        command = btmon_command(command, listener) if command.start_with?("btmon")
         BlueHydra.logger.debug("Runner starting with command: '#{command}' ...")
 
         # Query History is used to track what addresses have been pinged
@@ -339,6 +354,7 @@ module BlueHydra
         x[:discovery_thread] = self.discovery_thread.status
         x[:ubertooth_thread] = self.ubertooth_thread.status if self.ubertooth_thread
       end
+      x[:connector_btmon_thread] = connector_btmon_thread.status if connector_btmon_thread
 
       if BlueHydra.signal_spitter
         x[:signal_spitter_thread] = self.signal_spitter_thread.status
@@ -371,11 +387,13 @@ module BlueHydra
       # connect_batch thread - before the discovery thread is joined below is
       # turned away by the same flag.
       self.mgmt.stopping!         if self.mgmt
+      listening_mgmt.stopping!    if two_adapters? && listening_mgmt
       self.hci.stopping!          if self.hci
       self.gatt_scanner.stopping! if self.gatt_scanner
       @btmon_mutex.synchronize do
         if @btmon_process
           @btmon_process.finish # stops btmon and sends what is left of its output
+          @connector_btmon_process&.finish
         elsif self.btmon_thread
           self.btmon_thread.kill # stop this first thread so data stops flowing ...
           # ...then wait for it to actually finish unwinding. Its ensure closes
@@ -431,6 +449,15 @@ module BlueHydra
           self.mgmt.close
         end
 
+        if two_adapters? && listening_mgmt
+          begin
+            listening_mgmt.stop_discovery
+          rescue => e
+            BlueHydra.logger.error("stopping discovery on shutdown failed: #{e.message}")
+          end
+          listening_mgmt.close
+        end
+
         if self.hci
           # close the raw HCI version-read socket / reader thread
           begin
@@ -478,7 +505,7 @@ module BlueHydra
 
     # SIGHUP: have the other processes open their logs again too.
     def reopen_logs
-      [@btmon_process, @database_process].compact.each(&:reopen_logs)
+      [@btmon_process, @connector_btmon_process, @database_process].compact.each(&:reopen_logs)
     end
 
     # Put on result_queue at shutdown, behind the last result.
@@ -497,7 +524,8 @@ module BlueHydra
     def drain_pipeline
       self.raw_queue.close if self.raw_queue && !@btmon_process
       drain_stage("raw_queue", @btmon_process ? self.btmon_thread : self.chunker_thread) { self.raw_queue.length }
-      @btmon_process&.reap
+      drain_stage("connector btmon", connector_btmon_thread) { chunk_queue.length }
+      [@btmon_process, @connector_btmon_process].compact.each(&:reap)
       self.chunk_queue.close if self.chunk_queue
       drain_stage("chunk_queue", self.parser_thread) { self.chunk_queue.length }
       self.result_queue.push(RESULTS_END) if self.result_thread
@@ -576,7 +604,7 @@ module BlueHydra
       refresh_le_identity_if_restored
       unless auto_connect_list.empty?
         connect_phase
-        sleep RESUME_DISCOVERY_WINDOW if direct_backlog?
+        sleep RESUME_DISCOVERY_WINDOW if direct_backlog? && !two_adapters?
       end
 
       # Then the devices the kernel list could not take. Deliberately after the
@@ -646,11 +674,13 @@ module BlueHydra
         # slot lets fill_auto_connect pipeline in the next pending device.
         process_connection_events
 
-        fill_auto_connect
+        fill_auto_connect unless listener_away?
         break if @add_held && !auto_connect_list.empty?
         @add_held = false
 
-        limit = if @hold_connects
+        limit = if two_adapters?
+                  connects_waiting? && !listener_away? ? 0 : seconds
+                elsif @hold_connects
                   FULL_PASS_LIMIT
                 elsif connect_backlog?
                   [MIN_SCAN_TIME, seconds].min
@@ -663,6 +693,23 @@ module BlueHydra
       end
     ensure
       @hold_connects = false
+    end
+
+    # Is there anything for an adapter to do that need not listen as well?
+    def connects_waiting?
+      !(auto_connect_list.empty? && le_direct_pending.empty? && info_scan_queue.empty? && l2ping_queue.empty?)
+    end
+
+    # While the listener is gone nothing new is started: we stop if it does not
+    # come back.
+    def listener_away?
+      two_adapters? && !listening_mgmt.controller_ready?
+    end
+
+    # Time for other work than connecting? A second adapter only has to take
+    # turns between classic and LE devices.
+    def turn_over?
+      two_adapters? || full_pass_owed?
     end
 
     def connect_backlog?
@@ -736,15 +783,26 @@ module BlueHydra
     # started with -i, follow a controller that came back under another index.
     # Must not block; the LE identity, which needs mgmt commands, is
     # refreshed by the discovery thread (refresh_le_identity_if_restored).
-    def follow_controller(index)
-      restart_btmon_thread if adapter.follow(index)
+    def follow_controller(index, adapter = self.adapter)
+      return unless adapter.follow(index)
+      adapter.equal?(listener) ? restart_btmon_thread : restart_connector_btmon
+    end
+
+    def btmon_command(command, adapter)
+      command.sub(/-i \S+/, "-i #{adapter.name}")
+    end
+
+    def restart_connector_btmon
+      @btmon_mutex.synchronize do
+        @connector_btmon_process.post(:run, btmon_command(self.command, adapter)) unless @stopping
+      end
     end
 
     def restart_btmon_thread
       @btmon_mutex.synchronize do
         return if @stopping
         return unless self.command.to_s.start_with?("btmon")
-        self.command = self.command.sub(/-i \S+/, "-i #{adapter.name}")
+        self.command = btmon_command(self.command, listener)
         @btmon_process ? @btmon_process.post(:run, self.command) : replace_btmon_thread
       end
     end
@@ -1231,8 +1289,8 @@ module BlueHydra
     # the next cycle, so that twenty classic devices found by one inquiry do not
     # hold up scanning and every LE connect for half a minute.
     def classic_drain_over?(started)
-      return true if info_scan_queue.empty? && l2ping_queue.empty?
-      Time.now - started >= DISCOVERY_OFF_BUDGET && full_pass_owed?
+      return true if info_scan_queue.empty? && l2ping_queue.empty? || listener_away?
+      Time.now - started >= DISCOVERY_OFF_BUDGET && turn_over?
     end
 
     # DIRECT-CONNECT phase: reach the LE devices mgmt Add Device cannot accept
@@ -1257,7 +1315,7 @@ module BlueHydra
       off_since = Time.now
 
       # The rest of the backlog waits for the next cycle once a pass is owed.
-      until self.le_direct_pending.empty? || (batches > 0 && full_pass_owed?)
+      until self.le_direct_pending.empty? || (batches > 0 && turn_over?) || listener_away?
         off_since = resume_discovery_if_over_budget(off_since)
         disable_scan_before_connect
 
@@ -1376,14 +1434,14 @@ module BlueHydra
       label   = BlueHydra::Mgmt.status_label(status)
       # attempts == 1 is only reachable on the first cycle, which gets no retries
       context = attempts > 1 ? "#{attempts} times in a row" : "on the first discovery cycle"
-      message = "mgmt start discovery failed #{context} on #{adapter.name} " \
+      message = "mgmt start discovery failed #{context} on #{listener.name} " \
                 "(status #{label}), Blue Hydra cannot discover anything and is exiting"
 
       BlueHydra.logger.fatal(message)
-      if mgmt && mgmt.enabled_transports
+      if listening_mgmt&.enabled_transports
         BlueHydra.logger.fatal(
           "mgmt: enabled transports at the time of failure: " \
-          "#{mgmt.enabled_transports.empty? ? 'none' : mgmt.enabled_transports.join('+')}"
+          "#{listening_mgmt.enabled_transports.empty? ? 'none' : listening_mgmt.enabled_transports.join('+')}"
         )
       end
       puts message unless BlueHydra.daemon_mode
@@ -1443,8 +1501,7 @@ module BlueHydra
     # for an absent controller the Mgmt presence watcher through
     # on_controller_gone) raises SystemExit in the main thread, whose ensure
     # in bin/blue_hydra runs Runner#stop.
-    def bluez_not_ready_fatal(error)
-      device = adapter.name
+    def bluez_not_ready_fatal(error, device = adapter.name)
       if error.is_a?(ControllerAbsentError)
         message = format(
           "%s has been absent for %ds and did not come back. Check the kernel log (dmesg) " \
@@ -1617,6 +1674,34 @@ module BlueHydra
       nil # the discovery thread tries again and reports it
     end
 
+    # Mgmt for +adapter+, whose absence and restore the presence watcher reports
+    # to us.
+    def open_adapter(adapter, type, socket)
+      adapter.mgmt = type.new(adapter.index, socket: socket, wait_for_controller: true, address: adapter.address,
+                              identify: ->(index) { BlueHydra::ControllerKey.read(index) },
+                              **{ static_address: adapter.static_address }.compact)
+      adapter.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error, adapter.name) }
+      adapter.mgmt.on_controller_restored = lambda do |index|
+        follow_controller(index, adapter)
+        self.hci&.controller_restored if adapter.equal?(self.adapter)
+        @discovery_wake.ring
+      end
+    end
+
+    # Discovery on the adapter that does nothing else. Its Mgmt keeps it on.
+    def start_listening
+      open_adapter(listener, BlueHydra::Mgmt, @mgmt_socket)
+      listening_mgmt.ensure_transports_enabled
+      listening_mgmt.configure_no_pairing
+      listener.power_on
+      listening_mgmt.remove_all_devices
+      status = listening_mgmt.start_discovery
+      discovery_failed_fatal(status) unless BlueHydra::Mgmt.discovery_on?(status)
+      BlueHydra.logger.info("#{listener.name} listens, #{adapter.name} connects")
+    rescue BluezNotReadyError => e
+      bluez_not_ready_fatal(e, listener.name)
+    end
+
     # thread responsible for sending interesting commands to the hci device so
     # that interesting things show up in the btmon ouput
     def start_discovery_thread
@@ -1633,15 +1718,8 @@ module BlueHydra
           # and restored by Mgmt's presence watcher, while this thread's
           # commands are held. A wait that times out comes back here as the one
           # FATAL, from the watcher thread, wherever this thread is.
-          self.mgmt = BlueHydra::Mgmt.new(mgmt_index, socket: @mgmt_socket, wait_for_controller: true,
-                                          address: adapter.address,
-                                          identify: ->(index) { BlueHydra::ControllerKey.read(index) })
-          self.mgmt.on_controller_gone = ->(error) { bluez_not_ready_fatal(error) }
-          self.mgmt.on_controller_restored = lambda do |index|
-            follow_controller(index)
-            self.hci&.controller_restored
-            @discovery_wake.ring
-          end
+          start_listening if two_adapters?
+          open_adapter(adapter, two_adapters? ? BlueHydra::ConnectorMgmt : BlueHydra::Mgmt, (@mgmt_socket unless two_adapters?))
           self.mgmt.on_connection_event = -> { @discovery_wake.ring }
 
           # Dedicated raw-HCI reader that issues Read Remote Version Information
@@ -1978,12 +2056,13 @@ module BlueHydra
         track_addr = address.split(":")[2,4]
 
         # do not send local adapter to be scanned y(>_<)y
-        return if track_addr == adapter.address.split(":")[2,4]
+        return if [adapter, listener].any? { |own| track_addr == own.address.split(":")[2,4] }
         return unless BlueHydra::ConnectTracker.ask_info(address)
         info_scan_queue.push({command: :info, address: address, le_address_type: le_address_type})
+        @discovery_wake.ring if two_adapters?
       when :le
         # do not send local adapter to be scanned y(>_<)y
-        return if address == adapter.address
+        return if [adapter, listener].any? { |own| address == own.address }
         reason = BlueHydra::ConnectTracker.ask_le(address, gatt: !gatt_scanner.nil?,
                                                   hash_retry: BlueHydra::GattTracker.hash_retry_connect_due?(address))
         return unless reason
@@ -2267,6 +2346,7 @@ module BlueHydra
         next if Time.now.to_i - (60 * 7) < history[:l2ping].to_i
         l2ping_queue.push({ command: :l2ping, address: address })
         history[:l2ping] = Time.now.to_i
+        @discovery_wake.ring if two_adapters?
       end
     end
 
@@ -2276,6 +2356,11 @@ module BlueHydra
     def fork_processes
       BlueHydra::DB.disconnect # a connection must not be used across a fork
       @btmon_process = BlueHydra::HelperProcess.start("BlueHydra btmon") { |parent| BlueHydra::BtmonWorker.run(parent) }
+      if two_adapters?
+        @connector_btmon_process = BlueHydra::HelperProcess.start("BlueHydra connector btmon") do |parent|
+          BlueHydra::BtmonWorker.run(parent, connector: true)
+        end
+      end
       @database_process = BlueHydra::HelperProcess.start("BlueHydra database") { |parent| BlueHydra::DatabaseWorker.run(parent) }
     end
 
@@ -2305,6 +2390,22 @@ module BlueHydra
         end
       end
       watch_thread(:btmon_thread)
+      start_connector_btmon_thread if @connector_btmon_process
+    end
+
+    # What the adapter that connects learns goes to the parser too, all but the
+    # advertisements it hears.
+    def start_connector_btmon_thread
+      @connector_btmon_process.post(:run, btmon_command(self.command, adapter))
+      self.connector_btmon_thread = Thread.new do
+        report_process_end(@connector_btmon_process, "connector_btmon") do
+          @connector_btmon_process.each_message do |_, chunks, _waiting, dropped|
+            chunks.each { |chunk| chunk_queue.push(chunk) }
+            BlueHydra::SocketQueue.report(:btmon_connector, dropped) if dropped
+          end
+        end
+      end
+      watch_thread(:connector_btmon_thread)
     end
 
     # The database process' answers, acted on as they come.

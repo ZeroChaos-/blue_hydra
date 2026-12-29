@@ -21,7 +21,7 @@ module Crowd
   class Device
     attr_reader :kind, :address, :connectable, :interval, :data, :scan_response, :database, :server_mtu,
                 :classic, :version, :rssi, :rng, :heard, :connects, :links, :pages
-    attr_accessor :on_at, :first_heard, :left_at
+    attr_accessor :on_at, :first_heard, :left_at, :linked
 
     def initialize(kind:, address:, interval:, data:, rssi:, rng:, connectable: true, scan_response: nil,
                    database: nil, server_mtu: 185, classic: nil, version: [0x0c, 0x004c, 0x0001])
@@ -293,10 +293,11 @@ module Crowd
     # +duplicates+ is how many advertisements the controller's duplicate filter
     # remembers. Real ones hold few: with filtering on, an MT7925 reported the
     # same device four times in the median scan.
-    def initialize(backend, duplicates: 64, seed: 1, airtime: Radio::AIRTIME, **options)
+    def initialize(backend, hears: true, duplicates: 64, seed: 1, airtime: Radio::AIRTIME, **options)
       super(backend, **options)
       @radio      = Radio.new(airtime)
       @late       = 0
+      @hears      = hears
       @rng        = Random.new(seed)
       @duplicates = duplicates
       @devices    = []
@@ -332,6 +333,7 @@ module Crowd
 
     # What the host set up, which its reset ends.
     def forget_host
+      @links&.each_value { |link| link.device.linked = false unless link.classic }
       @scanning = false
       @scan = { policy: 0, active: true, duty: 1.0, filter: true }
       @seen = {}
@@ -386,7 +388,7 @@ module Crowd
         devices, within, stay = @added.pop
         devices.each do |device|
           later(device.rng.rand * within) do
-            device.on_at = Time.now.to_f
+            device.on_at ||= Time.now.to_f
             @devices << device
             @radio.add(device)
             later(stay) { leave([device]) } if stay
@@ -425,12 +427,12 @@ module Crowd
     def advertise(device)
       return if device.left_at
       later(device.next_event) { advertise(device) }
-      return if @links.each_value.any? { |link| link.device.equal?(device) && !link.classic }
+      return if device.linked
       return connect_heard(device) if @connecting == device.address
       return unless @scanning && device.rng.rand < @scan[:duty]
       return if @scan[:policy].odd? && !@accept.include?(device.address)
       rssi = @radio.receive(device) or return
-      device.hear(Time.now.to_f)
+      device.hear(Time.now.to_f) if @hears
       report(device, device.connectable ? ADV_CONNECTABLE : ADV_NOT_CONNECTABLE, device.data, rssi)
       report(device, SCAN_RESPONSE, device.scan_response, rssi) if @scan[:active] && device.scan_response
     end
@@ -593,10 +595,12 @@ module Crowd
 
     def open_link(device, classic:)
       @next_handle = 0x0800 if (@next_handle += 1) > 0x0eff
+      device.linked = true unless classic
       @links[@next_handle] = Link.new(@next_handle, device, 23, classic)
     end
 
     def drop(link, reason)
+      link.device.linked = false unless link.classic
       @links.delete(link.handle)
       event(EV_DISCONN_COMPLETE, [0, link.handle, reason].pack("CvC"))
     end

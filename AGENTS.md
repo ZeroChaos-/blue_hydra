@@ -13,6 +13,26 @@ tools. Much of the code exists because of a specific kernel behaviour measured
 on a device; the comment at each such site says which, and the sections below
 list the ones that are easiest to break.
 
+## One adapter or two
+
+`Adapter` is one controller: its setting, address, LE identity and `Mgmt`. The
+Runner has two references, `listener` (`bt_device`, discovery) and `adapter`
+(`bt_connect_device`, every connection and reset). They are the same object with
+one adapter, so `two_adapters?` is the only question to ask.
+
+- `Runner#mgmt` is the connecting adapter's. Anything about discovery or scanning
+  time for the operator reads `listening_mgmt`.
+- `ConnectorMgmt` answers discovery commands itself, so the phases run unchanged
+  on the connector. Never send it a real Start Discovery.
+- `Adapters` chooses at startup, before anything is forked, and changes the
+  settings in memory when only one can be used. Behind some USB hubs the second
+  of two adapters never gets its first command (HCI Reset, -110), which is why
+  the listener is on when the connector is powered on.
+- The connector hears advertisements as well, during its background scans. They are
+  dropped in its btmon process: the signal strengths on record are the listener's.
+- `listener_away?` keeps new connections from being started while the listener is
+  gone. The connector's own absence holds its commands (`Mgmt#presence_loop`).
+
 ## Event-driven first
 
 blue_hydra's design ideal is to react to events wherever it can:
@@ -92,6 +112,7 @@ time, and reading btmon and storing took turns with everything else.
   `StreamBuilder` calls are forwarded. `Pulse.do_send` is not.
 - The main process has no connection to the database after the fork. Nothing in
   it may use `Device` or `BlueHydra::DB`.
+- With two adapters each has a btmon process of its own (`BtmonWorker.run(connector: true)`).
 - Every result handed over gets one answer, so `Runner#results_waiting` counts
   what is in the pipe too. `RESULT_QUEUE_LIMIT` applies to that.
 - The parser hands results on through `Runner#push_result`, which forgets the
@@ -110,14 +131,15 @@ across.
 |---|---|---|
 | btmon, in the btmon process | `raw_queue`; `BtmonHandler#enqueue` drops most messages here, which is where filtering belongs | |
 | btmon, in the main process | `chunk_queue`, with the chunks the process sends; calls it forwards (chunk and truncation counters) | |
+| connector btmon, in the main process (with two adapters) | `chunk_queue`, together with btmon | |
 | chunker, in the btmon process | its `chunk_queue`; groups messages into one chunk per device via `Chunker#starting_chunk?` | |
 | parser | `result_queue`; `cui_status`, the operator's device table: rows via `update_cui_status`, GATT names via `drain_cui_names`, expired-row deletion via `prune_cui_status`, all after a chunk; `@cui_row_ids`, which finds a known device's row without reading the table | touch the DB; do work per message that grows with the number of devices |
 | result | the pipe to the database process; when it stores, marks devices offline and syncs | write `cui_status`; wait for an answer |
 | database | what follows from an answer: `query_history`, the l2ping and info scan queues, `ConnectTracker`'s connectability; calls the process forwards (`GattMetrics`' list counts, `forget` of devices gone offline) | wait for anything but the pipe: the database process stops when its answers are not read |
 | the database process | the database, including the `gatt_*` columns; the `DeviceCache` | rely on state changed after the fork |
 | discovery | `auto_connect_list`, `le_pending`, `le_direct_pending`, `@gatt_only`, `@classic_retries`, the `Auto_Connect_Mirror`; the connect phases and controller resets; `le_identity`, re-resolved after a restore, which wakes the scan phase, or at the next phase. Its phases wait on `@discovery_wake`, which other threads only ring | |
-| `Mgmt` reader | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm and the Start Discovery without an outcome; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
-| `Mgmt` presence watcher (`presence_loop`) | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
+| `Mgmt` reader, one per adapter | the mgmt control socket, `connection_events`, the link-up set, the Index Added and Index Removed counts and the Index Removed time; the owed discovery re-arm and the Start Discovery without an outcome; the time its select may wait (`watchdog_wait`, no end while the watchdog has nothing to do); runs the installed Device Connected and connection event callbacks | block waiting for a reply or issue a mgmt command from the callback (it is what delivers replies: deadlock) |
+| `Mgmt` presence watcher (`presence_loop`), one per adapter | the controller's presence state (`:present`, `:absent`, `:gone`), the drop count and the controller generation; the restore commands after a return; runs `on_controller_gone`, and `on_controller_restored` (`Runner#follow_controller`: `bt_device` and the btmon swap, under the Runner's btmon mutex) | read the control socket; touch other Runner state (it tells the Runner through the generation and those two callbacks only); block or issue a mgmt command from `on_controller_restored` (a command held by a new absence would wait for this thread) |
 | `HciCommand` reader | raw HCI socket; Read Remote Version per LE handle; the LE links up now and whether their version was read, which `LeConnect` waits on (`await_version`); reports each version to `ConnectTracker`; gives every packet to `ClassicInfo#receive`, which notes a classic device's answers under a mutex and asks for the next features page | touch the DB; wait |
 | GATT walk threads (`GattScanner`) | one `Att_Bearer` each, `GattScanner` counters and `GattTracker` records under their mutexes | write anything but `result_queue` and `cui_name_queue`; touch `raw_queue`, `chunk_queue`, `cui_status` or the DB |
 | ubertooth, and `Command.execute3`'s stdout reader for it | nothing; pushes each address to `result_queue` and `info_scan_queue` as the tool prints it | touch the DB or `cui_status` |
@@ -474,8 +496,9 @@ the CUI's `log_level: debug` lines. They are built to reconcile:
   `truncation-detected` should all read 0. `handle-mapped` counts bare-handle
   chunk starts attributed from the handle map, `handle-unmapped` those with no
   mapping, which are then dropped as `zero-address`. Both stay near 0 on current
-  btmon, which resolves handles itself; `handle-unmapped` climbs only for links
-  that were up before btmon started.
+  btmon, which resolves handles itself; `handle-unmapped` climbs for links that
+  were up before btmon started, and on a CSR adapter (UD100) by one for each LE
+  link that failed at once, whose features request it still answers.
 - requests: `asked` = `ok` + `failed` + missed turns, refusals and drops, per
   request type. `repeats` is how many of `ok` were not the device's first; read
   it before calling a steady `ok` progress. `failed` counts strikes, so

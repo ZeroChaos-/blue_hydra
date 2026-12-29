@@ -342,6 +342,8 @@ module BlueHydra
     #   address   :: the controller's address, for finding it when it comes
     #                back under another index; read from the controller
     #                when not given
+    #   static_address :: a static address set on the controller earlier (see
+    #                assigned_static_address)
     #   identify  :: callable(index) returning a ControllerKey::Key, for
     #                telling controllers apart when the address does not
     #                (see same_controller?); read for ours at construction
@@ -355,7 +357,8 @@ module BlueHydra
     # reopened if it is ever found closed); the reader thread is started at the
     # same time. A single Mgmt instance is meant to be held open for the life of
     # the process and reused across many commands.
-    def initialize(hci_index, socket: nil, wait_for_controller: false, address: nil, identify: nil)
+    def initialize(hci_index, socket: nil, wait_for_controller: false, address: nil, identify: nil,
+                   static_address: nil)
       @index          = hci_index
       @address        = address
       @identify       = identify
@@ -478,8 +481,8 @@ module BlueHydra
       # ControllerAbsentError of a wait that timed out; see on_controller_gone.
       @on_controller_gone    = nil
       @on_controller_restored = nil
-      @static_address            = nil
-      @static_address_generation = nil
+      @static_address            = static_address
+      @static_address_generation = 0 if static_address
     end
 
     attr_reader :rearm_count, :rearm_skipped_count, :rearm_watchdog_count, :rearm_owed_count,

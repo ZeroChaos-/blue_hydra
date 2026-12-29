@@ -92,6 +92,7 @@ module BlueHydra
   DEFAULT_CONFIG = {
     "log_level"          => "info",
     "bt_device"          => "hci0",       # change for external ud100
+    "bt_connect_device"  => false,        # a second adapter that makes the connections while bt_device listens
     "ubertooth_index"    => "0",          # ubertooth device index
     "info_scan_rate"     => 600,          # seconds between info scans of a device (10 minutes)
     "btmon_log"          => false,        # if set will write used btmon output to a log file
@@ -493,6 +494,8 @@ require 'blue_hydra/database_worker'
 require 'blue_hydra/btmon_threads'
 require 'blue_hydra/btmon_worker'
 require 'blue_hydra/adapter'
+require 'blue_hydra/adapters'
+require 'blue_hydra/connector_mgmt'
 require 'blue_hydra/runner'
 require 'blue_hydra/command'
 require 'blue_hydra/database'
@@ -518,9 +521,27 @@ BlueHydra::EnumLocalAddr = Proc.new do
   end
 end
 
+# One adapter for replays and specs.
+if BlueHydra.config["file"] || BlueHydra.state_dir || ENV["BLUE_HYDRA"] == "test"
+  BlueHydra.config["bt_connect_device"] = false
+end
+connector_address = nil
+
 begin
-  local_adapter_address = BlueHydra.state_dir ? BlueHydra::Mgmt::NO_ADDRESS : BlueHydra::EnumLocalAddr.call.first
+  if BlueHydra::Adapters.two?
+    addresses             = BlueHydra::Adapters.find
+    local_adapter_address = addresses["bt_device"]
+    connector_address     = addresses["bt_connect_device"]
+  else
+    local_adapter_address = BlueHydra.state_dir ? BlueHydra::Mgmt::NO_ADDRESS : BlueHydra::EnumLocalAddr.call.first
+  end
   raise "no address for #{BlueHydra.config["bt_device"]}" if local_adapter_address.nil?
+rescue BlueHydra::Adapters::ConfigError => e
+  BlueHydra.send_event("blue_hydra", { key: 'blue_hydra_adapter_config_error', title: 'Blue Hydra Cannot Use These Adapters',
+                                       message: e.message, severity: 'FATAL' })
+  BlueHydra.logger.fatal(e.message)
+  puts e.message unless BlueHydra.daemon_mode
+  exit 1
 rescue
   if ENV["BLUE_HYDRA"] == "test"
     local_adapter_address = "JE:NK:IN:SJ:EN:KI"
@@ -540,6 +561,9 @@ rescue
 end
 
 BlueHydra::LOCAL_ADAPTER_ADDRESS = local_adapter_address
+
+# Address of bt_connect_device, or nil when there is one adapter.
+BlueHydra::CONNECTOR_ADDRESS = connector_address
 
 DB_DIR           = '/etc/blue_hydra'
 DB_NAME          = 'blue_hydra.db'

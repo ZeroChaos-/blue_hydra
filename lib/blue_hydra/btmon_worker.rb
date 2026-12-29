@@ -17,14 +17,16 @@ module BlueHydra
 
     attr_accessor :command, :raw_queue, :chunk_queue, :btmon_thread, :chunker_thread, :on_thread_end
 
-    def self.run(parent)
+    # +connector+: btmon listens to an adapter that only connects (BtmonHandler).
+    def self.run(parent, connector: false)
       parent.forward(BlueHydra, :send_event)
       parent.forward(BlueHydra::CliUserInterfaceTracker, *COUNTERS)
-      new(parent).run
+      new(parent, connector: connector).run
     end
 
-    def initialize(parent)
+    def initialize(parent, connector: false)
       @parent      = parent
+      @connector   = connector
       @btmon_mutex = Mutex.new
       @raw_queue   = Queue.new
       @chunk_queue = Queue.new
@@ -44,6 +46,10 @@ module BlueHydra
       end
       ending.pop
       finish(sender)
+    end
+
+    def btmon_options
+      { connector: @connector }
     end
 
     private

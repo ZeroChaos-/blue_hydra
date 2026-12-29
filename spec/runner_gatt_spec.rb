@@ -851,7 +851,7 @@ describe "BlueHydra::Runner GATT integration" do
 
       mgmt.on_controller_restored.call(1)
 
-      expect(runner).to have_received(:follow_controller).with(1)
+      expect(runner).to have_received(:follow_controller).with(1, runner.adapter)
       expect(hci).to have_received(:controller_restored)
     end
 

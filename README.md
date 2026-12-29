@@ -74,6 +74,8 @@ using the Sena UD100 adapter.
 Additionally you can make use of Ubertooth One hardware to detect active devices
 not in discoverable mode.
 
+Two adapters find and read devices faster than one, see [Two adapters](#two-adapters).
+
 **Note:** using an Ubertooth One is _not_ a replacement for a conventional
 bluetooth dongle. 
 
@@ -93,6 +95,8 @@ The following options can be set:
   so a crashed run cannot leave the kernel connecting its devices. On an adapter `bluetoothd`
   also uses, that drops `bluetoothd`'s entries too: paired devices will not reconnect on their own
   until `bluetoothd` re-adds them (restarting it does).
+* `bt_connect_device`: a second adapter that makes the connections while `bt_device` listens, defaults to `false`.
+  See [Two adapters](#two-adapters).
 * `ubertooth_index`: defaults to `"0"`, the `-U` device index passed to `ubertooth-util`, `ubertooth-rx` and `ubertooth-scan`
 * `info_scan_rate`: seconds until a device that was read successfully is read again, defaults to 600. It waits longer while another device in range has not been read once.  Values too small will be set to 45.  Value of 0 disables info scanning.
   The wait starts with a success, separately for the version of an LE device, its GATT data and the info scan of a classic
@@ -120,6 +124,32 @@ The following options can be set:
 
 A `gatt_*` option set to a value outside its accepted type or range falls back to its default and
 blue_hydra logs one warning at startup; the sensor keeps running.
+
+## Two adapters
+
+With one adapter, scanning stops while blue_hydra connects to a device. With two, one listens all the
+time and the other makes the connections:
+
+```yaml
+bt_device: hci1            # listens: discovery, and every signal strength shown or stored
+bt_connect_device: hci2    # connects: versions, GATT, classic info scans, l2ping
+```
+
+Among 720 emulated devices that raised the scanning time from 26-42 % to 100 %, found all of them
+instead of 685 to 717, and had 95 % stored after 16 to 23 s instead of 41 to 73 s.
+
+* **Use two of the same model.** Two adapters of one model can still differ: of two UD100s, one hears
+  devices 10 to 14 dB weaker. The better one should listen.
+* **Keep them about 30 cm apart.** The one that connects disturbs the other. With one transmitting
+  without a break, a good UD100 still heard 90 % at 30 cm, and 58 % when they almost touched.
+* **Don't put both on one simple USB hub.** Behind some hubs only one Bluetooth adapter works at a time.
+
+If only one of them is there at the start, or only one switches on, it does both jobs, and a red line on
+the screen says why. Restart blue_hydra to use the other. If either goes away while blue_hydra runs, no
+new connection is started; if it is not back after a minute, blue_hydra stops and names it.
+
+blue_hydra does not start with two adapters that have the same address, since the kernel chooses the
+adapter to connect from by its address.
 
 ## GATT scanning
 
@@ -208,6 +238,8 @@ wait for everything else on a busy site:
 * `BlueHydra` controls the radio, reads what btmon said and draws the CUI. The PID file has its
   number, and it is the one to send signals to (INT or TERM to stop, HUP to open the logs again).
 * `BlueHydra btmon` runs btmon, reads its output and writes the btmon logs.
+* `BlueHydra connector btmon` does the same for `bt_connect_device`, if there is one. The names of its logs
+  have the adapter in them.
 * `BlueHydra database` is the only one that opens the database.
 
 They end together. If one is killed, blue_hydra logs it and exits with status 1.
@@ -290,6 +322,9 @@ tools/hw-docker run-check SECONDS REF...      # compare commits, e.g. run-check 
 tools/hw-docker presence-check [a b c m d]    # TODO item 20: drops the controller off USB
 tools/hw-docker dongle-check [MODE...]        # TODO items 20, 25, 26: two LE-only dongles
 tools/hw-docker classic-check ADDRESS...      # classic info scans: ours and hcitool's
+tools/hw-docker two-adapters LISTENER CONNECTOR [PART...]    # does one hear as much while the other connects?
+tools/hw-docker pair-check FIRST SECOND [SECONDS [ROUNDS]]   # blue_hydra with one adapter against two
+tools/hw-docker pair-drop LISTENER CONNECTOR [SCENARIO...]   # one of the two is taken off USB
 ```
 
 `run-check` runs each commit (`.` for the working tree) twice in turn, then the last one with the
@@ -428,6 +463,7 @@ through. `--walk SECONDS` walks past the crowd instead: each device is in range
 for that long, at a random time. `--complete` ends the landing once every
 device was found, has its version read and its GATT database walked, or after
 `--landed` seconds, and the report says how long each share of them took. `--record` keeps btmon's output and reports how long discovery was off,
+`--two` gives blue_hydra a second adapter, which listens (`bt_connect_device`),
 `--info-scan-rate 45` has devices read again within a short landing,
 `--log-level debug` logs every connect, and `--tree DIR` runs another
 checkout's blue_hydra. With `-t`, the checkout's own ignored `Gemfile.lock` hides
@@ -452,7 +488,7 @@ profiles from the landing on, into `landing.stackprof`.
 ### `uses a static random identity address that blue_hydra cannot determine`
 
 LE connects and GATT walks are bound to the adapter's LE identity address so
-they always leave from `bt_device`. When the identity is a static random
+they always leave from `bt_device`, or `bt_connect_device` if that is set. When the identity is a static random
 address (an adapter with no public address, such as many LE-only dongles, or
 `force_static_address` set) blue_hydra uses the static address it set itself
 when the adapter had none (it logs `set static random address`; without

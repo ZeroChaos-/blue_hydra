@@ -103,7 +103,7 @@ module BlueHydra
     # (the discovery thread determines them at startup, so the first paint or two
     # can land before that).
     def devices_seen_label
-      transports = @runner.mgmt && @runner.mgmt.enabled_transports
+      transports = @runner.listening_mgmt&.enabled_transports
       return "Devices Seen in last #{cui_timeout}s" if transports.nil?
       return "NO TRANSPORT ENABLED, nothing can be discovered" if transports.empty?
       "#{transports.join('+')} devices seen in last #{cui_timeout}s"
@@ -481,8 +481,8 @@ HELP
           # percentage of time the controller is actually scanning (discovery
           # on) vs stopped for a connect / info / l2ping window. Sourced from the
           # mgmt kernel Discovering events.
-          if @runner.mgmt
-            scanning_pct = "#{@runner.mgmt.scanning_percentage.round}%"
+          if @runner.listening_mgmt
+            scanning_pct = "#{@runner.listening_mgmt.scanning_percentage.round}%"
           else
             scanning_pct = "not started"
           end
@@ -529,6 +529,10 @@ HELP
         unless BlueHydra.config["file"]
           pbuff <<  "Scanning uptime: #{scanning_pct}, Ubertooth status: #{ubertooth_time}, Filter mode: #{filter_mode}\n"
           lines += 1
+          BlueHydra::Adapters.notices.each do |notice|
+            pbuff << "\e[31;1m#{notice}\e[0m\n"
+            lines += 1
+          end
         end
 
         # when debugging, add a line below the discovery status showing the
@@ -556,23 +560,25 @@ HELP
           # Private-address devices, which the kernel auto-connect list refuses -
           # we connect to those ourselves. Usually the larger population.
           # Discovery re-arm health; how to read the counters is in AGENTS.md.
-          if runner.mgmt
-            pbuff << "Discovery re-arm: issued: #{runner.mgmt.rearm_count}, " \
-                     "rate-limited: #{runner.mgmt.rearm_skipped_count}, " \
-                     "owed-sent: #{runner.mgmt.rearm_owed_count}, " \
-                     "watchdog: #{runner.mgmt.rearm_watchdog_count}, " \
-                     "refused: #{runner.mgmt.rearm_failed_count}, " \
-                     "off-for: #{'%.1f' % runner.mgmt.discovery_off_for}s\n"
+          if (mgmt = runner.listening_mgmt)
+            pbuff << "Discovery re-arm: issued: #{mgmt.rearm_count}, " \
+                     "rate-limited: #{mgmt.rearm_skipped_count}, " \
+                     "owed-sent: #{mgmt.rearm_owed_count}, " \
+                     "watchdog: #{mgmt.rearm_watchdog_count}, " \
+                     "refused: #{mgmt.rearm_failed_count}, " \
+                     "off-for: #{'%.1f' % mgmt.discovery_off_for}s\n"
             lines += 1
             # drops one ahead of restored means the controller is absent right
             # now and its commands are being held.
-            pbuff << "Controller: drops: #{runner.mgmt.controller_drop_count}, " \
-                     "restored: #{runner.mgmt.controller_generation}, " \
-                     "power-on-ignored: #{runner.mgmt.power_on_ignored_count}\n"
-            lines += 1
+            [["Controller", mgmt], ["Connecting controller", (runner.mgmt unless runner.mgmt.equal?(mgmt))]].each do |label, one|
+              next unless one
+              pbuff << "#{label}: drops: #{one.controller_drop_count}, restored: #{one.controller_generation}, " \
+                       "power-on-ignored: #{one.power_on_ignored_count}\n"
+              lines += 1
+            end
           end
           pbuff << "Messages dropped: " +
-                   %i[btmon mgmt hci].map { |name| "#{name}: #{BlueHydra::SocketQueue.drops(name) || 'unknown'}" }.join(", ") + "\n"
+                   [:btmon, (:btmon_connector if BlueHydra.config["bt_connect_device"]), :mgmt, :hci].compact.map { |name| "#{name}: #{BlueHydra::SocketQueue.drops(name) || 'unknown'}" }.join(", ") + "\n"
           lines += 1
           # conn-limit sits here and not on the GATT line: EMLINK is the local
           # controller refusing a direct connect for want of a link slot, a

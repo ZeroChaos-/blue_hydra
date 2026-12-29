@@ -53,6 +53,24 @@ describe BlueHydra::BtmonHandler do
       expect(enqueued?(["hcitool[123]: < HCI Command: LE Set Scan Enable (0x08|0x000c)\r\n"])).to eq(false)
     end
 
+    it "drops the advertisements an adapter that only connects hears, and nothing else about LE" do
+      advertisement = lambda do |kind|
+        ["> HCI Event: LE Meta Event (0x3e) plen 31\r\n", "      LE #{kind}\r\n",
+         "        Address: 02:00:00:00:00:01 (OUI 02-00-00)\r\n"]
+      end
+      queue   = Queue.new
+      handler = BlueHydra::BtmonHandler.allocate
+      handler.instance_variable_set(:@parse_queue, queue)
+      handler.instance_variable_set(:@connector, true)
+      ["Advertising Report (0x02)", "Direct Advertising Report (0x0b)", "Extended Advertising Report (0x0d)"].each do |kind|
+        handler.enqueue(advertisement.(kind))
+        expect(queue).to be_empty
+        expect(enqueued?(advertisement.(kind))).to eq(true)
+      end
+      handler.enqueue(advertisement.("Read Remote Used Features (0x04)"))
+      expect(queue.size).to eq(1)
+    end
+
     describe "an LE Connection Complete" do
       def connect_complete(kind, status, address)
         ["> HCI Event: LE Meta Event (0x3e) plen 31       #7198 2026-12-27 15:11:10.957884\r\n",

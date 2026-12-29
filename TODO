@@ -721,6 +721,8 @@ Open items
   back elsewhere when another all-zero controller appeared meanwhile.
 - tools/hw-docker presence-check and dongle-check rerun all of it; results
   land in hw-out/.
+- With two adapters, two all-zero controllers of ours that swap ports would be
+  followed the same way, each as the other. The roles then swap, nothing else.
 --------------------------------------------------------------------------------
 21. Run the spec suite on Ubuntu 24.04 (distro Ruby 3.2)
 --------------------------------------------------------------------------------

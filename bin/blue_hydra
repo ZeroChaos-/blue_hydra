@@ -213,6 +213,7 @@ begin
 
       unless BlueHydra.config["file"]
         threads << :discovery_thread
+        threads << :connector_btmon_thread if BlueHydra.config["bt_connect_device"]
       end
 
       if BlueHydra.signal_spitter

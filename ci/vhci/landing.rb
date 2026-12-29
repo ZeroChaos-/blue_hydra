@@ -46,9 +46,10 @@ class Landing
 
   def run
     crowd = Crowd.landing(**@options.slice(:seed, :phones, :beacons, :laptops, :headphones, :le_headphones))
-    with_proxy do |proxy|
-      proxy.add(crowd[:cruise], within: 2) unless @options[:walk].positive?
-      with_blue_hydra(proxy.index) do |pid|
+    with_proxies do |proxies|
+      proxy = proxies.first
+      proxies.each { |p| p.add(crowd[:cruise], within: 2) } unless @options[:walk].positive?
+      with_blue_hydra(proxy.index, proxies[1]&.index) do |pid|
         sleep BOOT
         started = cpu_ticks
         busy    = Array.new(@options[:busy]) { spawn(RbConfig.ruby, "--disable-gems", "-e", "loop {}") }
@@ -57,15 +58,15 @@ class Landing
         @landed_at = Time.now.to_f
         Process.kill("USR2", pid) if @options[:profile]
         if @options[:walk].positive?
-          proxy.add(crowd.values.flatten, within: @options[:landed], stay: @options[:walk])
+          proxies.each { |p| p.add(crowd.values.flatten, within: @options[:landed], stay: @options[:walk]) }
         else
-          proxy.add(crowd[:landed], within: SPREAD)
+          proxies.each { |p| p.add(crowd[:landed], within: SPREAD) }
         end
         if @options[:complete]
           wait_until_complete(crowd.values.flatten)
         else
           sleep @options[:landed] / 2.0
-          proxy.leave(leaving(crowd.values.flatten))
+          leaving(crowd.values.flatten).tap { |gone| proxies.each { |p| p.leave(gone) } }
           sleep @options[:landed] / 2.0
         end
         @stopped_at = Time.now.to_f
@@ -74,7 +75,7 @@ class Landing
       ensure
         busy&.each { |program| Process.kill("KILL", program) && Process.wait(program) }
       end
-      @result = measure(crowd.values.flatten, proxy)
+      @result = measure(crowd.values.flatten, proxies.last)
     end
     File.write(File.join(@out, "landing.json"), JSON.pretty_generate(@result))
     @result
@@ -176,32 +177,36 @@ class Landing
 
   private
 
-  def with_proxy
+  def with_proxies
+    count = @options[:two] ? 2 : 1
     btmgmt = File.join(@bluez, "tools/btmgmt")
     before = VhciPeers.emulated(btmgmt).map { |c| c[:index] }
-    btvirt = spawn(File.join(@bluez, "emulator/btvirt"), "-l1", out: File::NULL, err: File::NULL, pgroup: true)
-    backend = nil
+    btvirt = spawn(File.join(@bluez, "emulator/btvirt"), "-l#{count}", out: File::NULL, err: File::NULL, pgroup: true)
+    backends = []
     50.times do
-      break if (backend = (VhciPeers.emulated(btmgmt).map { |c| c[:index] } - before).first)
+      break if (backends = VhciPeers.emulated(btmgmt).map { |c| c[:index] } - before).size >= count
       sleep 0.2
     end
-    raise "btvirt brought up no controller" unless backend
-    proxy = Crowd::CrowdProxy.new(backend, address: ADDRESS, seed: @options[:seed], airtime: @options[:airtime]).start
-    yield proxy
+    raise "btvirt brought up no controller" if backends.size < count
+    proxies = backends.first(count).each_with_index.map do |backend, n|
+      Crowd::CrowdProxy.new(backend, hears: n == count - 1, address: n.zero? ? ADDRESS : ADDRESS.sub(/..\z/, "7F"),
+                            seed: @options[:seed] + 1000 * n, airtime: @options[:airtime]).start
+    end
+    yield proxies
   ensure
-    proxy&.stop
+    proxies&.each(&:stop)
     if btvirt
       Process.kill("TERM", -btvirt)
       Process.wait(btvirt)
     end
   end
 
-  def with_blue_hydra(index)
+  def with_blue_hydra(index, listener = nil)
     @dir = Dir.mktmpdir("landing-run-")
     %w[bin lib].each { |d| FileUtils.cp_r(File.join(@options[:tree], d), @dir) }
     File.write(File.join(@dir, "blue_hydra.yml"),
-               { "bt_device" => "hci#{index}", "log_level" => @options[:log_level], "btmon_rawlog" => @options[:record],
-                 "info_scan_rate" => @options[:info_scan_rate] }.compact.to_yaml)
+               { "bt_device" => "hci#{listener || index}", "log_level" => @options[:log_level], "btmon_rawlog" => @options[:record],
+                 "info_scan_rate" => @options[:info_scan_rate], "bt_connect_device" => (listener && "hci#{index}") }.compact.to_yaml)
     @probe = File.join(@out, "probe.jsonl")
     File.write(@probe, "")
     env = { "BLUE_HYDRA" => nil, "BUNDLE_GEMFILE" => File.join(ROOT, "Gemfile"), "LANDING_PROBE" => @probe,
@@ -325,6 +330,7 @@ if $PROGRAM_NAME == __FILE__
     end
     opts.on("--airtime S", Float) { |seconds| options[:airtime] = seconds }
     opts.on("--info-scan-rate S", Integer, "seconds until a device is read again") { |n| options[:info_scan_rate] = n }
+    opts.on("--two", "a second adapter, which listens while the first connects") { options[:two] = true }
     opts.on("--complete", "end once every device was found and read") { options[:complete] = true }
     opts.on("--daemon", "run blue_hydra without its CUI") { options[:daemon] = true }
     opts.on("--record", "keep btmon's output as landing_btmon.log.gz") { options[:record] = true }

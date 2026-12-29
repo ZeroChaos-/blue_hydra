@@ -36,6 +36,11 @@ describe BlueHydra::CliUserInterface do
       def results_waiting
         result_queue.length
       end
+
+      def listening_mgmt
+        @listening_mgmt || mgmt
+      end
+      attr_writer :listening_mgmt
     end
 
     # A Runner from before the gatt_scanner accessor existed: the line must

@@ -2009,6 +2009,7 @@ describe BlueHydra::CliUserInterface do
     attr_accessor :cui_status, :scanner_status, :result_queue,
                   :info_scan_queue, :l2ping_queue, :query_history,
                   :processing_speed, :stunned, :mgmt, :le_direct_pending
+    alias_method :listening_mgmt, :mgmt
 
     def initialize
       @cui_status        = {}
@@ -2727,6 +2728,7 @@ end
 describe "BlueHydra::CliUserInterface transport labelling" do
   class LabelFakeRunner
     attr_accessor :mgmt
+    alias_method :listening_mgmt, :mgmt
   end
 
   def cui_with(transports)

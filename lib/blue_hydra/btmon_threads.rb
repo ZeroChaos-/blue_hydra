@@ -20,6 +20,11 @@ module BlueHydra
       end
     end
 
+    # Keywords for BtmonHandler.new.
+    def btmon_options
+      {}
+    end
+
     # Start the thread which runs the specified command
     # replacing is a btmon thread being stopped, waited for before the new
     # btmon starts so the two never both read.
@@ -32,7 +37,8 @@ module BlueHydra
           # param so that it can feed data back into the runner threads
           BlueHydra::BtmonHandler.new(
             self.command,
-            self.raw_queue
+            self.raw_queue,
+            **btmon_options
           )
         rescue BtmonExitedError
           BlueHydra.logger.error("Btmon thread exiting...")
