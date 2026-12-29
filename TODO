@@ -259,14 +259,6 @@ Open items
   by surfacing drift on demand.
 
 --------------------------------------------------------------------------------
-2. Optional: mgmt discovery filter (SetDiscoveryFilter) to cut noise
---------------------------------------------------------------------------------
-- Continuous discovery works (reader-thread restart keeps it alive). Refinement:
-  set a mgmt discovery filter (RSSI / UUID), the way bluetoothctl does, to cut
-  advertising-report volume the pipeline has to process. Low priority; measure
-  the processing-speed benefit before implementing.
-
---------------------------------------------------------------------------------
 3. Better address/handle attribution (resolvable/direct address + handle map)
 --------------------------------------------------------------------------------
 - (a) Resolvable-private / Direct address handling. The chunker's address
