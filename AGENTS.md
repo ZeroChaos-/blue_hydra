@@ -30,6 +30,12 @@ one adapter, so `two_adapters?` is the only question to ask.
   the listener is on when the connector is powered on.
 - The connector hears advertisements as well, during its background scans. They are
   dropped in its btmon process: the signal strengths on record are the listener's.
+  `SignalCompare` gets one reading per device every 3 s of them, and the
+  listener's from the parser thread. One mutex, in memory only.
+- Its limits come from measurements: one reading varies by 10 dB, so a device
+  counts with the mean of its last 8 differences, and the median of at least 8
+  devices decides. The weaker of two UD100s was 7.5 to 14 dB down in each of six
+  recordings of 3 minutes, with 9 to 16 devices shared.
 - `listener_away?` keeps new connections from being started while the listener is
   gone. The connector's own absence holds its commands (`Mgmt#presence_loop`).
 

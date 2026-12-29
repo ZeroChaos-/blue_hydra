@@ -78,6 +78,11 @@ module BlueHydra
     # LE Connection Complete and LE Enhanced Connection Complete, second line
     LE_CONNECT_COMPLETE_RE = /^\s+LE (?:Enhanced )?Connection Complete \(0x(?:01|0a)\)/.freeze
     LE_ADVERTISEMENT_RE    = /^\s+LE .*Advertising Report \(0x(?:02|0b|0d)\)/.freeze
+    ADVERTISER_RE          = /^\s+Address: (\h\h(?::\h\h){5})/.freeze
+    RSSI_RE                = /^\s+RSSI: (-\d+) dBm/.freeze
+    # Seconds between two readings of a device, and how many devices to know.
+    COMPARE_INTERVAL = 3
+    COMPARE_LIMIT    = 2048
     STATUS_CANCELLED_RE    = /^\s+Status: Unknown Connection Identifier \(0x02\)/.freeze
 
     STATUS_SUCCESS_RE = /^\s+Status: Success \(0x00\)/.freeze
@@ -500,6 +505,24 @@ module BlueHydra
         BlueHydra::Chunker.addresses(buffer).empty?
     end
 
+    # What an adapter that only connects hears is no use but to compare it with
+    # the other. A device can advertise 50 times a second.
+    def compare_signal(buffer)
+      now     = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      address = nil
+      @compared ||= {}
+      buffer.each do |line|
+        if (found = line[ADVERTISER_RE, 1])
+          address = found
+        elsif address && (rssi = line[RSSI_RE, 1])
+          next if @compared[address] && now - @compared[address] < COMPARE_INTERVAL
+          @compared.clear if @compared.size >= COMPARE_LIMIT
+          @compared[address] = now
+          BlueHydra::SignalCompare.connector_heard(address, rssi.to_i)
+        end
+      end
+    end
+
     def advertisement?(buffer)
       buffer[1].to_s.match?(LE_ADVERTISEMENT_RE)
     end
@@ -540,7 +563,8 @@ module BlueHydra
             # Current btmon puts a "Request: #N" line before the Status.
             return if (code == "03" || code == "07") && !status_success?(buffer)
 
-            return if code == "3e" && (cancelled_le_connect?(buffer) || (@connector && advertisement?(buffer)))
+            return if code == "3e" && cancelled_le_connect?(buffer)
+            return compare_signal(buffer) if code == "3e" && @connector && advertisement?(buffer)
 
           # elsif, so a surviving HCI event does not pay for this regex - ACL data
           # lines never start with "> HCI Event:". See ACL_DATA_RE.

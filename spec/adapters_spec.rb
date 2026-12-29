@@ -72,12 +72,17 @@ describe BlueHydra::Adapters do
     let(:connector) { BlueHydra::Adapter.new("bt_connect_device", address: second) }
     let(:order)     { [] }
     let(:success)   { BlueHydra::Mgmt::STATUS_SUCCESS }
+    let(:models)    { {} }
+
+    before { allow(described_class).to receive(:usb_id) { |index| @usb&.[](index) } }
+    after  { BlueHydra::SignalCompare.reset }
 
     # +answers+: by adapter name, what Set Powered does.
     def power_on(answers, assigned = {})
       open = lambda do |adapter|
         name = adapter.name
-        mgmt = instance_double(BlueHydra::Mgmt, close: nil, assigned_static_address: assigned[name])
+        mgmt = instance_double(BlueHydra::Mgmt, close: nil, assigned_static_address: assigned[name],
+                                                read_model: models.fetch(name, { version: 12, manufacturer: 10, settings: 1 }))
         allow(mgmt).to receive(:set_powered).with(true) do
           order << name
           answers[name].is_a?(Integer) ? answers[name] : raise(answers[name])
@@ -113,6 +118,25 @@ describe BlueHydra::Adapters do
       used = power_on("hci1" => Timeout::Error, "hci2" => success)
       expect(used.map { |adapter| [adapter.name, adapter.address] }).to eq([["hci2", second]] * 2)
       expect(settings).to eq(["hci2", false])
+    end
+
+    it "names what differs between two models, and goes on with both" do
+      @usb = { 1 => "0a12:0001", 2 => "0e8d:e025" }
+      models["hci2"] = { version: 13, manufacturer: 10, settings: 1 }
+      expect(power_on("hci1" => success, "hci2" => success)).to eq([listener, connector])
+      expect(described_class.notices.first)
+        .to include("DIFFERENT MODELS: hci1 and hci2 differ in USB model, Bluetooth version.")
+      expect(BlueHydra::SignalCompare.rough).to eq(true)
+      expect(BlueHydra).to have_received(:send_event)
+        .with('blue_hydra', hash_including(key: 'blue_hydra_adapter_models_differ', severity: 'WARN')).once
+    end
+
+    it "says nothing about two of one model, or one whose model cannot be read" do
+      power_on("hci1" => success, "hci2" => success)
+      models["hci2"] = nil
+      power_on("hci1" => success, "hci2" => success)
+      expect(described_class.notices).to eq([])
+      expect(BlueHydra::SignalCompare.rough).to eq(false)
     end
 
     it "leaves the failure of both to the usual startup errors" do

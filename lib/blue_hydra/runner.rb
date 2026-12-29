@@ -2078,6 +2078,12 @@ module BlueHydra
     end
 
     # thread responsible for parsed chunked up btmon output
+    # Only the listener's advertisements get this far.
+    def compare_signal(address, readings)
+      rssi = readings.last[:rssi].to_i
+      BlueHydra::SignalCompare.listener_heard(address, rssi) if rssi.negative?
+    end
+
     def start_parser_thread
       BlueHydra.logger.info("Parser thread starting")
       self.parser_thread = Thread.new do
@@ -2105,6 +2111,7 @@ module BlueHydra
             address = (attrs[:address]||[]).uniq.first
 
             if address
+              compare_signal(address, attrs[:le_rssi]) if two_adapters? && attrs[:le_rssi]
 
               update_cui_status(chunk, attrs, address) if !BlueHydra.daemon_mode || BlueHydra.file_api
 

@@ -60,7 +60,11 @@ module BlueHydra
     # listener and the connector to use, the same one twice if only one works.
     def power_on(listener, connector, open: method(:open_mgmt))
       failed = [listener, connector].reject { |adapter| powers_on?(adapter, open) }
-      return [listener, connector] if failed.empty? || failed.size == 2
+      if failed.empty?
+        compare_models(listener, connector)
+        return [listener, connector]
+      end
+      return [listener, connector] if failed.size == 2
       works = ([listener, connector] - failed).first
       name  = failed.first.name
       use_only(works.name,
@@ -74,6 +78,7 @@ module BlueHydra
       mgmt   = open.(adapter)
       status = mgmt.set_powered(true)
       adapter.static_address = mgmt.assigned_static_address
+      adapter.model = model(mgmt, adapter.index)
       return true if status == BlueHydra::Mgmt::STATUS_SUCCESS
       BlueHydra.logger.warn("mgmt: powering on #{adapter.name} failed (status #{BlueHydra::Mgmt.status_label(status)})")
       false
@@ -82,6 +87,32 @@ module BlueHydra
       false
     ensure
       mgmt&.close
+    end
+
+    # The names two adapters of one model have in common.
+    def model(mgmt, index)
+      read = mgmt.read_model
+      { usb: usb_id(index), **read } if read
+    end
+
+    # Vendor and product id, or nil for an adapter that is not on USB.
+    def usb_id(index, sysfs_root: "/sys/class/bluetooth")
+      %w[idVendor idProduct].map { |id| File.read(File.join(sysfs_root, "hci#{index}", "device", "..", id)).strip }.join(":")
+    rescue SystemCallError
+      nil
+    end
+
+    MODEL_FIELDS = { usb: "USB model", manufacturer: "manufacturer", version: "Bluetooth version",
+                     settings: "supported features" }.freeze
+
+    def compare_models(listener, connector)
+      return unless listener.model && connector.model
+      differ = MODEL_FIELDS.reject { |field, _| listener.model[field] == connector.model[field] }.values
+      return if differ.empty?
+      BlueHydra::SignalCompare.rough = true
+      notice("ADAPTERS ARE DIFFERENT MODELS: #{listener.name} and #{connector.name} differ in #{differ.join(', ')}. " \
+             "Two of the same model work best together", 'blue_hydra_adapter_models_differ',
+             'Blue Hydra Adapters Are Different Models')
     end
 
     # +reason+ has a %s for the name of the adapter that does everything.

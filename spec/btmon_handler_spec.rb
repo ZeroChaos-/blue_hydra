@@ -56,8 +56,10 @@ describe BlueHydra::BtmonHandler do
     it "drops the advertisements an adapter that only connects hears, and nothing else about LE" do
       advertisement = lambda do |kind|
         ["> HCI Event: LE Meta Event (0x3e) plen 31\r\n", "      LE #{kind}\r\n",
-         "        Address: 02:00:00:00:00:01 (OUI 02-00-00)\r\n"]
+         "        Address: 02:00:00:00:00:01 (OUI 02-00-00)\r\n", "        RSSI: -61 dBm (0xc3)\r\n"]
       end
+      heard = []
+      allow(BlueHydra::SignalCompare).to receive(:connector_heard) { |*reading| heard << reading }
       queue   = Queue.new
       handler = BlueHydra::BtmonHandler.allocate
       handler.instance_variable_set(:@parse_queue, queue)
@@ -69,6 +71,7 @@ describe BlueHydra::BtmonHandler do
       end
       handler.enqueue(advertisement.("Read Remote Used Features (0x04)"))
       expect(queue.size).to eq(1)
+      expect(heard).to eq([["02:00:00:00:00:01", -61]])
     end
 
     describe "an LE Connection Complete" do

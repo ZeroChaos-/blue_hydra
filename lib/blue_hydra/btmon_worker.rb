@@ -21,6 +21,7 @@ module BlueHydra
     def self.run(parent, connector: false)
       parent.forward(BlueHydra, :send_event)
       parent.forward(BlueHydra::CliUserInterfaceTracker, *COUNTERS)
+      parent.forward(BlueHydra::SignalCompare, :connector_heard)
       new(parent, connector: connector).run
     end
 

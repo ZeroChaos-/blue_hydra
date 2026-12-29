@@ -271,4 +271,46 @@ describe BlueHydra::CliUserInterface do
       end
     end
   end
+
+  describe "the adapter comparison" do
+    let(:cui) { BlueHydra::CliUserInterface.new(nil, 300) }
+
+    before do
+      @config = BlueHydra.config.dup
+      BlueHydra.config["bt_device"] = "hci1"
+      BlueHydra.config["bt_connect_device"] = "hci2"
+      allow(BlueHydra).to receive(:info_scan).and_return(true)
+    end
+
+    after do
+      BlueHydra.config.replace(@config)
+      BlueHydra::SignalCompare.reset
+    end
+
+    def status(devices, difference, warning = nil)
+      BlueHydra::SignalCompare::Status.new(devices: devices, difference: difference, warning: warning)
+    end
+
+    [200, 80, 40, 20, 0].each do |width|
+      it "draws a whole block at width #{width}, and none without a warning" do
+        block = cui.mismatch_block(status(9, -12.0, :listener_weaker), width)
+        rows  = block.lines(chomp: true)
+        expect(rows).to all(match(/\A\e\[41;37;1m!!.*!!\e\[0m\z/))
+        plain = rows.map { |row| row.gsub(/\e\[[0-9;]*m/, "") }
+        expect(plain.map(&:length).uniq.size).to eq(1)
+        expect(plain.first.length).to be <= (width.zero? ? 78 : width)
+        text = plain.map { |row| row[3..-4].strip }.join(" ").squeeze(" ")
+        expect(text).to include("12 dB weaker", "BETTER ONE")
+        expect(cui.mismatch_block(status(9, -1.0), width)).to eq("")
+      end
+    end
+
+    it "says how far it is, and the result" do
+      expect(cui.adapter_comparison(status(5, nil))).to eq("Comparing adapters: 5 of 8 devices")
+      expect(cui.adapter_comparison(status(9, 2.2))).to eq("Comparing adapters: hci1 hears devices 2 dB stronger than hci2")
+      expect(cui.adapter_comparison(status(9, 0.2))).to eq("Comparing adapters: hci1 hears devices as well as hci2")
+      allow(BlueHydra).to receive(:info_scan).and_return(false)
+      expect(cui.adapter_comparison(status(0, nil))).to include("nothing to compare with --no-info")
+    end
+  end
 end

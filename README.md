@@ -148,6 +148,17 @@ If only one of them is there at the start, or only one switches on, it does both
 the screen says why. Restart blue_hydra to use the other. If either goes away while blue_hydra runs, no
 new connection is started; if it is not back after a minute, blue_hydra stops and names it.
 
+blue_hydra compares how loud both hear the same devices, and shows the result on the screen once it has
+compared 8 devices ("Comparing adapters: 5 of 8 devices" until then; with `--no-info` there is nothing to
+compare). A red block at the top of the screen, a log line and an event tell you when something is wrong:
+
+* `ADAPTERS DO NOT MATCH`: one hears devices at least 6 dB weaker than the other. Check its antenna and its
+  position, then try another adapter. It goes away when they are less than 4 dB apart.
+* `IS THE BETTER ONE FOR DISCOVERY`: the weaker one is the one that listens. Swap the two settings as shown
+  and restart. blue_hydra does not swap them itself.
+* `ADAPTERS ARE DIFFERENT MODELS`: USB model, manufacturer, Bluetooth version or supported features differ.
+  Such adapters may also measure signals differently, so the comparison is only a rough one.
+
 blue_hydra does not start with two adapters that have the same address, since the kernel chooses the
 adapter to connect from by its address.
 

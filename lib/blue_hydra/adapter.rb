@@ -13,6 +13,9 @@ module BlueHydra
     # The static address it was given before its Mgmt was made, or nil.
     attr_accessor :static_address
 
+    # What tells its model apart (Adapters.model), or nil.
+    attr_accessor :model
+
     # +setting+ is the option that names the adapter. follow writes it too, for
     # everything else that reads it.
     def initialize(setting, address:, static_address: nil)

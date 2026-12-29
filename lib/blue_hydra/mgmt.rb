@@ -631,6 +631,15 @@ module BlueHydra
       [response[12, 4].unpack1("V"), response[16, 4].unpack1("V")]
     end
 
+    # Bluetooth version, manufacturer and supported settings, which tell models
+    # apart, or nil if the command failed.
+    def read_model
+      response = exec_command(CMD_READ_CONTROLLER_INFO)
+      return nil unless status_of(response) == STATUS_SUCCESS && response.bytesize >= 20
+      { version: response.getbyte(9), manufacturer: response[10, 2].unpack1("v"),
+        settings: response[12, 4].unpack1("V") }
+    end
+
     # Render a settings bitmask as "0x000000c1 (POWERED BREDR LE)".
     def self.settings_label(settings)
       names = SETTING_NAMES.select { |bit, _name| (settings & bit) != 0 }.values

@@ -111,6 +111,11 @@ describe "bin/blue_hydra with two adapters", :vhci do
       expect(log).to include("hci#{@proxies[0].index} listens, hci#{@proxies[1].index} connects")
     end
 
+    it "hears advertisements on both, and compares two of one model" do
+      expect(@connected).to match(/Advertising Report \(0x/)
+      expect(log).not_to include("DIFFERENT MODELS")
+    end
+
     it "exits cleanly" do
       expect(@exit).to eq(0)
       expect(log.lines.grep(/ERROR|FATAL/)).to eq([])
@@ -147,6 +152,21 @@ describe "bin/blue_hydra with two adapters", :vhci do
         expect(exit_status(90)).to eq(1)
         expect(log).to match(/FATAL.*#{name} has been absent for/)
       end
+    end
+  end
+
+  describe "of which one is another model" do
+    before do
+      start_adapters(listener: { address: "02:00:00:00:0A:01" }, connector: { address: "02:00:00:00:0A:02", le_only: true })
+      start_blue_hydra(settings)
+    end
+
+    after { tidy("models") }
+
+    it "says so and uses both" do
+      expect(Vhci.wait_until(40) { log.include?(" listens, ") }).to be_truthy, log
+      expect(log).to match(/ADAPTERS ARE DIFFERENT MODELS: hci\d+ and hci\d+ differ in supported features/)
+      expect(stop_blue_hydra).to eq(0)
     end
   end
 

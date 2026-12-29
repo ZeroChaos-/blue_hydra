@@ -410,6 +410,28 @@ HELP
       value.to_s.gsub(/[[:cntrl:]]/, ".")[0, width]
     end
 
+    def word_wrap(text, width)
+      text.scan(/\S.{0,#{width - 1}}(?=\s|\z)|\S{#{width}}/)
+    end
+
+    # A block across the top of the screen while the adapters do not match.
+    def mismatch_block(status, max_width)
+      inner = [(max_width.positive? ? [max_width, 78].min : 78) - 6, 1].max
+      rows  = BlueHydra::SignalCompare.warning_lines(status).flat_map { |line| word_wrap(line, inner) }
+      return "" if rows.empty?
+      edge = "!" * (inner + 6)
+      [edge, *rows.map { |row| "!! #{row.ljust(inner)} !!" }, edge].map { |row| "\e[41;37;1m#{row}\e[0m\n" }.join
+    end
+
+    def adapter_comparison(status)
+      return "Comparing adapters: nothing to compare with --no-info" unless BlueHydra.info_scan
+      return "Comparing adapters: #{status.devices} of #{BlueHydra::SignalCompare::ENOUGH} devices" if status.difference.nil?
+      listener, connector = BlueHydra.config.values_at("bt_device", "bt_connect_device")
+      apart = status.difference.round
+      heard = apart.zero? ? "as well as" : "#{apart.abs} dB #{apart.negative? ? 'weaker' : 'stronger'} than"
+      "Comparing adapters: #{listener} hears devices #{heard} #{connector}#{' (roughly, different models)' if BlueHydra::SignalCompare.rough}"
+    end
+
     # Break each line of +text+ where the terminal would, colours not counted.
     def wrap_lines(text, max_width)
       return text unless max_width.positive?
@@ -502,7 +524,9 @@ HELP
         # pbuff is the print buffer we build up to write to the screen, each
         # time we append lines to pbuff we need to increment the lines count
         # so that we know how many lines we are trying to output.
+        comparison = BlueHydra::SignalCompare.status if BlueHydra.config["bt_connect_device"]
         pbuff = +""
+        pbuff << mismatch_block(comparison, max_width) if comparison
         lines = 1
 
         # first line, blue hydra wrapped in blue
@@ -530,9 +554,9 @@ HELP
           pbuff <<  "Scanning uptime: #{scanning_pct}, Ubertooth status: #{ubertooth_time}, Filter mode: #{filter_mode}\n"
           lines += 1
           BlueHydra::Adapters.notices.each do |notice|
-            pbuff << "\e[31;1m#{notice}\e[0m\n"
-            lines += 1
+            word_wrap(notice, max_width.positive? ? max_width : 200).each { |row| pbuff << "\e[31;1m#{row}\e[0m\n" }
           end
+          pbuff << adapter_comparison(comparison) << "\n" if comparison
         end
 
         # when debugging, add a line below the discovery status showing the
