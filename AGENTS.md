@@ -374,6 +374,11 @@ detail.
   device is on the kernel's list before its reply is, so one whose reply came
   too late is removed (`Runner#remove_late_add`). Forgotten, it was connected to
   14 times in a landing, and no inquiry ever ran its whole length.
+- `Runner#take_off_kernel_list`: a device leaves the kernel's list when it connects,
+  not when its link ends. Until it is off the list, the kernel connects again to
+  every advertisement, and a Remove Device that comes just after such a connection
+  leaves a link up that nothing ends before the next reset. The entry in
+  `auto_connect_list` stays until the link ends.
 - `GattWalker::Bearer`: the ATT bearer is an L2CAP socket bound with CID 0x0004
   *before* `connect`, which attaches to the existing link and holds it open; an
   unbound connect would create a new connection. The bearer never sets

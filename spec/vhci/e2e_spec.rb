@@ -16,15 +16,14 @@ module VhciE2E
   ROOT = File.expand_path("../..", __dir__)
   EMULATED_VERSION = "Bluetooth 6.0 (0x0e) - Subversion 0 (0x0000)"
   EMULATED_MANUFACTURER = "The Linux Foundation (1521)"
-  # Limits on the time discovery is off, against the same peers every run. Six
-  # runs in the VM: scanning 89.3 to 91.8 %, longest gap 4.4 to 5.5 s, power cycle
-  # 0.03 s, no watchdog re-arm. CI's arm64 runners scan about 4 points less.
-  # The longest gap is a connect window that waits for a peer that does not
-  # advertise. DISCOVERY_OFF_BUDGET, 7 s, ends such a window. btvirt's peer stops
-  # advertising when the kernel cancels a connect that has just come up.
+  # Limits on the time discovery is off, against the same peers every run. In 13
+  # runs, five of them in CI: scanning 97.3 to 98.3 %, longest gap 0.7 to 1.1 s,
+  # power cycle 0.03 s, no watchdog re-arm. One connect window that lasts for all
+  # of DISCOVERY_OFF_BUDGET, 7 s, because a device in it stays connected or does
+  # not advertise, takes scanning to 91 %.
   # Raise MIN_SCANNING when scanning improves; do not lower it for a change that
   # costs scanning time without saying so.
-  MIN_SCANNING = 85
+  MIN_SCANNING = 93
   MAX_OFF_WINDOW = 7.5
   MAX_POWER_CYCLE = 0.5
   MAX_WATCHDOG_REARMS = 1

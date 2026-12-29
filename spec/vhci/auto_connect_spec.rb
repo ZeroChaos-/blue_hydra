@@ -103,3 +103,42 @@ describe "Runner's scan phase behind an unanswered auto-connect", :vhci do
     expect(@mgmt.remove_device(late, BlueHydra::Mgmt::LE_PUBLIC)).to eq(0x0d) # INVALID_PARAMS: not on the list
   end
 end
+
+# An unheld link lasts 2 s, and the device advertises again right after.
+describe "Runner's auto-connect entry of a device whose link has ended", :vhci do
+  before do
+    Vhci.drop_peer_links
+    @mgmt = BlueHydra::Mgmt.new(Vhci.scanner_index)
+    @mgmt.set_powered(true)
+    @mgmt.ensure_transports_enabled
+    @mgmt.remove_all_devices
+    @runner = BlueHydra::Runner.new
+    @runner.mgmt = @mgmt
+    @runner.auto_connect_list = {}
+    @peer = Vhci.peer("le-gatt")["address"]
+  end
+
+  after do
+    BlueHydra::ConnectTracker.forget(@peer)
+    @mgmt&.remove_all_devices
+    @mgmt&.close
+  end
+
+  it "is not connected to again before the discovery thread sees the disconnect" do
+    @runner.add_to_auto_connect(@peer, "Public")
+    connected = Vhci.wait_until(15) do
+      @runner.process_connection_events
+      @runner.auto_connect_list.dig(@peer, :connected)
+    end
+    expect(connected).to be_truthy
+
+    events = []
+    collect = lambda do
+      events << @mgmt.connection_events.pop until @mgmt.connection_events.empty?
+      events.map { |event| event[:type] if event[:address] == @peer }.compact
+    end
+    expect(Vhci.wait_until(10) { collect.call.include?(:disconnected) }).to be_truthy
+    Vhci.wait_until(5) { collect.call.include?(:connected) }
+    expect(collect.call).to eq([:disconnected])
+  end
+end

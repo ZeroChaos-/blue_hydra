@@ -1153,7 +1153,20 @@ module BlueHydra
     def remove_from_auto_connect(address)
       entry = self.auto_connect_list.delete(address)
       @auto_connect_mirror_mutex.synchronize { @auto_connect_mirror.delete(address) }
-      return unless entry
+      take_off_kernel_list(address, entry) if entry
+    end
+
+    # Remove Device for an entry, once. A connected device is taken off as soon
+    # as it connects, which leaves its link alone. Still listed when the link
+    # ends, a device that goes on advertising is connected to again before the
+    # discovery thread has seen the disconnect. Removing it then cancels that
+    # connection, and if it was up already the kernel (7.3.9) forgets the link
+    # without ending it (hci_abort_conn_sync looks it up by the handle from
+    # before the cancel): emulated devices stayed connected, and silent, until
+    # the next controller reset 35 s later.
+    def take_off_kernel_list(address, entry)
+      return if entry[:unlisted]
+      entry[:unlisted] = true
       return if lost_with_controller?(entry)
 
       status = mgmt.remove_device(address, entry[:address_type])
@@ -1222,10 +1235,11 @@ module BlueHydra
     # Drain the mgmt connection-event queue and use each event to manipulate the
     # auto-connect list. Runs only on the discovery thread (sole mutator of
     # auto_connect_list). Disconnect/failed remove the device immediately -
-    # faster than any timer (Req 3.5); connected marks the entry connected and
-    # keeps it pending; events for addresses we are not tracking, and events
-    # applies_to_entry? rejects, are consumed and ignored, so the queue is never
-    # cleared: an event at a phase boundary for a tracked device still counts.
+    # faster than any timer (Req 3.5); connected marks the entry connected, takes
+    # the device off the kernel's list and keeps the entry pending; events for
+    # addresses we are not tracking, and events applies_to_entry? rejects, are
+    # consumed and ignored, so the queue is never cleared: an event at a phase
+    # boundary for a tracked device still counts.
     #
     # No GATT handoff happens here. The Mgmt reader thread already handed the
     # Link to the scanner as it dispatched the Device Connected (see
@@ -1254,6 +1268,7 @@ module BlueHydra
         when :connected
           entry[:connected] = true
           BlueHydra::CliUserInterfaceTracker.increment_auto_connect_connected_count
+          take_off_kernel_list(address, entry)
         when :disconnected
           # queries done for this device -> remove now, beating any timeout
           #

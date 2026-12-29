@@ -1572,6 +1572,26 @@ describe "BlueHydra::Runner helpers" do
     expect(BlueHydra::CliUserInterfaceTracker.auto_connect_connected_count).to eq(1)
   end
 
+  it "process_connection_events takes a device off the kernel's list when it connects, and only then" do
+    runner = BlueHydra::Runner.new
+    fake_mgmt, events = fake_mgmt_with_events
+    runner.mgmt = fake_mgmt
+    address = "AA:BB:CC:DD:EE:75"
+    runner.auto_connect_list = {
+      address => { address_type: BlueHydra::Mgmt::LE_RANDOM, added_at: Time.now, connected: false }
+    }
+
+    events << { type: :connected, address: address, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 1 }
+    runner.process_connection_events
+    expect(fake_mgmt).to have_received(:remove_device).with(address, BlueHydra::Mgmt::LE_RANDOM).once
+    expect(runner.auto_connect_list).to have_key(address)
+
+    events << { type: :disconnected, address: address, address_type: BlueHydra::Mgmt::LE_RANDOM, seq: 2 }
+    runner.process_connection_events
+    expect(runner.auto_connect_list).to be_empty
+    expect(fake_mgmt).to have_received(:remove_device).once
+  end
+
   it "process_connection_events ignores events for untracked addresses" do
     runner = BlueHydra::Runner.new
     fake_mgmt, events = fake_mgmt_with_events

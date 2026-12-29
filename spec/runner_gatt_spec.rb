@@ -796,6 +796,7 @@ describe "BlueHydra::Runner GATT integration" do
       # path (Link recorded, event queued, nothing else) and the discovery pass
       # marks it connected with nothing for the result thread.
       runner.auto_connect_list = {}
+      allow(mgmt).to receive(:remove_device).and_return(BlueHydra::Mgmt::STATUS_SUCCESS)
       runner.add_to_auto_connect(tracked, "Public")
       mgmt.send(:dispatch_event, BlueHydra::Mgmt::EV_DEVICE_CONNECTED, device_connected(tracked, le_public), 0)
       expect(mgmt.link_up?(tracked)).to be_a(Float)
@@ -804,6 +805,7 @@ describe "BlueHydra::Runner GATT integration" do
       runner.process_connection_events
 
       expect(runner.auto_connect_list[tracked][:connected]).to be(true)
+      expect(mgmt).to have_received(:remove_device).with(tracked, le_public).once
       expect(runner.result_queue).to be_empty
       expect(gatt_logs(:error)).to be_empty
     end
