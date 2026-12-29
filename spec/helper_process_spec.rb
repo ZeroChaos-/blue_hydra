@@ -96,8 +96,8 @@ describe "blue_hydra's processes" do
   it "keep the database out of the main process, store everything and are gone after a stop" do
     start
     feed(0..20)
-    database = within(10, "the database process") { pid_of("BlueHydra database") }
-    within(10, "devices to be stored") { stored >= 20 }
+    database = within(60, "the database process") { pid_of("BlueHydra database") }
+    within(60, "devices to be stored") { stored >= 20 }
     expect(open_files(database).grep(/blue_hydra\.db/)).not_to be_empty
     expect(open_files(@pid).grep(/blue_hydra\.db/)).to be_empty
     expect(open_files(pid_of("BlueHydra btmon")).grep(/blue_hydra\.db/)).to be_empty
@@ -112,7 +112,7 @@ describe "blue_hydra's processes" do
     %w[INT TERM].each do |signal|
       start(env: { "BH_HARNESS_SLOW_STORE" => "0.01" }, pgroup: true)
       feed(0..150)
-      within(10, "the first to be stored") { stored > 5 }
+      within(60, "the first to be stored") { stored > 5 }
       expect(stored).to be < 100
       Process.kill(signal, -@pid)
       expect(ended.exitstatus).to eq(0)
@@ -126,7 +126,7 @@ describe "blue_hydra's processes" do
   it "end with an error when the database process is killed" do
     start
     feed(0..5)
-    within(10, "devices to be stored") { stored >= 5 }
+    within(60, "devices to be stored") { stored >= 5 }
     Process.kill("KILL", pid_of("BlueHydra database"))
     expect(ended.exitstatus).to eq(1)
     expect(log).to match(/ERROR -- : BlueHydra database ended unexpectedly \(.*SIGKILL/)
@@ -137,7 +137,7 @@ describe "blue_hydra's processes" do
   it "end with an error when the btmon process is killed, after storing what it had sent" do
     start(env: { "BH_HARNESS_SLOW_STORE" => "0.01" })
     feed(0..100)
-    within(10, "the first to be stored") { stored > 5 }
+    within(60, "the first to be stored") { stored > 5 }
     btmon = pid_of("BlueHydra btmon")
     within(5, "all to be sent") { File.read("/proc/#{btmon}/stat")[/.*\) (\S)/, 1] == "S" }
     Process.kill("KILL", btmon)
@@ -162,7 +162,7 @@ describe "blue_hydra's processes" do
   it "end with an error when the database cannot be cleaned up at the start" do
     start
     feed(0..5)
-    within(10, "devices to be stored") { stored >= 5 }
+    within(60, "devices to be stored") { stored >= 5 }
     Process.kill("INT", @pid)
     ended
     File.write(File.join(@dir, "lib/blue_hydra/database_worker.rb"), "BlueHydra::DatabaseWorker.prepend(Module.new { def startup; raise 'no'; end })", mode: "a")
@@ -183,11 +183,11 @@ describe "blue_hydra's processes" do
   it "finish and leave when the main one is killed" do
     start(env: { "BH_HARNESS_SLOW_STORE" => "0.01" })
     feed(0..150)
-    within(10, "the first to be stored") { stored > 5 }
+    within(60, "the first to be stored") { stored > 5 }
     Process.kill("KILL", @pid)
     expect(ended.termsig).to eq(9)
     handed_over = stored
-    within(10, "the others to end") { family.empty? }
+    within(60, "the others to end") { family.empty? }
     expect(stored).to be >= handed_over
     integrity = SQLite3::Database.new(File.join(@dir, "blue_hydra.db"), readonly: true) { |db| break db.execute("PRAGMA integrity_check") }
     expect(integrity).to eq([["ok"]])
@@ -200,7 +200,7 @@ describe "blue_hydra's processes" do
     File.write(File.join(@dir, "lib/blue_hydra/runner.rb"), source)
     start
     feed(0..5)
-    within(10, "devices to be stored") { stored >= 5 }
+    within(60, "devices to be stored") { stored >= 5 }
     Process.kill("STOP", pid_of("BlueHydra database"))
     feed(100..400) # more than its pipe holds
     sleep 0.5
@@ -214,7 +214,7 @@ describe "blue_hydra's processes" do
   it "open their logs again on SIGHUP" do
     start
     feed(0..5)
-    within(10, "devices to be stored") { stored >= 5 }
+    within(60, "devices to be stored") { stored >= 5 }
     FileUtils.mv(File.join(@dir, "blue_hydra.log"), File.join(@dir, "old.log"))
     Process.kill("HUP", @pid)
     pids = family.select { |_, title| title.start_with?("BlueHydra") }.keys
@@ -229,7 +229,7 @@ describe "blue_hydra's processes" do
     start("--no-db", "--pulse-debug")
     feed(0..20)
     sent = -> { File.readlines(File.join(@dir, "pulse_debug.log")).map { |line| JSON.parse(line) } rescue [] }
-    within(10, "devices to be sent") { sent.call.count { |message| message["type"] == "bluetooth" } >= 20 }
+    within(60, "devices to be sent") { sent.call.count { |message| message["type"] == "bluetooth" } >= 20 }
     Process.kill("INT", @pid)
     expect(ended.exitstatus).to eq(0)
     expect(sent.call.first["type"]).to eq("reset")

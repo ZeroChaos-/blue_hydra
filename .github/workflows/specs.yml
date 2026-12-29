@@ -87,7 +87,8 @@ jobs:
 
   # The same, in a container on the runner's own kernel, which has hci_vhci on
   # arm64. Bluetooth sockets work only in the initial network namespace and
-  # mgmt writes need CAP_NET_ADMIN. power_spec blocks a radio with rfkill.
+  # mgmt writes need CAP_NET_ADMIN, and the longer queue for btmon's socket
+  # needs CAP_SYS_PTRACE. power_spec blocks a radio with rfkill.
   vhci-host:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
@@ -112,9 +113,12 @@ jobs:
       - name: Run specs against the host's vhci
         run: |
           mkdir -p out/results
-          docker run --rm --network host --cap-add NET_ADMIN --device /dev/vhci --device /dev/rfkill \
+          docker run --rm --network host --cap-add NET_ADMIN --cap-add SYS_PTRACE \
+            --device /dev/vhci --device /dev/rfkill \
             -v "$PWD/out/results:/out" -e BLUE_HYDRA_VHCI_OUT=/out \
             blue-hydra-vhci-${{ matrix.distro }} ci/vhci/run.sh
+      - if: always()
+        run: sudo chown -R "$USER" out/results
       - name: Report scanning time
         if: always()
         run: |

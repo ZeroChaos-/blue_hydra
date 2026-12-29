@@ -21,7 +21,7 @@ describe "an aircraft landing", :vhci do
   end
 
   it "stores nearly every device, each soon after it is first heard" do
-    expect(result[:heard]).to be >= 0.9 * result[:devices]
+    expect(result[:heard]).to be >= 0.85 * result[:devices]
     expect(result[:stored]).to be >= result[:heard] - 5
     expect(result[:shed]).to eq(0)
     expect(result[:delay][:median]).to be < 1

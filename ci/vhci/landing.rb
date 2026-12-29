@@ -208,19 +208,18 @@ class Landing
             "LANDING_STACKPROF" => @options[:profile], "LANDING_PROFILE" => File.join(@out, "landing.stackprof") }
     command = ["bundle", "exec", "ruby", "-r", File.join(__dir__, "landing_probe.rb"), "bin/blue_hydra"]
     command << "--daemonize" if @options[:daemon]
-    master, slave = PTY.open
-    slave.winsize = [60, 200]
-    pid = spawn(env, *command, chdir: @dir, in: slave, out: slave, err: slave, pgroup: true)
-    drain = spawn("cat", in: master, out: File.join(@out, "cui.raw"), err: File::NULL)
-    slave.close
+    # The CUI needs a controlling terminal, which PTY.spawn makes of the new one.
+    output, input, pid = PTY.spawn(env, *command, chdir: @dir)
+    output.winsize = [60, 200]
+    drain = spawn("cat", in: output, out: File.join(@out, "cui.raw"), err: File::NULL)
     sleep 3
-    master.write("\n")
+    input.write("\n")
     yield pid
     @exit = stop(pid)
   ensure
     Process.kill("TERM", drain) if drain
     Process.wait(drain) if drain
-    master&.close
+    [output, input].each { |io| io&.close }
     if @dir
       %w[blue_hydra.log blue_hydra.db].each { |f| FileUtils.cp(File.join(@dir, f), @out) if File.exist?(File.join(@dir, f)) }
       Dir[File.join(@dir, "btmon_raw_*.log.gz")].each { |f| FileUtils.cp(f, File.join(@out, "landing_btmon.log.gz")) }

@@ -402,7 +402,7 @@ ci/vhci/run-vm.sh -t "$PWD" -o out/results blue-hydra-vhci-alpine out/kernel/bzI
 
 CI also runs `ci/vhci/run.sh` directly on GitHub's arm64 runners, whose kernel
 has `hci_vhci`, in a container started with `--network host --cap-add NET_ADMIN
---device /dev/vhci --device /dev/rfkill`. That container sees the host's controllers; only emulated
+--cap-add SYS_PTRACE --device /dev/vhci --device /dev/rfkill`. That container sees the host's controllers; only emulated
 ones (the emulator's address prefix and manufacturer) are ever configured. Do
 not run it that way on a machine with a real adapter you care about.
 
