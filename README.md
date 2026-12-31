@@ -143,6 +143,8 @@ instead of 685 to 717, and had 95 % stored after 16 to 23 s instead of 41 to 73 
 * **Keep them about 30 cm apart.** The one that connects disturbs the other. With one transmitting
   without a break, a good UD100 still heard 90 % at 30 cm, and 58 % when they almost touched.
 * **Don't put both on one simple USB hub.** Behind some hubs only one Bluetooth adapter works at a time.
+  It depends on the computer too: two UD100s behind the same hub failed on an AMD laptop and worked on an
+  Intel one. `tools/hub-pair` checks yours.
 
 If only one of them is there at the start, or only one switches on, it does both jobs, and a red line on
 the screen says why. Restart blue_hydra to use the other. If either goes away while blue_hydra runs, no
@@ -317,6 +319,17 @@ link of the controller is dropped:
 ```
 sudo tools/power-cycle -n 5000 0        # hci0
 sudo tools/power-cycle -n 5000 -b -m 0  # likelier to hit it, through blue_hydra
+```
+
+`tools/hub-pair` tells whether two adapters behind one USB hub work at the same
+time on this computer. It switches one on and then the other, in both orders,
+and prints how many HCI Resets reached an adapter while the other one was on. It
+records the USB traffic of these two devices only, and needs nothing of
+blue_hydra, so it can be copied to another computer to compare. Stop whatever
+uses the adapters first; it leaves both off.
+
+```sh
+tools/hub-pair hci1 hci2 [ROUNDS] [RECORDING]
 ```
 
 `tools/hw-docker` runs the scripted hardware checks in `tools/hw/` from a

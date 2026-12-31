@@ -1,0 +1,93 @@
+#!/bin/bash
+# Do two Bluetooth adapters behind one USB hub work at the same time on this
+# computer? Switches one on and then the other, in both orders, ROUNDS times,
+# and records what goes over USB to these two only (usbmon). Needs btmgmt,
+# python3 and sudo, but nothing of blue_hydra, so it can be copied elsewhere.
+# Don't run it while something uses the adapters.
+#
+#   tools/hub-pair hci1 hci2 [ROUNDS] [RECORDING]
+#
+# Leaves both adapters off, and blocked by rfkill if they were.
+set -u
+a=${1:?usage: hub-pair hciA hciB [ROUNDS] [RECORDING]} b=${2:?} rounds=${3:-5} out=${4:-/dev/null}
+
+for h in $a $b; do
+  [ -d /sys/class/bluetooth/$h ] || { echo "no $h"; exit 2; }
+  if hciconfig $h 2>/dev/null | grep -q UP; then echo "$h is on, so something may be using it"; exit 2; fi
+done
+usb() { readlink -f /sys/class/bluetooth/$1/device/..; }
+hub() { dirname "$(usb $1)"; }
+[ "$(hub $a)" = "$(hub $b)" ] || echo "note: $a and $b are not on the same hub"
+bus=$(cat "$(usb $a)/busnum")
+devs=$(printf '%03d|%03d' "$(cat "$(usb $a)/devnum")" "$(cat "$(usb $b)/devnum")")
+
+blocked=()
+for h in $a $b; do
+  for r in /sys/class/bluetooth/$h/rfkill*; do
+    if [ "$(cat $r/soft)" = 1 ]; then
+      blocked+=("$r")
+      echo 0 | sudo tee $r/soft > /dev/null
+    fi
+  done
+done
+[ -d /sys/module/usbmon ] && loaded= || { sudo modprobe usbmon && loaded=1; }
+rec=$(mktemp)
+
+power() {
+  sudo timeout 12 btmgmt --index $1 power $2 < /dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
+    grep -o 'failed with status.*\|Set Powered complete' | head -1
+}
+finish() {
+  trap - EXIT INT TERM HUP
+  power $a off > /dev/null; power $b off > /dev/null
+  for r in "${blocked[@]}"; do echo 1 | sudo tee $r/soft > /dev/null; done
+  [ -n "${cat_pid:-}" ] && sudo pkill -P $cat_pid 2>/dev/null
+  wait 2>/dev/null
+  [ -n "$loaded" ] && sudo modprobe -r usbmon
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+sudo sh -c "exec timeout $((rounds * 60 + 10)) cat /sys/kernel/debug/usb/usbmon/${bus}u" < /dev/null \
+  > >(grep -E --line-buffered "^[^ ]+ [0-9]+ [SCE] [A-Z][io]:$bus:($devs):" > $rec) &
+cat_pid=$!
+sleep 1
+
+uname -r
+lspci -s "$(basename "$(readlink -f "$(usb $a | sed 's,/usb[0-9]*/.*,,')")")" 2>/dev/null
+echo "hub: $(cat "$(hub $a)/idVendor" "$(hub $a)/idProduct" "$(hub $a)/bcdDevice" "$(hub $a)/bDeviceProtocol" 2>/dev/null | tr '\n' ' ')"
+for i in $(seq $rounds); do
+  for pair in "$a $b" "$b $a"; do
+    set -- $pair
+    first=$(power $1 on); second=$(power $2 on)
+    echo "$1 then $2: $first / $second"
+    power $2 off > /dev/null; power $1 off > /dev/null
+  done
+done
+finish
+cp $rec $out 2>/dev/null
+
+# Every HCI Reset, and how many reads were open on each adapter while it waited
+python3 - $rec <<'P'
+import sys
+open_, ended = {}, []
+for line in open(sys.argv[1]):
+    f = line.split()
+    if len(f) < 5: continue
+    tag, t, kind, ep = f[0], int(f[1]) / 1e6, f[2], f[3]
+    if kind == "S":
+        open_[tag] = (ep, t, "030c00" in f[5:])
+    else:
+        ep, sent, reset = open_.pop(tag, (ep, t, False))
+        if reset:
+            reads = {}
+            for e, _, _ in open_.values():
+                if e.startswith("Bi"): reads[e.split(":")[2]] = reads.get(e.split(":")[2], 0) + 1
+            ended.append((t - sent, f[4], len(reads)))
+for both in (1, 2):
+    some = [e for e in ended if e[2] == both]
+    if some:
+        print(f"HCI Reset with bulk reads open on {both} adapter(s): {len(some)}, delivered {sum(e[1] == '0' for e in some)}, "
+              f"after {min(e[0] for e in some) * 1000:.1f} to {max(e[0] for e in some) * 1000:.1f} ms")
+P
+rm -f $rec
