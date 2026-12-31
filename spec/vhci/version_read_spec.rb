@@ -36,6 +36,7 @@ describe "LE version reads of a device that reconnects", :vhci do
   end
 
   def connect(gatt_scanner: nil)
+    expect(Vhci.wait_until(5) { Vhci.gatt_server_listening? }).to be_truthy
     outcome = BlueHydra::LeConnect.new(Vhci.scanner_index, connect_timeout: 5, gatt_scanner: gatt_scanner,
                                        version_read: ->(peer, timeout) { @hci.await_version(peer, timeout) })
                                   .connect_batch({ address => BlueHydra::Mgmt::LE_PUBLIC }, Time.now + 7)

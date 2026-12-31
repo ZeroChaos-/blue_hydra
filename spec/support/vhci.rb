@@ -79,6 +79,26 @@ module Vhci
     end
   end
 
+  # Whether btgatt-server waits for a client. It ends with each one, and
+  # ci/vhci/start.rb starts it again 0.2 s later. A request on a link that comes
+  # up before that is never answered.
+  def gatt_server_listening?
+    pid = Dir.glob("/proc/[0-9]*/comm").find { |comm| File.read(comm).chomp == "btgatt-server" rescue false }
+    return false unless pid
+    socks = BlueHydra::SocketQueue.of_process(pid[/\d+/].to_i, BlueHydra::Mgmt::AF_BLUETOOTH)
+    socks.any? { |sock| !connected?(sock) && IO.select([sock], nil, nil, 0).nil? }
+  rescue Errno::ESRCH
+    false
+  ensure
+    socks&.each(&:close)
+  end
+
+  def connected?(sock)
+    sock.getpeername && true
+  rescue Errno::ENOTCONN
+    false
+  end
+
   def kill_controller(pid)
     Process.kill("TERM", -pid)
     Process.wait(pid)
