@@ -91,6 +91,32 @@ describe BlueHydra::SocketQueue do
     [ours, theirs, ready, go, *socks].compact.reject(&:closed?).each(&:close)
   end
 
+  it "finds the sockets of a child process that keeps opening and closing other files" do
+    ours, theirs = UNIXSocket.pair(:DGRAM)
+    ready, go = IO.pipe
+    pid = spawn(RbConfig.ruby, "-rsocket", "-e",
+                "$stdout.syswrite('x'); loop { File.open('/dev/null') { }; UDPSocket.new.close }",
+                theirs => theirs, in: File::NULL, out: go, err: File::NULL)
+    ready.read(1)
+    theirs.close
+    begin
+      found = Array.new(2000) do
+        socks = queue.of_process(pid, Socket::AF_UNIX)
+        socks.each(&:close)
+        socks.size
+      end
+    rescue Errno::EPERM, Errno::ENOSYS => e
+      skip "not allowed here: #{e.message}"
+    end
+    expect(found.uniq).to eq([1])
+  ensure
+    if pid
+      Process.kill("KILL", pid)
+      Process.wait(pid)
+    end
+    [ours, theirs, ready, go].compact.reject(&:closed?).each(&:close)
+  end
+
   it "counts what a watched socket drops when its queue is full, also after it is closed" do
     name = :spec
     expect(queue.drops(name)).to be_nil

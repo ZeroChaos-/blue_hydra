@@ -52,11 +52,14 @@ module BlueHydra
       # without CAP_SYS_PTRACE.
       def of_process(pid, family)
         pidfd = IO.for_fd(syscall(SYS_PIDFD_OPEN, pid, 0))
-        links = Dir.glob("/proc/#{pid}/fd/*").select { |fd| File.readlink(fd).start_with?("socket:") }
-        socks = links.map { |fd| Socket.for_fd(syscall(SYS_PIDFD_GETFD, pidfd.fileno, File.basename(fd).to_i, 0)) }
-        ours, others = socks.partition { |sock| sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_DOMAIN).int == family }
-        others.each(&:close)
-        ours
+        Dir.glob("/proc/#{pid}/fd/*").filter_map do |link|
+          next unless File.readlink(link).start_with?("socket:")
+          sock = Socket.for_fd(syscall(SYS_PIDFD_GETFD, pidfd.fileno, File.basename(link).to_i, 0))
+          next sock if sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_DOMAIN).int == family
+          sock.close
+        rescue Errno::ENOENT, Errno::EBADF, Errno::ENOTSOCK # the child has closed it, or has another file there
+          sock&.close
+        end
       ensure
         pidfd&.close
       end
