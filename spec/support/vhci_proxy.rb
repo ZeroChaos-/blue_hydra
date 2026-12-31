@@ -59,11 +59,20 @@ class VhciProxy
   # as with a peer that advertises and then does not answer.
   attr_accessor :silent_peers
 
+  # While true an LE link that has come up is reported only when the host
+  # cancels the connect, whose cancel is then refused, as with a device that
+  # answers at the last moment. late_links has each one's handle, when it was
+  # reported and when the host disconnected it.
+  attr_accessor :late_connects
+  attr_reader :late_links, :le_connects
+
   def initialize(backend, address: NO_ADDRESS, le_only: false)
     @backend = backend
     @address = address.upcase
     @le_only = le_only
     @handles = []
+    @late_links = []
+    @le_connects = 0
     @index = nil
     @dummy = nil
     @dummy_index = nil
@@ -192,12 +201,13 @@ class VhciProxy
       if ready.include?(@vhci)
         packet = @vhci.sysread(READ_SIZE)
         @handles.clear if command?(packet, OP_RESET)
+        watch_connects(packet)
         @user.syswrite(packet) unless @silent_peers && hold_connect(packet)
       end
       if ready.include?(@user)
         packet = @user.sysread(READ_SIZE)
         track_links(packet)
-        to_host(rewrite(packet))
+        @late_connects && le_link_up?(packet) ? @held_link = packet : to_host(rewrite(packet))
       end
     end
   rescue IOError, SystemCallError => e
@@ -209,6 +219,24 @@ class VhciProxy
     @vhci.syswrite(packet)
   rescue Errno::ENODEV, Errno::EINVAL, Errno::ENXIO
     nil
+  end
+
+  def watch_connects(packet)
+    if command?(packet, OP_LE_CREATE_CONN) || command?(packet, OP_LE_EXT_CREATE_CONN)
+      @le_connects += 1
+    elsif command?(packet, OP_LE_CREATE_CONN_CANCEL) && @held_link
+      @late_links << { handle: handle_at(@held_link, 5), reported: monotonic }
+      to_host(@held_link)
+      @held_link = nil
+    elsif command?(packet, OP_DISCONNECT)
+      link = @late_links.reverse.find { |late| late[:handle] == handle_at(packet, 4) }
+      link[:disconnected] ||= monotonic if link
+    end
+  end
+
+  def le_link_up?(packet)
+    packet.getbyte(0) == H4_EVENT && packet.getbyte(1) == EV_LE_META &&
+      LE_CONN_COMPLETE_SUBEVENTS.include?(packet.getbyte(3)) && packet.getbyte(4) == 0
   end
 
   # Answer a connect command, or its cancel, in B's place.
@@ -252,9 +280,7 @@ class VhciProxy
     when EV_CONN_COMPLETE
       @handles << handle_at(packet, 4) if packet.getbyte(3) == 0
     when EV_LE_META
-      if LE_CONN_COMPLETE_SUBEVENTS.include?(packet.getbyte(3)) && packet.getbyte(4) == 0
-        @handles << handle_at(packet, 5)
-      end
+      @handles << handle_at(packet, 5) if le_link_up?(packet)
     when EV_DISCONN_COMPLETE
       @handles.delete(handle_at(packet, 4)) if packet.getbyte(3) == 0
     end

@@ -412,6 +412,17 @@ It prints the new controller's index and reads `m` (move it to another index),
 The backend indexes are `proxy_backends` in the peer map `ci/vhci/start.rb`
 writes.
 
+`ci/vhci/late-cancel.sh` checks the kernel, not blue_hydra: does it end an LE
+connection that comes up just as it cancels the attempt? Up to bluetooth-next of
+2026-12-18 it does not, and the device stays connected until the next adapter
+reset. The proxy holds each new connection back until the cancel arrives, so
+every attempt is such a one. It prints `LEFT UP` for a connection the kernel
+forgot, and leaves a btsnoop capture and the kernel log in the output directory:
+
+```sh
+ci/vhci/run-vm.sh -t . -o OUT <image> <bzImage> /app/ci/vhci/late-cancel.sh [ROUNDS [close|remove|timeout|in-time...]]
+```
+
 `tools/ci-docker --vhci [distro...]` does it locally in a QEMU VM with its own
 kernel, so the host's adapters and `bluetoothd` are never touched; only
 `/dev/kvm` is passed into the container. It builds the pinned kernel once into
